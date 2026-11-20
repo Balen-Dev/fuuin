@@ -15,6 +15,8 @@ die() { echo "error: $*" >&2; exit 1; }
 macos_major="$(sw_vers -productVersion | cut -d. -f1)"
 [ "$macos_major" -ge 15 ] || die "macOS 15 or newer is required (found $(sw_vers -productVersion))."
 
+command -v cargo >/dev/null || die "cargo not found; install Rust from https://rustup.rs"
+
 # 2. Lima
 if ! command -v limactl >/dev/null 2>&1; then
   command -v brew >/dev/null 2>&1 || die "Homebrew is required to install Lima (https://brew.sh)."
@@ -44,8 +46,8 @@ limactl shell "$INSTANCE" -- rm -rf fuuin-src
 limactl shell "$INSTANCE" -- mkdir -p fuuin-src
 (cd "$ROOT" && limactl copy -r Cargo.toml Cargo.lock src "$INSTANCE:fuuin-src/")
 echo "Building the runner inside the VM..."
-limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && cargo build --release'
-limactl shell "$INSTANCE" -- sudo install -m 0755 fuuin-src/target/release/fuuin /usr/local/bin/fuuin
+limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && CARGO_TARGET_DIR=$HOME/fuuin-target cargo build --release'
+limactl shell "$INSTANCE" -- sudo install -m 0755 fuuin-target/release/fuuin /usr/local/bin/fuuin
 
 # 6. Host binary
 echo "Building the macOS binary..."
