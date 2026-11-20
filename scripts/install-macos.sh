@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Fuuin macOS installer: creates/starts the "fuuin" Lima VM (Firecracker host),
+# builds the Linux runner inside it, builds the macOS CLI, and runs --doctor.
+# Idempotent: re-running on a running instance only rebuilds and reinstalls.
+set -euo pipefail
+
+INSTANCE="fuuin"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+START_TS=$SECONDS
+
+die() { echo "error: $*" >&2; exit 1; }
+
+# 1. Platform checks
+[ "$(uname -m)" = "arm64" ] || die "Apple Silicon (arm64) is required; Intel Macs are not supported (nested virtualization needs M3 or newer)."
+macos_major="$(sw_vers -productVersion | cut -d. -f1)"
+[ "$macos_major" -ge 15 ] || die "macOS 15 or newer is required (found $(sw_vers -productVersion))."
+
+# 2. Lima
+if ! command -v limactl >/dev/null 2>&1; then
+  command -v brew >/dev/null 2>&1 || die "Homebrew is required to install Lima (https://brew.sh)."
+  brew install lima
+fi
+
+# 3. Resources: half the cores (min 2), half the RAM (min 6 GiB)
+ncpu="$(sysctl -n hw.ncpu)"
+mem_gib=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+CPUS=$(( ncpu / 2 )); [ "$CPUS" -ge 2 ] || CPUS=2
+MEM_GIB=$(( mem_gib / 2 )); [ "$MEM_GIB" -ge 6 ] || MEM_GIB=6
+
+# 4. Instance
+status="$(limactl list --format '{{.Status}}' "$INSTANCE" 2>/dev/null || true)"
+if [ -z "$status" ]; then
+  echo "Creating Lima instance '$INSTANCE' (${CPUS} CPUs, ${MEM_GIB} GiB)..."
+  limactl create --name "$INSTANCE" --cpus "$CPUS" --memory "$MEM_GIB" --tty=false "$ROOT/lima/fuuin.yaml"
+  limactl start "$INSTANCE"
+elif [ "$status" != "Running" ]; then
+  echo "Starting Lima instance '$INSTANCE' (was $status)..."
+  limactl start "$INSTANCE"
+fi
+
+# 5. Build the runner inside the VM from a fresh copy of the source
+echo "Copying source into the VM..."
+limactl shell "$INSTANCE" -- rm -rf fuuin-src
+limactl shell "$INSTANCE" -- mkdir -p fuuin-src
+(cd "$ROOT" && limactl copy -r Cargo.toml Cargo.lock src "$INSTANCE:fuuin-src/")
+echo "Building the runner inside the VM..."
+limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && cargo build --release'
+limactl shell "$INSTANCE" -- sudo install -m 0755 fuuin-src/target/release/fuuin /usr/local/bin/fuuin
+
+# 6. Host binary
+echo "Building the macOS binary..."
+(cd "$ROOT" && cargo build --release)
+mkdir -p "$HOME/.local/bin"
+install -m 0755 "$ROOT/target/release/fuuin" "$HOME/.local/bin/fuuin"
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) echo "note: $HOME/.local/bin is not on your PATH; add it to your shell profile." ;;
+esac
+
+echo "Install took $(( SECONDS - START_TS ))s."
+
+# 7. Verify
+"$HOME/.local/bin/fuuin" --doctor
