@@ -103,13 +103,20 @@ pub fn ensure_assets_with(
     })
 }
 
-fn mismatch(name: &str, expected: &str, actual: &str) -> io::Error {
+fn mismatch(path: &Path, expected: &str, actual: &str) -> io::Error {
     io::Error::other(format!(
-        "checksum mismatch for {name}: expected {expected}, got {actual}"
+        "checksum mismatch for downloaded {}: expected sha256 {expected}, got {actual}",
+        path.display()
     ))
 }
 
 fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io::Result<PathBuf> {
+    if spec.name.is_empty() || spec.name.contains('/') || spec.name.contains("..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid artifact name {:?}", spec.name),
+        ));
+    }
     let final_path = cache_dir.join(spec.name);
     if final_path.exists() {
         let actual = sha256_file(&final_path)?;
@@ -118,8 +125,10 @@ fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io:
         }
         fs::remove_file(&final_path)?;
         return Err(io::Error::other(format!(
-            "cached file {} was removed: expected {}, got {}; run again to download a fresh copy",
-            spec.name, spec.sha256, actual
+            "cached file {} was removed: expected sha256 {}, got {}; run again to download a fresh copy",
+            final_path.display(),
+            spec.sha256,
+            actual
         )));
     }
     let part = cache_dir.join(format!("{}.part", spec.name));
@@ -137,9 +146,12 @@ fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io:
     };
     if actual != spec.sha256 {
         let _ = fs::remove_file(&part);
-        return Err(mismatch(spec.name, spec.sha256, &actual));
+        return Err(mismatch(&final_path, spec.sha256, &actual));
     }
-    fs::rename(&part, &final_path)?;
+    if let Err(e) = fs::rename(&part, &final_path) {
+        let _ = fs::remove_file(&part);
+        return Err(e);
+    }
     Ok(final_path)
 }
 
@@ -161,12 +173,25 @@ pub struct ReleaseDownloader;
 
 impl Downloader for ReleaseDownloader {
     fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
-        let dir = dest.parent().unwrap_or_else(|| Path::new("."));
+        // gh writes into a private scratch dir, never into the cache proper.
+        let mut scratch_name = dest.as_os_str().to_owned();
+        scratch_name.push(".d");
+        let scratch = PathBuf::from(scratch_name);
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(&scratch)?;
+        let result = self.run_gh(name, &scratch, dest);
+        let _ = fs::remove_dir_all(&scratch);
+        result
+    }
+}
+
+impl ReleaseDownloader {
+    fn run_gh(&self, name: &str, scratch: &Path, dest: &Path) -> io::Result<()> {
         let out = Command::new("gh")
             .args(["release", "download", GUEST_RELEASE_TAG])
             .args(["--repo", "Balen-Dev/fuuin", "--pattern", name])
             .arg("--dir")
-            .arg(dir)
+            .arg(scratch)
             .arg("--clobber")
             .output()?;
         if !out.status.success() {
@@ -175,12 +200,7 @@ impl Downloader for ReleaseDownloader {
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        // gh writes `<dir>/<name>`; move it to the requested destination.
-        let got = dir.join(name);
-        if got != dest {
-            fs::rename(&got, dest)?;
-        }
-        Ok(())
+        fs::rename(scratch.join(name), dest)
     }
 }
 
@@ -285,7 +305,11 @@ mod tests {
         let f = fake(false);
         let err = ensure_assets_with(&manifest(), false, &d, &f).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains('k') && msg.contains(hex(b"kernel")), "{msg}");
+        let path = d.join("k");
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains(hex(b"kernel")), "{msg}");
+        assert!(msg.contains(hex(b"corrupt")), "{msg}");
+        assert!(msg.contains("cached") && msg.contains("removed"), "{msg}");
         assert!(!d.join("k").exists());
         assert_eq!(f.calls.get(), 0);
     }
@@ -319,6 +343,15 @@ mod tests {
         let err = ensure_assets("aarch64", true, &d, &f).unwrap_err();
         assert!(err.to_string().contains("persona"));
         assert_eq!(f.calls.get(), 0);
+    }
+
+    #[test]
+    fn traversal_artifact_name_is_rejected() {
+        let d = tmp();
+        let mut m = manifest();
+        m.kernel.name = "../k";
+        let err = ensure_assets_with(&m, false, &d, &fake(false)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
