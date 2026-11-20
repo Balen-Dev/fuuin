@@ -1,0 +1,331 @@
+//! Guest asset cache: kernel, rootfs and optional persona pack.
+//!
+//! Artifacts are downloaded into a cache directory on demand and are only ever
+//! used when their SHA-256 matches the manifest embedded in this binary. A
+//! mismatch is always an error; it is never tolerated or silently retried.
+
+use crate::hash::sha256_file;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// GitHub release tag that hosts the guest artifacts.
+pub const GUEST_RELEASE_TAG: &str = "guest-v1";
+
+/// One pinned artifact: file name and expected lowercase hex SHA-256.
+pub struct ArtifactSpec {
+    pub name: &'static str,
+    pub sha256: &'static str,
+}
+
+/// The artifacts required for one architecture.
+pub struct Manifest {
+    pub kernel: ArtifactSpec,
+    pub rootfs: ArtifactSpec,
+    pub persona: Option<ArtifactSpec>,
+}
+
+static AARCH64: Manifest = Manifest {
+    kernel: ArtifactSpec {
+        name: "vmlinux-aarch64",
+        sha256: "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591",
+    },
+    rootfs: ArtifactSpec {
+        name: "rootfs-aarch64.ext4",
+        sha256: "2c0e15e08851be1b37ed9f4d139757ff08af2fa018c42effd41700d784b09a6c",
+    },
+    persona: None,
+};
+
+/// Returns the embedded manifest for `arch`, if artifacts are published for it.
+pub fn manifest_for(arch: &str) -> Option<&'static Manifest> {
+    match arch {
+        "aarch64" => Some(&AARCH64),
+        _ => None,
+    }
+}
+
+/// Paths of verified assets in the cache.
+#[derive(Debug)]
+pub struct Assets {
+    pub kernel: PathBuf,
+    pub rootfs: PathBuf,
+    pub persona: Option<PathBuf>,
+}
+
+/// Fetches a named artifact to `dest`. No progress hook for now.
+pub trait Downloader {
+    fn fetch(&self, name: &str, dest: &Path) -> io::Result<()>;
+}
+
+/// Ensures all required assets for `arch` are cached and verified.
+pub fn ensure_assets(
+    arch: &str,
+    need_persona: bool,
+    cache_dir: &Path,
+    dl: &dyn Downloader,
+) -> io::Result<Assets> {
+    let manifest = manifest_for(arch).ok_or_else(|| {
+        io::Error::other(format!("no guest artifacts are published for {arch} yet"))
+    })?;
+    ensure_assets_with(manifest, need_persona, cache_dir, dl)
+}
+
+/// Core of [`ensure_assets`] with an injectable manifest.
+pub fn ensure_assets_with(
+    manifest: &Manifest,
+    need_persona: bool,
+    cache_dir: &Path,
+    dl: &dyn Downloader,
+) -> io::Result<Assets> {
+    let persona_spec = if need_persona {
+        Some(
+            manifest
+                .persona
+                .as_ref()
+                .ok_or_else(|| io::Error::other("persona pack is not available for this build"))?,
+        )
+    } else {
+        None
+    };
+    fs::create_dir_all(cache_dir)?;
+    let kernel = ensure_one(&manifest.kernel, cache_dir, dl)?;
+    let rootfs = ensure_one(&manifest.rootfs, cache_dir, dl)?;
+    let persona = match persona_spec {
+        Some(spec) => Some(ensure_one(spec, cache_dir, dl)?),
+        None => None,
+    };
+    Ok(Assets {
+        kernel,
+        rootfs,
+        persona,
+    })
+}
+
+fn mismatch(name: &str, expected: &str, actual: &str) -> io::Error {
+    io::Error::other(format!(
+        "checksum mismatch for {name}: expected {expected}, got {actual}"
+    ))
+}
+
+fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io::Result<PathBuf> {
+    let final_path = cache_dir.join(spec.name);
+    if final_path.exists() {
+        let actual = sha256_file(&final_path)?;
+        if actual == spec.sha256 {
+            return Ok(final_path);
+        }
+        fs::remove_file(&final_path)?;
+        return Err(io::Error::other(format!(
+            "cached file {} was removed: expected {}, got {}; run again to download a fresh copy",
+            spec.name, spec.sha256, actual
+        )));
+    }
+    let part = cache_dir.join(format!("{}.part", spec.name));
+    let _ = fs::remove_file(&part);
+    if let Err(e) = dl.fetch(spec.name, &part) {
+        let _ = fs::remove_file(&part);
+        return Err(e);
+    }
+    let actual = match sha256_file(&part) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    if actual != spec.sha256 {
+        let _ = fs::remove_file(&part);
+        return Err(mismatch(spec.name, spec.sha256, &actual));
+    }
+    fs::rename(&part, &final_path)?;
+    Ok(final_path)
+}
+
+/// Default cache directory: `/var/cache/fuuin` as root, else the user cache.
+pub fn default_cache_dir() -> PathBuf {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from("/var/cache/fuuin");
+    }
+    if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(x).join("fuuin");
+    }
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    PathBuf::from(home).join(".cache").join("fuuin")
+}
+
+/// Downloads from the private GitHub release via the authenticated `gh` CLI.
+pub struct ReleaseDownloader;
+
+impl Downloader for ReleaseDownloader {
+    fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+        let dir = dest.parent().unwrap_or_else(|| Path::new("."));
+        let out = Command::new("gh")
+            .args(["release", "download", GUEST_RELEASE_TAG])
+            .args(["--repo", "Balen-Dev/fuuin", "--pattern", name])
+            .arg("--dir")
+            .arg(dir)
+            .arg("--clobber")
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "gh release download failed for {name}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        // gh writes `<dir>/<name>`; move it to the requested destination.
+        let got = dir.join(name);
+        if got != dest {
+            fs::rename(&got, dest)?;
+        }
+        Ok(())
+    }
+}
+
+/// Development downloader: copies artifacts from a local directory.
+pub struct LocalDirDownloader(pub PathBuf);
+
+impl Downloader for LocalDirDownloader {
+    fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+        fs::copy(self.0.join(name), dest).map(|_| ())
+    }
+}
+
+/// `FUUIN_ASSET_DIR` selects the local downloader; otherwise the release one.
+pub fn downloader_from_env() -> Box<dyn Downloader> {
+    match std::env::var_os("FUUIN_ASSET_DIR") {
+        Some(dir) => Box::new(LocalDirDownloader(PathBuf::from(dir))),
+        None => Box::new(ReleaseDownloader),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::sha256_file;
+    use sha2::{Digest, Sha256};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "fuuin-assets-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn hex(b: &[u8]) -> &'static str {
+        Box::leak(format!("{:x}", Sha256::digest(b)).into_boxed_str())
+    }
+
+    fn manifest() -> Manifest {
+        Manifest {
+            kernel: ArtifactSpec {
+                name: "k",
+                sha256: hex(b"kernel"),
+            },
+            rootfs: ArtifactSpec {
+                name: "r",
+                sha256: hex(b"rootfs"),
+            },
+            persona: None,
+        }
+    }
+
+    struct Fake {
+        calls: Cell<u32>,
+        bad: bool,
+    }
+
+    impl Downloader for Fake {
+        fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+            self.calls.set(self.calls.get() + 1);
+            let bytes: &[u8] = if self.bad {
+                b"tampered"
+            } else if name == "k" {
+                b"kernel"
+            } else {
+                b"rootfs"
+            };
+            fs::write(dest, bytes)
+        }
+    }
+
+    fn fake(bad: bool) -> Fake {
+        Fake {
+            calls: Cell::new(0),
+            bad,
+        }
+    }
+
+    #[test]
+    fn cached_file_with_right_checksum_is_accepted() {
+        let d = tmp();
+        fs::write(d.join("k"), b"kernel").unwrap();
+        fs::write(d.join("r"), b"rootfs").unwrap();
+        let f = fake(false);
+        let a = ensure_assets_with(&manifest(), false, &d, &f).unwrap();
+        assert_eq!(a.kernel, d.join("k"));
+        assert!(a.persona.is_none());
+        assert_eq!(f.calls.get(), 0);
+    }
+
+    #[test]
+    fn cached_file_with_wrong_checksum_is_removed_and_rejected() {
+        let d = tmp();
+        fs::write(d.join("k"), b"corrupt").unwrap();
+        let f = fake(false);
+        let err = ensure_assets_with(&manifest(), false, &d, &f).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains('k') && msg.contains(hex(b"kernel")), "{msg}");
+        assert!(!d.join("k").exists());
+        assert_eq!(f.calls.get(), 0);
+    }
+
+    #[test]
+    fn missing_file_is_downloaded_verified_and_no_part_left() {
+        let d = tmp();
+        let f = fake(false);
+        let a = ensure_assets_with(&manifest(), false, &d, &f).unwrap();
+        assert_eq!(f.calls.get(), 2);
+        assert_eq!(sha256_file(&a.kernel).unwrap(), hex(b"kernel"));
+        assert!(!d.join("k.part").exists());
+        assert!(!d.join("r.part").exists());
+    }
+
+    #[test]
+    fn download_with_wrong_bytes_is_rejected_cleanly() {
+        let d = tmp();
+        let f = fake(true);
+        let err = ensure_assets_with(&manifest(), false, &d, &f).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"));
+        assert!(!d.join("k.part").exists());
+        assert!(!d.join("k").exists());
+        assert_eq!(f.calls.get(), 1);
+    }
+
+    #[test]
+    fn persona_required_but_unavailable_is_error() {
+        let d = tmp();
+        let f = fake(false);
+        let err = ensure_assets("aarch64", true, &d, &f).unwrap_err();
+        assert!(err.to_string().contains("persona"));
+        assert_eq!(f.calls.get(), 0);
+    }
+
+    #[test]
+    fn unpublished_arch_is_error() {
+        let d = tmp();
+        let f = fake(false);
+        let err = ensure_assets("x86_64", false, &d, &f).unwrap_err();
+        assert!(err.to_string().contains("x86_64"));
+    }
+}

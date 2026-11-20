@@ -351,6 +351,7 @@ dependencies = [
  "clap",
  "comfy-table",
  "indicatif",
+ "libc",
  "owo-colors",
  "reqwest",
  "serde",
