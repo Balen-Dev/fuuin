@@ -7,6 +7,21 @@ use crate::virustotal::Report;
 
 const MAX_NAMES: usize = 3;
 
+/// Replaces control characters and bidi override/isolate characters with
+/// U+FFFD. VirusTotal strings are attacker-controlled and must not reach the
+/// terminal raw.
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn names_line(names: &[String]) -> String {
     if names.is_empty() {
         return "-".to_string();
@@ -14,7 +29,7 @@ fn names_line(names: &[String]) -> String {
     let mut out = names
         .iter()
         .take(MAX_NAMES)
-        .cloned()
+        .map(|n| sanitize(n))
         .collect::<Vec<_>>()
         .join(", ");
     if names.len() > MAX_NAMES {
@@ -44,7 +59,7 @@ fn verdict(r: &Report, plain: bool) -> String {
 }
 
 pub(crate) fn render_report(r: &Report, plain: bool) -> String {
-    let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_string());
+    let opt = |v: &Option<String>| v.as_deref().map_or_else(|| "-".to_string(), sanitize);
     let mut out = vec![verdict(r, plain)];
     let kv = |k: &str, v: String| {
         if plain {
@@ -53,7 +68,7 @@ pub(crate) fn render_report(r: &Report, plain: bool) -> String {
             format!("{:<11}{v}", k.dimmed())
         }
     };
-    out.push(kv("SHA-256", r.sha256.clone()));
+    out.push(kv("SHA-256", sanitize(&r.sha256)));
     out.push(kv("Type", opt(&r.type_description)));
     out.push(kv("Known names", names_line(&r.names)));
     out.push(kv("First seen", opt(&r.first_seen)));
@@ -67,7 +82,10 @@ pub(crate) fn render_report(r: &Report, plain: bool) -> String {
         });
         t.set_header(vec!["Engine", "Label"]);
         for d in &r.detections {
-            t.add_row(vec![Cell::new(&d.engine), Cell::new(&d.label)]);
+            t.add_row(vec![
+                Cell::new(sanitize(&d.engine)),
+                Cell::new(sanitize(&d.label)),
+            ]);
         }
         out.push(String::new());
         out.push(t.to_string());
@@ -138,6 +156,28 @@ mod tests {
         assert!(s.contains("a.exe, b.exe, c.exe, …"));
         assert!(!s.contains("d.exe"));
         assert!(!s.contains('\x1b'));
+    }
+
+    #[test]
+    fn hostile_strings_are_sanitized() {
+        let mut r = sample();
+        r.names[0] = "\x1b[31mEVIL\x1b[0m".into();
+        r.type_description = Some("t\x1b]0;x\x07".into());
+        r.detections[0].label = "a\u{202e}b".into();
+        r.detections[1].engine = "e\nf".into();
+        for plain in [true, false] {
+            let s = render_report(&r, plain);
+            assert!(!s.contains('\u{202e}'));
+            assert!(!s.contains('\x07'));
+            if plain {
+                assert!(!s.contains('\x1b'));
+            }
+        }
+        assert!(
+            sanitize("a\x1bb\u{2067}")
+                .chars()
+                .all(|c| c != '\x1b' && c != '\u{2067}')
+        );
     }
 
     #[test]

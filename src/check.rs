@@ -21,12 +21,22 @@ pub fn resolve_key(flag: Option<&str>) -> Option<String> {
         .or_else(|| std::env::var(ENV_KEY).ok().as_deref().and_then(non_empty))
 }
 
-fn json_line(sha256: &str, outcome: &str, error: Option<&str>) {
+fn json_line(sha256: &str, outcome: &str, error: Option<&str>) -> String {
     let mut v = serde_json::json!({ "sha256": sha256, "outcome": outcome });
     if let Some(e) = error {
         v["error"] = serde_json::Value::String(e.to_string());
     }
-    println!("{v}");
+    v.to_string()
+}
+
+/// A `Found` report must describe the file we hashed; otherwise it is an error.
+fn verify_hash(outcome: VtOutcome, local: &str) -> VtOutcome {
+    match outcome {
+        VtOutcome::Found(r) if !r.sha256.eq_ignore_ascii_case(local) => {
+            VtOutcome::Network("response hash mismatch".to_string())
+        }
+        other => other,
+    }
 }
 
 fn key_notice() {
@@ -46,7 +56,7 @@ fn key_notice() {
 fn lookup_failed(phase: Option<Phase>, hash: &str, msg: &str, hint: &str) -> ExitCode {
     match phase {
         Some(p) => p.fail(msg, hint),
-        None => json_line(hash, "error", Some(msg)),
+        None => println!("{}", json_line(hash, "error", Some(msg))),
     }
     ExitCode::from(1)
 }
@@ -72,7 +82,7 @@ pub fn run_check(file: &Path, vt_key: Option<&str>, json: bool) -> ExitCode {
 
     let Some(key) = resolve_key(vt_key) else {
         if json {
-            json_line(&hash, "error", Some("no VirusTotal key provided"));
+            println!("{}", json_line(&hash, "no_key", None));
         } else {
             note(format!("SHA-256: {hash}"));
             key_notice();
@@ -95,7 +105,7 @@ pub fn run_check(file: &Path, vt_key: Option<&str>, json: bool) -> ExitCode {
             );
         }
     };
-    match rt.block_on(lookup(&key, &hash)) {
+    match verify_hash(rt.block_on(lookup(&key, &hash)), &hash) {
         VtOutcome::Found(report) => {
             if json {
                 match serde_json::to_string_pretty(&report) {
@@ -115,7 +125,7 @@ pub fn run_check(file: &Path, vt_key: Option<&str>, json: bool) -> ExitCode {
         }
         VtOutcome::Unknown => {
             if json {
-                json_line(&hash, "unknown", None);
+                println!("{}", json_line(&hash, "unknown", None));
             } else {
                 if let Some(p) = phase {
                     p.ok_with("no record");
@@ -155,20 +165,78 @@ pub fn run_check(file: &Path, vt_key: Option<&str>, json: bool) -> ExitCode {
 mod tests {
     use super::*;
 
+    const ENV: &str = "FUUIN_VT_API_KEY";
+
+    /// Restores the prior value of the env var on drop, even on panic.
+    struct EnvGuard(Option<std::ffi::OsString>);
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: this is the only test touching FUUIN_VT_API_KEY; the
+            // restore is guaranteed by this guard running on every exit path.
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(ENV, v),
+                    None => std::env::remove_var(ENV),
+                }
+            }
+        }
+    }
+
     #[test]
     fn resolve_key_flag_env_and_blanks() {
-        // SAFETY: single test owns this env var.
-        unsafe { std::env::remove_var("FUUIN_VT_API_KEY") };
+        let _guard = EnvGuard(std::env::var_os(ENV));
+        // SAFETY: only test touching this variable; `_guard` restores it.
+        unsafe { std::env::remove_var(ENV) };
         assert_eq!(resolve_key(None), None);
         assert_eq!(resolve_key(Some("")), None);
         assert_eq!(resolve_key(Some("  ")), None);
         assert_eq!(resolve_key(Some(" flagkey ")).as_deref(), Some("flagkey"));
-        unsafe { std::env::set_var("FUUIN_VT_API_KEY", " envkey\n") };
+        // SAFETY: only test touching this variable; `_guard` restores it.
+        unsafe { std::env::set_var(ENV, " envkey\n") };
         assert_eq!(resolve_key(None).as_deref(), Some("envkey"));
         assert_eq!(resolve_key(Some("flagkey")).as_deref(), Some("flagkey"));
         assert_eq!(resolve_key(Some("")).as_deref(), Some("envkey"));
-        unsafe { std::env::set_var("FUUIN_VT_API_KEY", "   ") };
+        // SAFETY: only test touching this variable; `_guard` restores it.
+        unsafe { std::env::set_var(ENV, "   ") };
         assert_eq!(resolve_key(None), None);
-        unsafe { std::env::remove_var("FUUIN_VT_API_KEY") };
+    }
+
+    #[test]
+    fn json_outcome_labels() {
+        let v = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+        let nk = v(json_line("abc", "no_key", None));
+        assert_eq!(nk["outcome"], "no_key");
+        assert_eq!(nk["sha256"], "abc");
+        assert!(nk.get("error").is_none());
+        assert_eq!(v(json_line("abc", "unknown", None))["outcome"], "unknown");
+        let e = v(json_line("abc", "error", Some("boom")));
+        assert_eq!(e["outcome"], "error");
+        assert_eq!(e["error"], "boom");
+    }
+
+    #[test]
+    fn hash_mismatch_becomes_network_error() {
+        let report = |h: &str| crate::virustotal::Report {
+            sha256: h.to_string(),
+            malicious: 0,
+            suspicious: 0,
+            undetected: 0,
+            total_engines: 0,
+            type_description: None,
+            names: vec![],
+            first_seen: None,
+            last_seen: None,
+            detections: vec![],
+        };
+        assert_eq!(
+            verify_hash(VtOutcome::Found(report("AB")), "ab"),
+            VtOutcome::Found(report("AB"))
+        );
+        assert_eq!(
+            verify_hash(VtOutcome::Found(report("cd")), "ab"),
+            VtOutcome::Network("response hash mismatch".into())
+        );
+        assert_eq!(verify_hash(VtOutcome::Unknown, "ab"), VtOutcome::Unknown);
     }
 }
