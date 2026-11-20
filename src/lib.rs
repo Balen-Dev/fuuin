@@ -8,6 +8,8 @@ pub mod cli;
 pub mod doctor;
 /// Streaming SHA-256 of files.
 pub mod hash;
+/// Plausible guest user names and hostnames.
+pub mod persona;
 pub mod sandbox;
 pub mod ui;
 pub mod virustotal;
