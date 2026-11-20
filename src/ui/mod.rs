@@ -3,6 +3,8 @@
 //! All output is built by `render_*` functions that return strings, so tests
 //! never depend on a real terminal. Public wrappers print the result.
 
+pub mod report;
+
 use std::io::IsTerminal;
 use std::time::Duration;
 
@@ -17,13 +19,18 @@ fn plain_from(no_color: Option<&str>, forced: Option<&str>, is_tty: bool) -> boo
 
 /// True when output must be plain text (no colour, no spinner, no glyphs).
 pub fn is_plain() -> bool {
-    let no_color = std::env::var("NO_COLOR").ok();
+    plain_for(std::io::stdout().is_terminal())
+}
+
+/// Like [`is_plain`] but keyed on whether stderr is a terminal.
+pub fn is_plain_stderr() -> bool {
+    plain_for(std::io::stderr().is_terminal())
+}
+
+fn plain_for(is_tty: bool) -> bool {
+    let no_color = std::env::var_os("NO_COLOR").is_some();
     let forced = std::env::var("FUUIN_PLAIN").ok();
-    plain_from(
-        no_color.as_deref(),
-        forced.as_deref(),
-        std::io::stdout().is_terminal(),
-    )
+    plain_from(no_color.then_some(""), forced.as_deref(), is_tty)
 }
 
 fn indent(text: &str) -> String {
@@ -114,7 +121,7 @@ pub fn banner() {
 pub fn error_panel(msg: impl AsRef<str>, what_to_do: impl AsRef<str>) {
     eprintln!(
         "{}",
-        render_error_panel(is_plain(), msg.as_ref(), what_to_do.as_ref())
+        render_error_panel(is_plain_stderr(), msg.as_ref(), what_to_do.as_ref())
     );
 }
 

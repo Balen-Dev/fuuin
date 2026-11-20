@@ -1,0 +1,169 @@
+//! Rendering of a VirusTotal [`Report`].
+
+use comfy_table::{Cell, Table, presets};
+use owo_colors::OwoColorize;
+
+use crate::virustotal::Report;
+
+const MAX_NAMES: usize = 3;
+
+fn names_line(names: &[String]) -> String {
+    if names.is_empty() {
+        return "-".to_string();
+    }
+    let mut out = names
+        .iter()
+        .take(MAX_NAMES)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > MAX_NAMES {
+        out.push_str(", …");
+    }
+    out
+}
+
+fn verdict(r: &Report, plain: bool) -> String {
+    let (word, level) = if r.malicious > 0 {
+        ("MALICIOUS", 2)
+    } else if r.suspicious > 0 {
+        ("SUSPICIOUS", 1)
+    } else {
+        ("CLEAN", 0)
+    };
+    let ratio = format!("{}/{} engines flagged", r.malicious, r.total_engines);
+    if plain {
+        return format!("{word}  {ratio}");
+    }
+    let w = match level {
+        2 => word.red().bold().to_string(),
+        1 => word.yellow().bold().to_string(),
+        _ => word.green().bold().to_string(),
+    };
+    format!("{w}  {ratio}")
+}
+
+pub(crate) fn render_report(r: &Report, plain: bool) -> String {
+    let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_string());
+    let mut out = vec![verdict(r, plain)];
+    let kv = |k: &str, v: String| {
+        if plain {
+            format!("{k:<11}{v}")
+        } else {
+            format!("{:<11}{v}", k.dimmed())
+        }
+    };
+    out.push(kv("SHA-256", r.sha256.clone()));
+    out.push(kv("Type", opt(&r.type_description)));
+    out.push(kv("Known names", names_line(&r.names)));
+    out.push(kv("First seen", opt(&r.first_seen)));
+    out.push(kv("Last seen", opt(&r.last_seen)));
+    if !r.detections.is_empty() {
+        let mut t = Table::new();
+        t.load_preset(if plain {
+            presets::ASCII_MARKDOWN
+        } else {
+            presets::UTF8_FULL
+        });
+        t.set_header(vec!["Engine", "Label"]);
+        for d in &r.detections {
+            t.add_row(vec![Cell::new(&d.engine), Cell::new(&d.label)]);
+        }
+        out.push(String::new());
+        out.push(t.to_string());
+    }
+    out.join("\n")
+}
+
+/// Print the report to stdout.
+pub fn print_report(r: &Report) {
+    println!("{}", render_report(r, super::is_plain()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virustotal::Detection;
+
+    fn sample() -> Report {
+        Report {
+            sha256: "ab".repeat(32),
+            malicious: 2,
+            suspicious: 0,
+            undetected: 4,
+            total_engines: 6,
+            type_description: Some("Win32 EXE".into()),
+            names: vec![
+                "a.exe".into(),
+                "b.exe".into(),
+                "c.exe".into(),
+                "d.exe".into(),
+            ],
+            first_seen: Some("2024-01-01".into()),
+            last_seen: Some("2024-02-02".into()),
+            detections: vec![
+                Detection {
+                    engine: "EngineOne".into(),
+                    label: "Trojan.Gen".into(),
+                },
+                Detection {
+                    engine: "EngineTwo".into(),
+                    label: "Win32.Bad".into(),
+                },
+            ],
+        }
+    }
+
+    fn clean() -> Report {
+        Report {
+            sha256: "cd".repeat(32),
+            malicious: 0,
+            suspicious: 0,
+            undetected: 6,
+            total_engines: 6,
+            type_description: None,
+            names: vec![],
+            first_seen: None,
+            last_seen: None,
+            detections: vec![],
+        }
+    }
+
+    #[test]
+    fn malicious_plain_report() {
+        let s = render_report(&sample(), true);
+        assert!(s.contains("MALICIOUS"));
+        assert!(s.contains("2/6"));
+        assert!(s.contains("EngineOne") && s.contains("EngineTwo"));
+        assert!(s.contains("a.exe, b.exe, c.exe, …"));
+        assert!(!s.contains("d.exe"));
+        assert!(!s.contains('\x1b'));
+    }
+
+    #[test]
+    fn styled_report_has_color_and_verdict() {
+        let s = render_report(&sample(), false);
+        assert!(s.contains("MALICIOUS") && s.contains('\x1b'));
+    }
+
+    #[test]
+    fn suspicious_verdict() {
+        let mut r = clean();
+        r.suspicious = 1;
+        assert!(render_report(&r, true).contains("SUSPICIOUS"));
+    }
+
+    #[test]
+    fn clean_report_has_no_table() {
+        let s = render_report(&clean(), true);
+        assert!(s.contains("CLEAN"));
+        assert!(!s.contains("Engine"));
+    }
+
+    #[test]
+    fn report_json_round_trips() {
+        let r = sample();
+        let j = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<Report>(&j).unwrap(), r);
+    }
+}

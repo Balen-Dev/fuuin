@@ -1,5 +1,7 @@
 //! VirusTotal hash lookup client. Only the SHA-256 is sent; never the file.
 
+use std::time::Duration;
+
 pub mod model;
 
 pub use model::{Detection, Report, parse_report};
@@ -30,12 +32,14 @@ pub fn classify_status(status: u16, retry_after: Option<u64>) -> Option<VtOutcom
 /// Looks up a SHA-256 on VirusTotal. The API key is never logged or put in errors.
 pub async fn lookup(key: &str, sha256: &str) -> VtOutcome {
     let url = format!("https://www.virustotal.com/api/v3/files/{sha256}");
-    let resp = match reqwest::Client::new()
-        .get(url)
-        .header("x-apikey", key)
-        .send()
-        .await
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
     {
+        Ok(c) => c,
+        Err(e) => return VtOutcome::Network(e.without_url().to_string()),
+    };
+    let resp = match client.get(url).header("x-apikey", key).send().await {
         Ok(r) => r,
         Err(e) => return VtOutcome::Network(e.without_url().to_string()),
     };
