@@ -1,0 +1,17 @@
+[package]
+name = "fuuin"
+version = "0.1.0"
+edition = "2024"
+description = "Private local malware analysis: VirusTotal hash lookup and Firecracker MicroVM sandbox"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "fuuin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fuuin"
+path = "src/main.rs"
+
+[dependencies]
