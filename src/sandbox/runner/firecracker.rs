@@ -3,6 +3,7 @@
 //! The HTTP client is a minimal hand-rolled HTTP/1.1 over `UnixStream`: one
 //! connection per request, `PUT` with a JSON body, status line parsed.
 
+use super::net::GuestNet;
 use super::session::run_quiet;
 use serde::Serialize;
 use std::fs;
@@ -55,6 +56,20 @@ pub struct Drive {
 }
 
 #[derive(Debug, Serialize, PartialEq)]
+pub struct NetworkInterface {
+    pub iface_id: String,
+    pub guest_mac: String,
+    pub host_dev_name: String,
+}
+
+/// The guest NIC: a host tap and the MAC the guest sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetIface {
+    pub tap: String,
+    pub mac: String,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Action {
     pub action_type: String,
 }
@@ -69,6 +84,8 @@ pub struct VmConfig {
     pub rootfs: PathBuf,
     pub sample_disk: Option<PathBuf>,
     pub boot_args: String,
+    /// The guest's `eth0`. The tap must exist before `InstanceStart`.
+    pub net: Option<NetIface>,
 }
 
 impl VmConfig {
@@ -112,18 +129,33 @@ impl VmConfig {
                 }),
             ));
         }
+        if let Some(n) = &self.net {
+            reqs.push((
+                "/network-interfaces/eth0".to_string(),
+                json(&NetworkInterface {
+                    iface_id: "eth0".into(),
+                    guest_mac: n.mac.clone(),
+                    host_dev_name: n.tap.clone(),
+                }),
+            ));
+        }
         reqs
     }
 }
 
-/// Kernel command line: the PINNED boot line plus `tz=` and `time=`.
-pub fn boot_args(tz: Option<&str>, epoch_secs: u64) -> String {
+/// Kernel command line: the PINNED boot line plus `tz=`, `time=` and the
+/// guest network parameters (`net.addr=`, `net.gw=`, `net.dns=`).
+pub(crate) fn boot_args(tz: Option<&str>, epoch_secs: u64, net: &GuestNet) -> String {
     let mut s = String::from(BOOT_LINE);
     if let Some(tz) = tz.filter(|t| valid_tz(t)) {
         s.push_str(" tz=");
         s.push_str(tz);
     }
     s.push_str(&format!(" time={epoch_secs}"));
+    s.push_str(&format!(
+        " net.addr={} net.gw={} net.dns={}",
+        net.addr, net.gw, net.dns
+    ));
     s
 }
 
@@ -459,26 +491,57 @@ mod tests {
             rootfs: PathBuf::from("/run/x/work/rootfs.ext4"),
             sample_disk: Some(PathBuf::from("/run/x/work/data.ext4")),
             boot_args: boot,
+            net: Some(NetIface {
+                tap: "fc-a1b2c3".into(),
+                mac: "3c:fd:fe:12:34:56".into(),
+            }),
         }
+    }
+
+    fn gnet(choice: crate::cli::NetChoice) -> GuestNet {
+        super::super::net::guest_net(33, choice, Some("192.168.5.2"))
+    }
+
+    fn args(tz: Option<&str>, epoch: u64) -> String {
+        boot_args(tz, epoch, &gnet(crate::cli::NetChoice::Off))
     }
 
     #[test]
     fn boot_args_has_contract_line_tz_time_and_no_branding() {
-        let a = boot_args(Some("Asia/Baghdad"), 1_763_700_000);
+        let a = args(Some("Asia/Baghdad"), 1_763_700_000);
         assert!(a.starts_with(BOOT_LINE), "{a}");
         assert!(a.contains(" tz=Asia/Baghdad"), "{a}");
         assert!(a.contains(" time=1763700000"), "{a}");
         assert!(!a.to_lowercase().contains("fuuin"), "{a}");
-        let no_tz = boot_args(None, 5);
+        let no_tz = args(None, 5);
         assert!(no_tz.starts_with(BOOT_LINE) && !no_tz.contains("tz="));
-        assert!(no_tz.ends_with(" time=5"));
+        assert!(no_tz.contains(" time=5"));
         // An unsafe tz is dropped rather than injected.
-        assert!(!boot_args(Some("a b=c"), 5).contains("tz="));
+        assert!(!args(Some("a b=c"), 5).contains("tz="));
+    }
+
+    #[test]
+    fn boot_args_carry_network_in_both_modes() {
+        use crate::cli::NetChoice;
+        for (choice, dns) in [
+            (NetChoice::On, "192.168.5.2"),
+            (NetChoice::Off, "172.16.33.1"),
+        ] {
+            let a = boot_args(Some("Europe/Berlin"), 42, &gnet(choice));
+            assert!(a.contains(" net.addr=172.16.33.2/30"), "{a}");
+            assert!(a.contains(" net.gw=172.16.33.1"), "{a}");
+            assert!(a.contains(&format!(" net.dns={dns}")), "{a}");
+            assert!(!a.to_lowercase().contains("fuuin"), "{a}");
+            // Every parameter is one whitespace-free word.
+            for w in a.split(' ') {
+                assert!(!w.is_empty(), "{a}");
+            }
+        }
     }
 
     #[test]
     fn api_requests_shape() {
-        let reqs = sample_vm(boot_args(None, 1)).api_requests();
+        let reqs = sample_vm(args(None, 1)).api_requests();
         let paths: Vec<&str> = reqs.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
             paths,
@@ -486,7 +549,8 @@ mod tests {
                 "/machine-config",
                 "/boot-source",
                 "/drives/rootfs",
-                "/drives/data"
+                "/drives/data",
+                "/network-interfaces/eth0"
             ]
         );
         let v: Vec<serde_json::Value> = reqs
@@ -502,6 +566,9 @@ mod tests {
         assert_eq!(v[3]["is_read_only"], true);
         assert_eq!(v[3]["is_root_device"], false);
         assert_eq!(v[3]["path_on_host"], "data.ext4");
+        assert_eq!(v[4]["iface_id"], "eth0");
+        assert_eq!(v[4]["guest_mac"], "3c:fd:fe:12:34:56");
+        assert_eq!(v[4]["host_dev_name"], "fc-a1b2c3");
     }
 
     #[test]
@@ -509,7 +576,7 @@ mod tests {
         let password = format!("marker-{}", crate::persona::random_hex(16));
         // The password is in scope alongside the config, as in the runner.
         let _shadow_input = format!("root:{password}");
-        let vm = sample_vm(boot_args(Some("Europe/Berlin"), 42));
+        let vm = sample_vm(args(Some("Europe/Berlin"), 42));
         let mut all = String::new();
         for (p, b) in vm.api_requests() {
             all.push_str(&p);
@@ -524,8 +591,9 @@ mod tests {
 
     #[test]
     fn no_drive_for_missing_sample() {
-        let mut vm = sample_vm(boot_args(None, 1));
+        let mut vm = sample_vm(args(None, 1));
         vm.sample_disk = None;
+        vm.net = None;
         assert_eq!(vm.api_requests().len(), 3);
     }
 

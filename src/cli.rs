@@ -75,7 +75,8 @@ struct Cli {
     /// Deny guest network access (with --sandbox; asked if neither is given)
     #[arg(long, conflicts_with_all = ["check", "doctor"])]
     no_net: bool,
-    /// Guest root password (with --sandbox)
+    /// Guest root password (with --sandbox). Visible to other users in `ps`
+    /// and kept in shell history; leave it out to be prompted, which is safer
     #[arg(long, value_name = "PW", conflicts_with_all = ["check", "doctor"])]
     root_password: Option<String>,
     /// Guest user name (with --sandbox)

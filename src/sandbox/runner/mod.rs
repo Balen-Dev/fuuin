@@ -13,6 +13,7 @@ pub mod assets;
 pub mod console;
 pub mod disk;
 pub mod firecracker;
+pub mod net;
 pub mod rootfs;
 pub mod session;
 
@@ -155,20 +156,34 @@ struct RawRunnerArgs {
     disk: u32,
 }
 
+/// Where the front puts the password file, and its name prefix.
+pub const PASSWORD_DIR: &str = "/dev/shm";
+pub const PASSWORD_PREFIX: &str = "fuuin-pw-";
+
 /// Reads the root password from `path` and unlinks the file straight away,
-/// whether or not the read worked. Symlinks and non-regular files are
-/// refused (and still unlinked). One trailing newline is dropped.
+/// whether or not the read worked. Only a file directly under `/dev/shm`
+/// named `fuuin-pw-*` is accepted (and only such a path is ever unlinked);
+/// it is opened without following symlinks and must be a regular file with
+/// mode 0600. One trailing newline is dropped.
 pub fn take_password_file(path: &Path) -> io::Result<String> {
-    let read = (|| {
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.file_type().is_file() {
-            return Err(io::Error::other(format!(
-                "{} is not a regular file",
-                path.display()
-            )));
-        }
-        fs::read_to_string(path)
-    })();
+    take_password_file_in(Path::new(PASSWORD_DIR), path)
+}
+
+fn take_password_file_in(dir: &Path, path: &Path) -> io::Result<String> {
+    let named_ok = path.parent() == Some(dir)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(PASSWORD_PREFIX) && n.len() > PASSWORD_PREFIX.len());
+    if !named_ok {
+        return Err(io::Error::other(format!(
+            "{} is not a password file the front created ({}/{}*)",
+            path.display(),
+            dir.display(),
+            PASSWORD_PREFIX
+        )));
+    }
+    let read = read_private_file(path);
     let removed = fs::remove_file(path);
     let mut pw = read?;
     removed?;
@@ -176,6 +191,34 @@ pub fn take_password_file(path: &Path) -> io::Result<String> {
         pw.pop();
     }
     Ok(pw)
+}
+
+/// Opens `path` with `O_NOFOLLOW | O_NONBLOCK` (no symlink, no FIFO hang)
+/// and reads it only if `fstat` shows a regular file with mode 0600.
+fn read_private_file(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        return Err(io::Error::other(format!(
+            "{} has mode {:o}, not 600",
+            path.display(),
+            meta.mode() & 0o7777
+        )));
+    }
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
 }
 
 /// Prefix of the RAM staging dirs the macOS front creates under `/dev/shm`.
@@ -358,9 +401,6 @@ fn session_main(
         rootfs::valid_hostname,
         "hostname",
     )?;
-    if opts.net == NetChoice::On {
-        note("networking is not wired up yet; the guest boots without a network");
-    }
     if opts.lived_in {
         note("--lived-in is accepted but the persona pack is not applied yet");
     }
@@ -498,6 +538,16 @@ fn boot_and_attach(
         "Check that e2fsprogs (mkfs.ext4) is installed on the Linux host.",
         || disk::build_sample_disk(&opts.sample, &data_img),
     )?;
+    // Declared before Firecracker, so on an early return Firecracker is
+    // dropped (stopped) first and the tap and rules go after it.
+    let mut netdev = step(
+        match opts.net {
+            NetChoice::On => "Connecting guest network (internet allowed)",
+            NetChoice::Off => "Connecting guest network (no internet)",
+        },
+        "Check that iproute2 and iptables are installed and the runner is root.",
+        || net::setup_net(sess.id(), opts.net),
+    )?;
 
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -509,7 +559,15 @@ fn boot_and_attach(
         kernel,
         rootfs: rootfs_img,
         sample_disk: Some(data_img),
-        boot_args: firecracker::boot_args(firecracker::host_timezone().as_deref(), epoch),
+        boot_args: firecracker::boot_args(
+            firecracker::host_timezone().as_deref(),
+            epoch,
+            netdev.guest(),
+        ),
+        net: Some(firecracker::NetIface {
+            tap: netdev.tap().to_string(),
+            mac: netdev.mac().to_string(),
+        }),
     };
     let jail = JailSpec {
         id: sess.id().to_string(),
@@ -545,6 +603,12 @@ fn boot_and_attach(
         "Kill the leftover firecracker process by hand.",
         || fc.stop(Duration::from_secs(3)),
     );
+    let unplugged = step(
+        "Removing guest network",
+        "Check `ip link` for fc-* devices and `iptables -S` for leftover rules.",
+        || netdev.teardown(),
+    );
+    let stopped = stopped.and(unplugged);
     match attached {
         Ok(reason) => stopped.map(|()| reason),
         Err(e) => {
@@ -699,35 +763,95 @@ mod tests {
         }
     }
 
-    fn tmp_file(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("fuuin-pwtest-{}-{tag}", std::process::id()));
-        let _ = fs::remove_file(&p);
-        p
+    /// A private scratch dir standing in for `/dev/shm`.
+    fn shm(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pwtest-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir(&d).unwrap();
+        d
+    }
+
+    fn write_mode(p: &Path, body: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(p, body).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
     }
 
     #[test]
     fn password_file_is_read_and_unlinked() {
-        let p = tmp_file("ok");
-        fs::write(&p, "s3cret\n").unwrap();
-        assert_eq!(take_password_file(&p).unwrap(), "s3cret");
+        let d = shm("ok");
+        let p = d.join("fuuin-pw-AbC123");
+        write_mode(&p, "s3cret\n", 0o600);
+        assert_eq!(take_password_file_in(&d, &p).unwrap(), "s3cret");
         assert!(!p.exists());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
-    fn password_symlink_refused_and_unlinked() {
-        let target = tmp_file("target");
-        fs::write(&target, "x").unwrap();
-        let link = tmp_file("link");
+    fn password_file_wrong_mode_refused_and_unlinked() {
+        let d = shm("mode");
+        let p = d.join("fuuin-pw-AbC123");
+        write_mode(&p, "s3cret", 0o644);
+        assert!(take_password_file_in(&d, &p).is_err());
+        assert!(!p.exists(), "our own file must still be removed");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn password_file_outside_shm_is_never_touched() {
+        let d = shm("outside");
+        let sub = d.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let other = std::env::temp_dir().join(format!("pwtest-{}-x", std::process::id()));
+        fs::create_dir_all(&other).unwrap();
+        let cases = [
+            d.join("other-name"),
+            d.join("fuuin-pw-"),
+            sub.join("fuuin-pw-AbC123"),
+            other.join("fuuin-pw-AbC123"),
+        ];
+        for p in &cases {
+            write_mode(p, "x", 0o600);
+            assert!(take_password_file_in(&d, p).is_err(), "{}", p.display());
+            assert!(p.exists(), "{} was unlinked", p.display());
+        }
+        let dotted = d.join("sub").join("..").join("fuuin-pw-dotdot");
+        write_mode(&d.join("fuuin-pw-dotdot"), "x", 0o600);
+        assert!(take_password_file_in(&d, &dotted).is_err());
+        assert!(d.join("fuuin-pw-dotdot").exists());
+        fs::remove_dir_all(&d).unwrap();
+        fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn password_symlink_refused_target_untouched() {
+        let d = shm("link");
+        let target = d.join("target");
+        write_mode(&target, "x", 0o600);
+        let link = d.join("fuuin-pw-link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(take_password_file(&link).is_err());
+        assert!(take_password_file_in(&d, &link).is_err());
         assert!(fs::symlink_metadata(&link).is_err(), "link left behind");
-        assert!(target.exists(), "symlink target must not be touched");
-        fs::remove_file(&target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "x");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn password_fifo_refused_without_blocking() {
+        let d = shm("fifo");
+        let p = d.join("fuuin-pw-fifo");
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo on a NUL-terminated path in our own scratch dir.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(take_password_file_in(&d, &p).is_err());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn missing_password_file_errors() {
-        assert!(take_password_file(&tmp_file("missing")).is_err());
+        let d = shm("missing");
+        assert!(take_password_file_in(&d, &d.join("fuuin-pw-none")).is_err());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

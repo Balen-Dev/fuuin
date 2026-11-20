@@ -15,7 +15,9 @@ use std::process::{Command, ExitCode, ExitStatus};
 use crate::cli::NetChoice;
 use crate::doctor::{Platform, current_platform};
 use crate::sandbox::lima::{self, INSTANCE, LimaState};
-use crate::sandbox::runner::{RunnerArgs, STAGING_PREFIX, install_stop_handlers, rootfs};
+use crate::sandbox::runner::{
+    PASSWORD_DIR, PASSWORD_PREFIX, RunnerArgs, STAGING_PREFIX, install_stop_handlers, rootfs,
+};
 use crate::ui::{self, Phase, error_panel, note};
 
 /// Path of the runner inside the Lima VM.
@@ -273,6 +275,38 @@ fn teardown_panel() {
     );
 }
 
+/// `sudo` flag that keeps the analyst's plain-output choice for the runner.
+const PRESERVE_ENV: &str = "--preserve-env=FUUIN_PLAIN,NO_COLOR";
+
+/// Start of the runner command inside the Lima VM. The ssh session does not
+/// carry the Mac's environment, so the plain-output variables that are set
+/// here are re-set with `env` (fixed values only) before `sudo` keeps them.
+fn vm_runner_prefix(no_color: bool, plain: Option<&str>) -> Vec<String> {
+    let mut env = Vec::new();
+    if no_color {
+        env.push("NO_COLOR=1");
+    }
+    if plain == Some("1") {
+        env.push("FUUIN_PLAIN=1");
+    }
+    let mut v: Vec<String> = Vec::new();
+    if !env.is_empty() {
+        v.push("env".into());
+        v.extend(env.iter().map(|e| e.to_string()));
+    }
+    v.extend(["sudo".to_string(), PRESERVE_ENV.to_string()]);
+    v
+}
+
+/// Writes stdin into the file named by `$1`; the path is an argument, never
+/// part of the script text.
+fn pw_write_argv(path: &str) -> Vec<String> {
+    ["sh", "-c", "cat > \"$1\"", "sh", path]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 fn detach_note() {
     note("Detach with Ctrl-] pressed three times within two seconds; that ends the session.");
 }
@@ -406,16 +440,24 @@ fn run_macos(req: &SandboxRequest) -> Result<ExitCode, ()> {
         "Handing over root password",
         "Check that the Linux VM is running.",
         || {
-            let script =
-                "umask 077; f=$(mktemp /dev/shm/fuuin-pw-XXXXXXXX) && cat > \"$f\" && echo \"$f\"";
+            // Two steps: create (mktemp: O_EXCL, mode 0600) and register
+            // the file for cleanup first, then pipe the password into it,
+            // so a failure in between can never leave an untracked file.
+            let tmpl = format!("{PASSWORD_DIR}/{PASSWORD_PREFIX}XXXXXXXX");
             let f = vm_out(
-                lima::shell_with_stdin(INSTANCE, &["sh", "-c", script], password.as_bytes()),
-                "writing the password file",
+                lima::shell(INSTANCE, &["mktemp", &tmpl]),
+                "creating the password file",
             )?;
-            if !f.starts_with("/dev/shm/fuuin-pw-") {
+            if !f.starts_with(&format!("{PASSWORD_DIR}/{PASSWORD_PREFIX}")) {
                 return Err(io::Error::other(format!("unexpected password file {f:?}")));
             }
             scratch.paths.push(f.clone());
+            let argv = pw_write_argv(&f);
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            vm_out(
+                lima::shell_with_stdin(INSTANCE, &argv, password.as_bytes()),
+                "writing the password file",
+            )?;
             Ok(f)
         },
     )?;
@@ -433,7 +475,12 @@ fn run_macos(req: &SandboxRequest) -> Result<ExitCode, ()> {
         disk_gib: res.disk_gib,
     }
     .to_args();
-    let mut argv = vec!["sudo", VM_RUNNER, "__run-sandbox"];
+    let prefix = vm_runner_prefix(
+        std::env::var_os("NO_COLOR").is_some(),
+        std::env::var("FUUIN_PLAIN").ok().as_deref(),
+    );
+    let mut argv: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    argv.extend([VM_RUNNER, "__run-sandbox"]);
     argv.extend(args.iter().map(String::as_str));
 
     detach_note();
@@ -500,6 +547,7 @@ fn run_linux(req: &SandboxRequest) -> Result<ExitCode, ()> {
     .to_args();
     detach_note();
     let status = Command::new("sudo")
+        .arg(PRESERVE_ENV)
         .arg(&exe)
         .arg("__run-sandbox")
         .args(&args)
@@ -511,7 +559,10 @@ fn run_linux(req: &SandboxRequest) -> Result<ExitCode, ()> {
 fn write_local_password(password: &str) -> io::Result<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let path = Path::new("/dev/shm").join(format!("fuuin-pw-{}", crate::persona::random_hex(16)));
+    let path = Path::new(PASSWORD_DIR).join(format!(
+        "{PASSWORD_PREFIX}{}",
+        crate::persona::random_hex(16)
+    ));
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -529,6 +580,34 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn vm_runner_prefix_forwards_plain_choice() {
+        assert_eq!(vm_runner_prefix(false, None), ["sudo", PRESERVE_ENV]);
+        assert_eq!(
+            vm_runner_prefix(true, Some("1")),
+            ["env", "NO_COLOR=1", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
+        );
+        assert_eq!(
+            vm_runner_prefix(true, Some("$(evil)")),
+            ["env", "NO_COLOR=1", "sudo", PRESERVE_ENV]
+        );
+        assert_eq!(
+            vm_runner_prefix(false, Some("1")),
+            ["env", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
+        );
+    }
+
+    #[test]
+    fn password_write_takes_path_as_argument() {
+        let p = "/dev/shm/fuuin-pw-AbC12345";
+        let a = pw_write_argv(p);
+        assert_eq!(a[0], "sh");
+        assert_eq!(a[1], "-c");
+        assert!(a[2].contains("cat > \"$1\""), "{a:?}");
+        assert!(!a[2].contains(p));
+        assert_eq!(a.last().map(String::as_str), Some(p));
+    }
 
     #[test]
     fn size_parser_accepts_units() {

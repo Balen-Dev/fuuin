@@ -485,3 +485,444 @@ fn rejects_system_account_user() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Networking: `--no-net` lets nothing out, `--net` does, both look connected.
+// Run as root in the Lima VM, one at a time (`--test-threads=1`).
+// ---------------------------------------------------------------------------
+
+/// Output of a host command (stdout and stderr).
+fn host_cmd(argv: &[&str]) -> String {
+    let out = std::process::Command::new(argv[0])
+        .args(&argv[1..])
+        .output()
+        .unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Address of the host's default-route interface (the `src` of the route
+/// to the internet).
+fn host_ip() -> String {
+    let r = host_cmd(&["ip", "-o", "-4", "route", "get", "1.1.1.1"]);
+    let w: Vec<&str> = r.split_whitespace().collect();
+    let i = w.iter().position(|x| *x == "src").expect("no src in route");
+    w[i + 1].to_string()
+}
+
+fn ip_forward() -> String {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn fc_taps() -> Vec<String> {
+    std::fs::read_dir("/sys/class/net")
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("fc-"))
+        .collect()
+}
+
+/// Every firewall line that mentions a session tap or subnet.
+fn session_rules() -> Vec<String> {
+    let mut v = Vec::new();
+    for argv in [
+        &["iptables", "-w", "-S"][..],
+        &["iptables", "-w", "-t", "nat", "-S"],
+        &["ip6tables", "-w", "-S"],
+    ] {
+        for l in host_cmd(argv).lines() {
+            if l.contains("fc-") || l.contains("172.16.") {
+                v.push(format!("{}: {l}", argv.join(" ")));
+            }
+        }
+    }
+    v
+}
+
+/// What a TCP and a UDP listener on the host's address saw.
+#[derive(Default, Debug)]
+struct Heard {
+    tcp: Vec<String>,
+    udp: Vec<String>,
+}
+
+struct Listeners {
+    tcp_port: u16,
+    udp_port: u16,
+    heard: Arc<Mutex<Heard>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Listeners {
+    fn start(ip: &str) -> Listeners {
+        let tcp = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let udp = std::net::UdpSocket::bind((ip, 0)).unwrap();
+        let (tcp_port, udp_port) = (
+            tcp.local_addr().unwrap().port(),
+            udp.local_addr().unwrap().port(),
+        );
+        tcp.set_nonblocking(true).unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let heard = Arc::new(Mutex::new(Heard::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, s) = (heard.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                match tcp.accept() {
+                    Ok((mut c, peer)) => {
+                        let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut b = [0u8; 512];
+                        let n = c.read(&mut b).unwrap_or(0);
+                        let first = String::from_utf8_lossy(&b[..n])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let _ = c.write_all(
+                            b"HTTP/1.0 200 OK\r\nContent-Length: 13\r\n\r\nLISTENER-HIT\n",
+                        );
+                        h.lock().unwrap().tcp.push(format!("{peer} {first:?}"));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        });
+        let (h, s) = (heard.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut b = [0u8; 512];
+            while !s.load(Ordering::SeqCst) {
+                if let Ok((n, peer)) = udp.recv_from(&mut b) {
+                    let text = String::from_utf8_lossy(&b[..n]).trim().to_string();
+                    h.lock().unwrap().udp.push(format!("{peer} {text:?}"));
+                }
+            }
+        });
+        Listeners {
+            tcp_port,
+            udp_port,
+            heard,
+            stop,
+        }
+    }
+}
+
+impl Drop for Listeners {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Host-side view of a session while the guest runs.
+struct Midrun {
+    taps: Vec<String>,
+    tap_owner: String,
+    rules: Vec<String>,
+    counters: String,
+    forward: String,
+}
+
+/// Boots one session with `net`, types `script` into the guest shell, waits
+/// for `END-2-NET`, records the host view, stops. Returns the serial log.
+fn net_session(net: NetChoice, script: &str) -> (String, Midrun) {
+    assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
+    assert!(std::env::var_os("FUUIN_ROOT_PASSWORD").is_some());
+    assert!(session_mounts().is_empty(), "stale session mounts present");
+    assert!(fc_taps().is_empty(), "stale fc-* taps present");
+    let dir = std::env::temp_dir().join(format!("sbx-net-{}-{net:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("hello-elf");
+    std::fs::write(&sample, tiny_elf()).unwrap();
+
+    let serial = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stdin_slot = Arc::new(Mutex::new(None));
+    let (s2, i2) = (serial.clone(), stdin_slot.clone());
+    let console = Console::Piped(Box::new(move |stdin, mut stdout| {
+        *i2.lock().unwrap() = Some(stdin);
+        std::thread::spawn(move || {
+            let mut b = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut b) {
+                if n == 0 {
+                    break;
+                }
+                s2.lock().unwrap().extend_from_slice(&b[..n]);
+            }
+        });
+    }));
+    static STOP: AtomicBool = AtomicBool::new(false);
+    STOP.store(false, Ordering::SeqCst);
+    let opts = RunOpts {
+        net,
+        ..sandbox_opts(&sample, None)
+    };
+    let runner = std::thread::spawn(move || run_with(opts, console, &STOP));
+    let booted = wait_for(
+        &serial,
+        "(automatic login)",
+        Duration::from_secs(90),
+        &runner,
+    );
+    let mut done = false;
+    let mut mid = None;
+    if booted {
+        std::thread::sleep(Duration::from_secs(2));
+        if let Some(stdin) = stdin_slot.lock().unwrap().as_mut() {
+            stdin
+                .write_all(format!("{script}; echo END-$((1+1))-NET\n").as_bytes())
+                .unwrap();
+        }
+        done = wait_for(&serial, "END-2-NET", Duration::from_secs(90), &runner);
+        let taps = fc_taps();
+        let tap_owner = taps
+            .first()
+            .and_then(|t| std::fs::read_to_string(format!("/sys/class/net/{t}/owner")).ok())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        mid = Some(Midrun {
+            taps,
+            tap_owner,
+            rules: session_rules(),
+            counters: [
+                host_cmd(&["iptables", "-w", "-L", "INPUT", "-v", "-n", "-x"]),
+                host_cmd(&["iptables", "-w", "-L", "FORWARD", "-v", "-n", "-x"]),
+                host_cmd(&[
+                    "iptables",
+                    "-w",
+                    "-t",
+                    "nat",
+                    "-L",
+                    "POSTROUTING",
+                    "-v",
+                    "-n",
+                    "-x",
+                ]),
+            ]
+            .join(""),
+            forward: ip_forward(),
+        });
+    }
+    STOP.store(true, Ordering::SeqCst);
+    let code = runner.join().expect("runner thread panicked");
+    let log = String::from_utf8_lossy(&serial.lock().unwrap()).into_owned();
+    std::fs::write(dir.join("serial.log"), &log).unwrap();
+    assert!(booted, "guest never reached the autologin console");
+    assert!(done, "guest script did not finish:\n{log}");
+    assert_eq!(
+        format!("{code:?}"),
+        format!("{:?}", std::process::ExitCode::SUCCESS)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    (log, mid.unwrap())
+}
+
+/// The guest's answer to the script, from the typed command onwards.
+fn guest_part(log: &str) -> String {
+    let i = log.rfind("END-$((1+1))-NET").unwrap_or(0);
+    log[i..].replace('\r', "")
+}
+
+fn value_after(text: &str, key: &str) -> Option<String> {
+    let i = text.find(key)?;
+    Some(
+        text[i + key.len()..]
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .collect(),
+    )
+}
+
+/// Shared guest script: show the interface, then try the host listeners and
+/// a DNS lookup through the configured nameserver.
+fn probe_script(host: &str, tcp: u16, udp: u16) -> String {
+    format!(
+        "ip -4 -o addr show dev eth0; ip -o link show dev eth0; ip route; \
+         echo MAC=$(cat /sys/class/net/eth0/address); \
+         grep nameserver /etc/resolv.conf; \
+         curl -sS --max-time 3 http://{host}:{tcp}/; echo CURL-RC=$?; \
+         echo udp-probe > /dev/udp/{host}/{udp}; echo UDP-RC=$?; \
+         timeout 8 nslookup example.com; echo DNS-RC=$?"
+    )
+}
+
+fn assert_looks_connected(out: &str) {
+    let addr = value_after(out, "inet ").expect("eth0 has no IPv4 address");
+    assert!(
+        addr.starts_with("172.16.") && addr.ends_with(".2/30"),
+        "eth0 address {addr}"
+    );
+    let gw = addr.trim_end_matches(".2/30").to_string() + ".1";
+    assert!(
+        out.contains(&format!("default via {gw} dev eth0")),
+        "no default route via {gw}: {out}"
+    );
+    assert!(out.contains("state UP"), "eth0 not up: {out}");
+    let mac = value_after(out, "MAC=").unwrap();
+    assert!(
+        !mac.starts_with("06:00:ac"),
+        "Firecracker default MAC {mac}"
+    );
+    assert_eq!(mac.len(), 17, "{mac}");
+    assert!(out.contains("nameserver "), "no nameserver: {out}");
+}
+
+/// No tap, rule, or forwarding change survives a session.
+fn assert_net_clean(what: &str, forward_before: &str) {
+    assert!(fc_taps().is_empty(), "{what}: taps left: {:?}", fc_taps());
+    let rules = session_rules();
+    assert!(rules.is_empty(), "{what}: rules left: {rules:#?}");
+    assert_eq!(ip_forward(), forward_before, "{what}: ip_forward changed");
+    println!(
+        "{what}: no fc-* tap, no tap/subnet rule in iptables/ip6tables (filter, nat), \
+         ip_forward={forward_before} as before"
+    );
+}
+
+fn print_mid(what: &str, mid: &Midrun) {
+    println!(
+        "----- {what}: host view while the guest ran -----\n\
+         taps: {:?} (owner uid {})\nip_forward: {}\nrules:\n{}\ncounters:\n{}-----",
+        mid.taps,
+        mid.tap_owner,
+        mid.forward,
+        mid.rules.join("\n"),
+        mid.counters
+    );
+}
+
+#[test]
+#[ignore = "boots a MicroVM with --no-net; run as root inside the Lima VM"]
+fn no_net_blocks_egress() {
+    // Run with forwarding already on (as on a host with Docker or another
+    // --net session), so the DROP rules, not the sysctl, must stop egress.
+    let forward_original = ip_forward();
+    std::fs::write("/proc/sys/net/ipv4/ip_forward", "1\n").unwrap();
+    let restore = RestoreForward(forward_original.clone());
+    let forward_before = ip_forward();
+    let host = host_ip();
+    let l = Listeners::start(&host);
+    let script = probe_script(&host, l.tcp_port, l.udp_port)
+        + "; curl -sS --max-time 3 http://1.1.1.1/ >/dev/null; echo EXT-RC=$?";
+    let (log, mid) = net_session(NetChoice::Off, &script);
+    // Give late packets a moment before reading the listeners.
+    std::thread::sleep(Duration::from_secs(1));
+    let heard = std::mem::take(&mut *l.heard.lock().unwrap());
+    let out = guest_part(&log);
+    println!("----- --no-net guest output -----\n{out}\n-----");
+    print_mid("--no-net", &mid);
+    println!(
+        "listener {host} tcp:{} udp:{} heard: {heard:?}",
+        l.tcp_port, l.udp_port
+    );
+
+    assert_looks_connected(&out);
+    assert!(heard.tcp.is_empty(), "TCP got through: {:?}", heard.tcp);
+    assert!(heard.udp.is_empty(), "UDP got through: {:?}", heard.udp);
+    let curl = value_after(&out, "CURL-RC=").unwrap();
+    assert_ne!(curl, "0", "curl to the host succeeded");
+    assert!(!out.contains("LISTENER-HIT"));
+    assert_ne!(value_after(&out, "DNS-RC=").unwrap(), "0", "DNS resolved");
+    assert_ne!(
+        value_after(&out, "EXT-RC=").unwrap(),
+        "0",
+        "internet reached"
+    );
+    let gw = value_after(&out, "inet ")
+        .unwrap()
+        .trim_end_matches(".2/30")
+        .to_string()
+        + ".1";
+    assert!(
+        out.contains(&format!("nameserver {gw}")),
+        "--no-net DNS should be the gateway {gw}: {out}"
+    );
+    assert_eq!(mid.taps.len(), 1);
+    assert_eq!(mid.tap_owner, "60500", "tap not owned by the jailer uid");
+    assert!(
+        mid.rules
+            .iter()
+            .any(|r| r.contains("-A INPUT -i fc-") && r.ends_with("-j DROP")),
+        "{:#?}",
+        mid.rules
+    );
+    assert!(!mid.rules.iter().any(|r| r.contains("MASQUERADE")));
+    assert_eq!(mid.forward, forward_before, "--no-net touched ip_forward");
+    let in_drops = drop_count(&mid.counters, "INPUT", 5);
+    let fwd_drops = drop_count(&mid.counters, "FORWARD", 5);
+    println!("DROP counters for the tap: INPUT {in_drops}, FORWARD (from tap) {fwd_drops}");
+    assert!(in_drops > 0, "INPUT drop never matched");
+    assert!(fwd_drops > 0, "FORWARD drop never matched (ip_forward=1)");
+    assert_net_clean("after --no-net", &forward_before);
+    assert_clean("after --no-net");
+    drop(restore);
+    assert_eq!(ip_forward(), forward_original);
+}
+
+/// Puts `ip_forward` back to what the test found, even if it fails.
+struct RestoreForward(String);
+
+impl Drop for RestoreForward {
+    fn drop(&mut self) {
+        let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", format!("{}\n", self.0));
+    }
+}
+
+/// Packet count of the DROP rule in `chain` whose column `col` (5 = in,
+/// 6 = out) names a session tap, from `iptables -L -v -n -x` output.
+fn drop_count(counters: &str, chain: &str, col: usize) -> u64 {
+    counters
+        .split("Chain ")
+        .filter(|sec| sec.starts_with(chain))
+        .flat_map(|sec| sec.lines().skip(2))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.get(2) == Some(&"DROP") && f.get(col).is_some_and(|c| c.starts_with("fc-")))
+                .then(|| f[0].parse::<u64>().ok())
+                .flatten()
+        })
+        .sum()
+}
+
+#[test]
+#[ignore = "boots a MicroVM with --net; run as root inside the Lima VM"]
+fn net_allows_egress() {
+    let forward_before = ip_forward();
+    let host = host_ip();
+    let l = Listeners::start(&host);
+    let script = probe_script(&host, l.tcp_port, l.udp_port)
+        + "; curl -sS -o /dev/null -w 'EXT-HTTP=%{http_code}\\n' --max-time 10 http://example.com/";
+    let (log, mid) = net_session(NetChoice::On, &script);
+    std::thread::sleep(Duration::from_secs(1));
+    let heard = std::mem::take(&mut *l.heard.lock().unwrap());
+    let out = guest_part(&log);
+    println!("----- --net guest output -----\n{out}\n-----");
+    print_mid("--net", &mid);
+    println!(
+        "listener {host} tcp:{} udp:{} heard: {heard:?}",
+        l.tcp_port, l.udp_port
+    );
+
+    assert_looks_connected(&out);
+    assert_eq!(heard.tcp.len(), 1, "TCP connection did not arrive");
+    assert!(heard.tcp[0].starts_with("172.16."), "{:?}", heard.tcp);
+    assert!(heard.tcp[0].contains("GET / HTTP/1.1"), "{:?}", heard.tcp);
+    assert!(out.contains("LISTENER-HIT"), "guest did not get the reply");
+    assert_eq!(value_after(&out, "CURL-RC=").unwrap(), "0");
+    assert_eq!(heard.udp.len(), 1, "UDP datagram did not arrive");
+    assert!(heard.udp[0].contains("udp-probe"));
+    assert!(
+        mid.rules.iter().any(|r| r.contains("MASQUERADE")),
+        "{:#?}",
+        mid.rules
+    );
+    assert_eq!(mid.forward, "1", "ip_forward not enabled for --net");
+    assert_net_clean("after --net", &forward_before);
+    assert_clean("after --net");
+}
