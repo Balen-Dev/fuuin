@@ -66,7 +66,7 @@ trap shutdown_now INT TERM USR1 USR2
 # Respawning auto-login console on ttyS0 (own session, controlling tty)
 (
     while :; do
-        setsid -c agetty --autologin "$U" --noclear ttyS0 115200 vt100
+        setsid -c agetty --autologin "$U" --noclear ttyS0 115200 vt100 </dev/ttyS0
         sleep 1
     done
 ) &

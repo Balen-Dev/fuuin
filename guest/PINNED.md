@@ -29,7 +29,7 @@ object was downloaded (2026-11-21); there is no upstream signature check.
 
 ## Built artifacts (aarch64, 2026-11-21, not committed)
 
-- `rootfs-aarch64.ext4` sha256 `2c0e15e08851be1b37ed9f4d139757ff08af2fa018c42effd41700d784b09a6c`, 268435456 bytes apparent (256 MiB, sparse), ~101 MiB content, no journal
+- `rootfs-aarch64.ext4` sha256 `2dec7a2f985a652057118402cb408ec7f4f105d2f2eef84ac72e305b1ae055d6`, 268435456 bytes apparent (256 MiB, sparse), ~101 MiB content, no journal
 - `vmlinux-aarch64`: as above
 
 ## Init contract (for the runner)
