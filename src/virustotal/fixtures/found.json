@@ -1,0 +1,30 @@
+{
+  "data": {
+    "id": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+    "type": "file",
+    "attributes": {
+      "sha256": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+      "type_description": "ELF",
+      "names": ["dropper.bin", "update.elf"],
+      "first_submission_date": 1700000000,
+      "last_analysis_date": 1735689600,
+      "last_analysis_stats": {
+        "malicious": 3,
+        "suspicious": 1,
+        "undetected": 2,
+        "harmless": 0,
+        "timeout": 0,
+        "failure": 0,
+        "type-unsupported": 0
+      },
+      "last_analysis_results": {
+        "EngineA": {"category": "malicious", "engine_name": "EngineA", "result": "Trojan.Linux.Gen"},
+        "EngineB": {"category": "malicious", "engine_name": "EngineB", "result": "ELF/Backdoor.X"},
+        "EngineC": {"category": "malicious", "engine_name": "EngineC", "result": null},
+        "EngineD": {"category": "suspicious", "engine_name": "EngineD", "result": "Heur.Suspicious"},
+        "EngineE": {"category": "undetected", "engine_name": "EngineE", "result": null},
+        "EngineF": {"category": "undetected", "engine_name": "EngineF", "result": null}
+      }
+    }
+  }
+}
