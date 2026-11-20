@@ -8,11 +8,13 @@ use std::process::{Command, ExitStatus, Output};
 pub const INSTANCE: &str = "fuuin";
 
 /// Lifecycle state of a Lima instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LimaState {
     Missing,
     Stopped,
     Running,
+    /// Any other raw status (e.g. Broken, Installing).
+    Other(String),
 }
 
 /// True when `limactl` is found on `PATH`.
@@ -44,7 +46,9 @@ pub(crate) fn parse_state(json_lines: &str, name: &str) -> LimaState {
         }
         return match v.get("status").and_then(|s| s.as_str()) {
             Some("Running") => LimaState::Running,
-            _ => LimaState::Stopped,
+            Some("Stopped") => LimaState::Stopped,
+            Some(other) => LimaState::Other(other.to_string()),
+            None => LimaState::Other("unknown".to_string()),
         };
     }
     LimaState::Missing
@@ -119,6 +123,11 @@ mod tests {
     #[test]
     fn parses_absent() {
         assert_eq!(parse_state(ABSENT, "fuuin"), LimaState::Missing);
+    }
+    #[test]
+    fn parses_other_status() {
+        let j = r#"{"name":"fuuin","status":"Broken"}"#;
+        assert_eq!(parse_state(j, "fuuin"), LimaState::Other("Broken".into()));
     }
     #[test]
     fn parses_empty() {

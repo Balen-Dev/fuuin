@@ -149,6 +149,7 @@ fn check_instance() -> CheckResult {
         Ok(LimaState::Running) => CheckResult::Pass("running".into()),
         Ok(LimaState::Stopped) => CheckResult::Pass("stopped, will start on demand".into()),
         Ok(LimaState::Missing) => CheckResult::Fail("instance missing".into()),
+        Ok(LimaState::Other(s)) => CheckResult::Fail(format!("status {s}")),
         Err(e) => CheckResult::Fail(e),
     }
 }
