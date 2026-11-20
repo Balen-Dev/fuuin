@@ -39,6 +39,31 @@ pub fn valid_password(pw: &str) -> bool {
     !pw.is_empty() && !pw.contains(['\n', '\r', '\0'])
 }
 
+/// Checks that `user`, if already present in the image's `/etc/passwd`
+/// text, is an ordinary login account (uid >= 1000, a real shell). A missing
+/// user is fine; it gets created. The error names the fix.
+pub fn check_existing_user(passwd: &str, user: &str) -> Result<(), String> {
+    let Some(entry) = passwd.lines().find(|l| l.split(':').next() == Some(user)) else {
+        return Ok(());
+    };
+    let fields: Vec<&str> = entry.split(':').collect();
+    let uid: Option<u32> = fields.get(2).and_then(|u| u.parse().ok());
+    let shell = fields.get(6).copied().unwrap_or("");
+    let no_login = shell.is_empty()
+        || shell.ends_with("/nologin")
+        || shell.ends_with("/false")
+        || shell.ends_with("/sync");
+    match uid {
+        Some(u) if u >= 1000 && !no_login => Ok(()),
+        _ => Err(format!(
+            "{user:?} is a system account in the guest image (uid {}, shell {shell:?}) \
+             and cannot be the console user; pass a different --user, or omit \
+             --user for a random ordinary name",
+            fields.get(2).copied().unwrap_or("?"),
+        )),
+    }
+}
+
 /// Sparse-copies `base` to `dest`, grows it to `disk_gib` GiB, and resizes
 /// the ext4 filesystem to fill it.
 pub fn copy_rootfs(base: &Path, dest: &Path, disk_gib: u32) -> io::Result<()> {
@@ -109,7 +134,10 @@ impl LoopMount {
 impl Drop for LoopMount {
     fn drop(&mut self) {
         if self.mounted {
-            let _ = Command::new("umount").arg("-l").arg(&self.dir).output();
+            let _ = run_quiet(
+                Command::new("umount").arg("-l").arg(&self.dir),
+                "lazy-unmount rootfs copy",
+            );
             self.mounted = false;
         }
         let _ = fs::remove_dir(&self.dir);
@@ -144,6 +172,7 @@ pub fn prepare_rootfs(
     let root = m.dir.clone();
 
     let passwd = fs::read_to_string(root.join("etc/passwd"))?;
+    check_existing_user(&passwd, user).map_err(io::Error::other)?;
     let exists = passwd.lines().any(|l| l.split(':').next() == Some(user));
     if !exists {
         run_quiet(
@@ -175,7 +204,13 @@ pub fn prepare_rootfs(
     fs::write(etc.join("default/console"), format!("USER={user}\n"))?;
     fs::write(etc.join("machine-id"), format!("{}\n", random_hex(32)))?;
 
-    m.unmount()
+    m.unmount()?;
+    // The superblock records where it was last mounted; make that the
+    // guest's own `/` instead of this host's session path.
+    run_quiet(
+        Command::new("tune2fs").args(["-M", "/"]).arg(img),
+        "reset rootfs last-mounted path",
+    )
 }
 
 /// Feeds `root:<pw>` to `chpasswd -R <root> -c SHA512` over stdin.
@@ -243,6 +278,25 @@ mod tests {
         for bad in ["", "-web", "web-", "Web", "a.b", "a b", &"a".repeat(64)] {
             assert!(!valid_hostname(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn existing_user_check() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      daemon:x:2:2:daemon:/sbin:/sbin/nologin\n\
+                      nobody:x:65534:65534:nobody:/:/usr/sbin/nologin\n\
+                      sync:x:5:0:sync:/sbin:/bin/sync\n\
+                      ghost:x:1001:1001::/home/ghost:/bin/false\n\
+                      kevin:x:1000:1000::/home/kevin:/bin/bash\n";
+        assert_eq!(check_existing_user(passwd, "laura"), Ok(()));
+        assert_eq!(check_existing_user(passwd, "kevin"), Ok(()));
+        for bad in ["root", "daemon", "sync", "nobody", "ghost"] {
+            let e = check_existing_user(passwd, bad).unwrap_err();
+            assert!(e.contains(bad), "{e}");
+            assert!(e.contains("--user"), "{e}");
+        }
+        // A prefix match is not a match.
+        assert_eq!(check_existing_user(passwd, "roo"), Ok(()));
     }
 
     #[test]

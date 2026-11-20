@@ -104,9 +104,11 @@ impl Session {
     /// Unmounts the tmpfs and removes the directory. Safe to call repeatedly.
     pub fn teardown(&mut self) -> io::Result<()> {
         if self.mounted {
-            let plain = Command::new("umount").arg(&self.dir).output();
-            let ok = matches!(&plain, Ok(o) if o.status.success());
-            if !ok {
+            let plain = run_quiet(
+                Command::new("umount").arg(&self.dir),
+                "unmount session tmpfs",
+            );
+            if plain.is_err() {
                 // Something still holds it open; detach it so RAM is freed
                 // as soon as the last user goes away.
                 run_quiet(

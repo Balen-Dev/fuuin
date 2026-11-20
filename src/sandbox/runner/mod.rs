@@ -2,9 +2,15 @@
 //!
 //! [`run`] performs one sandbox session: assets, RAM-backed session tmpfs,
 //! per-session rootfs copy, sample disk, jailed Firecracker, boot. It then
-//! waits for Firecracker to exit and tears everything down on every path.
+//! attaches the analyst's terminal to the guest console through
+//! [`console::bridge`] and, when they detach, the guest exits, or a signal
+//! arrives, tears everything down. Teardown runs on every path: explicit
+//! calls on normal returns, `Drop` guards (Firecracker, then the session
+//! tmpfs) on early returns and panics, and a SIGINT/SIGTERM/SIGHUP handler
+//! that only sets a flag the bridge polls.
 
 pub mod assets;
+pub mod console;
 pub mod disk;
 pub mod firecracker;
 pub mod rootfs;
@@ -13,10 +19,12 @@ pub mod session;
 use crate::cli::NetChoice;
 use crate::persona;
 use crate::ui::{Phase, error_panel, note};
+use console::ExitReason;
 use firecracker::{ConsoleIo, Firecracker, JailSpec, VmConfig};
 use session::Session;
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,38 +51,66 @@ pub struct RunOpts {
 
 /// How the guest serial console is wired for [`run_with`].
 pub enum Console {
-    /// Firecracker inherits the runner's stdin/stdout.
+    /// Bridge the runner's own stdin/stdout (raw mode if a terminal).
     Inherit,
-    /// Firecracker gets pipes, handed to this callback right after boot.
+    /// Bridge these host-side fds instead of stdin/stdout (raw mode if
+    /// `input` is a terminal). Tests pass a pseudo-terminal here.
+    Bridged { input: OwnedFd, output: OwnedFd },
+    /// No bridge: Firecracker's raw pipes go to this callback right after
+    /// boot, and the runner waits for Firecracker to exit or the stop flag.
     Piped(Box<dyn FnOnce(ChildStdin, ChildStdout) + Send>),
 }
 
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
+    // Async-signal-safe: a single lock-free atomic store, nothing else.
     SIGNALLED.store(true, Ordering::SeqCst);
 }
 
-/// Runs one sandbox session with the console inherited. The root password
-/// comes from `FUUIN_ROOT_PASSWORD`. Returns when Firecracker exits or the
-/// runner receives SIGINT/SIGTERM/SIGHUP; teardown always runs.
-pub fn run(opts: RunOpts) -> ExitCode {
+/// Installs SIGINT/SIGTERM/SIGHUP handlers that only set a stop flag, and
+/// returns that flag (cleared). The bridge and the wait loop poll it, so a
+/// signal leads to an orderly teardown rather than an abrupt exit.
+pub fn install_stop_handlers() -> &'static AtomicBool {
+    SIGNALLED.store(false, Ordering::SeqCst);
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    // SAFETY: the handler only stores to an atomic, which is signal-safe.
-    unsafe {
-        libc::signal(libc::SIGINT, handler);
-        libc::signal(libc::SIGTERM, handler);
-        libc::signal(libc::SIGHUP, handler);
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: a zeroed sigaction with an empty mask and a handler that
+        // only stores to an atomic. No SA_RESTART, so blocking calls return
+        // EINTR and the flag is seen promptly.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
     }
-    run_with(opts, Console::Inherit, &SIGNALLED)
+    &SIGNALLED
+}
+
+/// Runs one sandbox session attached to the runner's terminal. The root
+/// password comes from `FUUIN_ROOT_PASSWORD`. Returns when the analyst
+/// detaches, Firecracker exits, or the runner receives SIGINT/SIGTERM/SIGHUP;
+/// teardown always runs.
+pub fn run(opts: RunOpts) -> ExitCode {
+    let stop = install_stop_handlers();
+    run_with(opts, Console::Inherit, stop)
 }
 
 /// [`run`] with an injectable console and stop flag (used by tests).
 pub fn run_with(opts: RunOpts, console: Console, stop: &AtomicBool) -> ExitCode {
-    match session_main(opts, console, stop) {
-        Ok(()) => ExitCode::SUCCESS,
+    match run_session(opts, console, stop) {
+        Ok(_) => ExitCode::SUCCESS,
         Err(()) => ExitCode::FAILURE,
     }
+}
+
+/// [`run_with`], reporting why the console session ended. `Err` means a
+/// step failed (already reported to the user); teardown has run either way.
+#[allow(clippy::result_unit_err)]
+pub fn run_session(opts: RunOpts, console: Console, stop: &AtomicBool) -> Result<ExitReason, ()> {
+    session_main(opts, console, stop)
 }
 
 /// Runs `f` inside a progress phase; on error shows `what_to_do`.
@@ -118,7 +154,7 @@ fn pick_name(
     }
 }
 
-fn session_main(opts: RunOpts, console: Console, stop: &AtomicBool) -> Result<(), ()> {
+fn session_main(opts: RunOpts, console: Console, stop: &AtomicBool) -> Result<ExitReason, ()> {
     let password = match std::env::var(ROOT_PASSWORD_ENV) {
         Ok(p) if rootfs::valid_password(&p) => p,
         _ => {
@@ -199,7 +235,7 @@ fn session_main(opts: RunOpts, console: Console, stop: &AtomicBool) -> Result<()
         || Session::create(budget),
     )?;
 
-    let result = boot_and_wait(
+    let result = boot_and_attach(
         &opts, &sess, &assets, &password, &user, &hostname, console, stop,
     );
     drop(password);
@@ -209,11 +245,11 @@ fn session_main(opts: RunOpts, console: Console, stop: &AtomicBool) -> Result<()
         "Check `mount | grep /run/fuuin` and unmount leftovers by hand.",
         || sess.teardown(),
     );
-    result.and(torn)
+    torn.and(result)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn boot_and_wait(
+fn boot_and_attach(
     opts: &RunOpts,
     sess: &Session,
     assets: &assets::Assets,
@@ -222,7 +258,7 @@ fn boot_and_wait(
     hostname: &str,
     console: Console,
     stop: &AtomicBool,
-) -> Result<(), ()> {
+) -> Result<ExitReason, ()> {
     let work = sess.dir().join("work");
     let kernel = work.join("vmlinux");
     let rootfs_img = work.join("rootfs.ext4");
@@ -239,7 +275,8 @@ fn boot_and_wait(
     )?;
     step(
         "Personalising guest",
-        "Check that shadow (useradd, chpasswd) is installed on the Linux host.",
+        "Follow the message above; otherwise check that shadow (useradd, chpasswd) \
+         and e2fsprogs (tune2fs) are installed on the Linux host.",
         || {
             rootfs::prepare_rootfs(
                 &rootfs_img,
@@ -277,40 +314,77 @@ fn boot_and_wait(
         jailer_bin: PathBuf::from(JAILER_BIN),
         firecracker_bin: PathBuf::from(FIRECRACKER_BIN),
     };
-    let io_mode = match console {
-        Console::Inherit => ConsoleIo::Inherit,
-        Console::Piped(_) => ConsoleIo::Piped,
-    };
     let mut fc = step(
         "Starting MicroVM",
         "Check /dev/kvm, cgroup v2, and that the jailer runs as root.",
         || {
-            let fc = Firecracker::launch_jailed(&jail, &vm, io_mode)?;
+            let fc = Firecracker::launch_jailed(&jail, &vm, ConsoleIo::Piped)?;
             fc.instance_start()?;
             Ok(fc)
         },
     )?;
-    if let Console::Piped(hand) = console {
-        let c = fc.child_mut();
-        if let (Some(i), Some(o)) = (c.stdin.take(), c.stdout.take()) {
-            hand(i, o);
-        }
-    }
 
-    loop {
-        match fc.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {}
-            Err(_) => break,
+    let attached = match console {
+        Console::Piped(hand) => {
+            let c = fc.child_mut();
+            if let (Some(i), Some(o)) = (c.stdin.take(), c.stdout.take()) {
+                hand(i, o);
+            }
+            Ok(wait_for_exit(&mut fc, stop))
         }
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    step(
+        Console::Inherit => attach(&mut fc, io::stdin().as_fd(), io::stdout().as_fd(), stop),
+        Console::Bridged { input, output } => attach(&mut fc, input.as_fd(), output.as_fd(), stop),
+    };
+    let stopped = step(
         "Stopping MicroVM",
         "Kill the leftover firecracker process by hand.",
         || fc.stop(Duration::from_secs(3)),
-    )
+    );
+    match attached {
+        Ok(reason) => stopped.map(|()| reason),
+        Err(e) => {
+            error_panel(
+                format!("console bridge failed: {e}"),
+                "The session was torn down. Check that the runner has a terminal.",
+            );
+            Err(())
+        }
+    }
+}
+
+/// Banner, bridge, and a closing note saying why the console ended.
+fn attach(
+    fc: &mut Firecracker,
+    input: std::os::fd::BorrowedFd<'_>,
+    output: std::os::fd::BorrowedFd<'_>,
+    stop: &AtomicBool,
+) -> io::Result<ExitReason> {
+    note(
+        "Attached to the guest console. Press Ctrl-] three times within two \
+         seconds to detach and end the session. Ctrl-C goes to the guest.",
+    );
+    let reason = console::bridge(fc, input, output, stop);
+    // The terminal is back in cooked mode; start on a clean line.
+    println!();
+    if let Ok(r) = &reason {
+        note(match r {
+            ExitReason::Detached => "Detached from the guest console.",
+            ExitReason::GuestExited => "The guest shut down.",
+            ExitReason::Signal => "Interrupted; ending the session.",
+        });
+    }
+    reason
+}
+
+/// Without a bridge: waits for Firecracker to exit or the stop flag.
+fn wait_for_exit(fc: &mut Firecracker, stop: &AtomicBool) -> ExitReason {
+    loop {
+        if !matches!(fc.try_wait(), Ok(None)) {
+            return ExitReason::GuestExited;
+        }
+        if stop.load(Ordering::SeqCst) {
+            return ExitReason::Signal;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -234,10 +235,11 @@ impl JailSpec {
 }
 
 /// How Firecracker's stdin/stdout (the guest serial console) are wired.
+///
+/// Always pipes: guest output must pass the console bridge's escape filter
+/// before it reaches a terminal, so Firecracker never inherits one.
 pub enum ConsoleIo {
-    /// Inherit the runner's stdin/stdout (the console bridge uses this).
-    Inherit,
-    /// Pipes, for tests.
+    /// Pipes, read by [`super::console::bridge`] or by a test.
     Piped,
 }
 
@@ -265,10 +267,15 @@ impl Firecracker {
         for (src, name, mode) in links {
             let dst = root.join(name);
             let _ = fs::remove_file(&dst);
-            if fs::hard_link(src, &dst).is_err() {
-                // Different filesystem (e.g. kernel in the cache): copy.
-                fs::copy(src, &dst)?;
-            }
+            // Everything lives in the session tmpfs, so a link always
+            // works; failing here means the layout is wrong, not a reason
+            // to fall back to a copy outside the session's control.
+            fs::hard_link(src, &dst).map_err(|e| {
+                io::Error::other(format!(
+                    "hard-link {} into the jail as {name}: {e}",
+                    src.display()
+                ))
+            })?;
             chown(&dst, Some(jail.uid), Some(jail.gid))?;
             fs::set_permissions(&dst, fs::Permissions::from_mode(mode))?;
         }
@@ -294,14 +301,14 @@ impl Firecracker {
             .args(["--log-path", &format!("/{LOG_NAME}"), "--level", "Warning"]);
         cmd.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
         match io {
-            ConsoleIo::Inherit => {
-                cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
-            }
             ConsoleIo::Piped => {
                 cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
             }
         }
         cmd.stderr(Stdio::inherit());
+        // Own process group: a terminal's SIGINT goes to the runner, which
+        // then stops the VM in order, not straight to Firecracker.
+        cmd.process_group(0);
         let child = cmd.spawn()?;
         let mut fc = Firecracker {
             child,
