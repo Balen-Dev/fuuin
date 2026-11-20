@@ -3,5 +3,6 @@ pub fn fuuin_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+pub mod cli;
 /// Streaming SHA-256 of files.
 pub mod hash;
