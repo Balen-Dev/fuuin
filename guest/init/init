@@ -1,0 +1,71 @@
+#!/bin/sh
+# PID 1 for the guest. Busybox sh; no external dependencies beyond coreutils/ip.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts -o gid=5,mode=620 2>/dev/null
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null
+mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null
+mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
+[ -e /dev/ptmx ] || ln -s pts/ptmx /dev/ptmx
+mount -o remount,rw / 2>/dev/null
+
+# Kernel command line parameters: fuuin.ip fuuin.gw fuuin.dns fuuin.tz fuuin.time
+cmdparam() {
+    for w in $(cat /proc/cmdline); do
+        case "$w" in "$1"=*) echo "${w#*=}"; return ;; esac
+    done
+}
+
+# Hostname
+if [ -s /etc/hostname ]; then hostname "$(head -n1 /etc/hostname)"; else hostname localhost; fi
+
+# Clock and timezone (optional; the runner passes them from the host)
+T=$(cmdparam fuuin.time); [ -n "$T" ] && date -s "@$T" >/dev/null 2>&1
+Z=$(cmdparam fuuin.tz)
+if [ -n "$Z" ] && [ -f "/usr/share/zoneinfo/$Z" ]; then
+    ln -sf "/usr/share/zoneinfo/$Z" /etc/localtime
+    echo "$Z" > /etc/timezone
+fi
+
+# Network: lo always; eth0 always up when present
+ip link set lo up 2>/dev/null
+if [ -e /sys/class/net/eth0 ]; then
+    ip link set eth0 up 2>/dev/null
+    IP=$(cmdparam fuuin.ip); GW=$(cmdparam fuuin.gw); DNS=$(cmdparam fuuin.dns)
+    [ -n "$IP" ] && ip addr add "$IP" dev eth0 2>/dev/null
+    [ -n "$GW" ] && ip route add default via "$GW" dev eth0 2>/dev/null
+    [ -n "$DNS" ] && printf 'nameserver %s\n' "$DNS" > /etc/resolv.conf
+fi
+
+# Sample disk, read-only
+mkdir -p /sample
+if [ -b /dev/vdb ]; then
+    mount -t ext4 -o ro,nosuid,nodev /dev/vdb /sample 2>/dev/null
+fi
+
+# Console user (written into the rootfs by the runner)
+U=ubuntu
+[ -s /etc/fuuin/console-user ] && U=$(head -n1 /etc/fuuin/console-user)
+
+# Ctrl-Alt-Del (SIGINT to PID 1) and TERM: clean reboot
+shutdown_now() {
+    sync
+    umount -a -r 2>/dev/null
+    sync
+    reboot -f
+}
+trap shutdown_now INT TERM USR1 USR2
+
+# Respawning auto-login console on ttyS0 (own session, controlling tty)
+(
+    while :; do
+        setsid -c agetty --autologin "$U" --noclear ttyS0 115200 vt100
+        sleep 1
+    done
+) &
+CONSOLE=$!
+while :; do wait "$CONSOLE" 2>/dev/null; sleep 1; done

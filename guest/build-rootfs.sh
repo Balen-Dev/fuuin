@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Build rootfs-<arch>.ext4: Docker builds + exports the Alpine filesystem on the
+# host, then the ext4 image is created with `mkfs.ext4 -d` inside the Lima VM
+# (native Linux path: not implemented yet).
+# Root (sudo) is used for tar extraction and mkfs so file ownership and modes
+# (root-owned files, setuid bits) are preserved in the image.
+set -euo pipefail
+
+ARCH="${1:-$(uname -m)}"
+case "$ARCH" in arm64) ARCH=aarch64 ;; amd64) ARCH=x86_64 ;; esac
+case "$ARCH" in
+  aarch64) PLATFORM=linux/arm64 ;;
+  x86_64)  PLATFORM=linux/amd64 ;;
+  *) echo "build-rootfs: unsupported arch $ARCH" >&2; exit 2 ;;
+esac
+SIZE_MIB="${ROOTFS_SIZE_MIB:-256}"   # apparent (sparse) size; spec target < 300 MiB
+LIMA_INSTANCE="${FUUIN_LIMA_INSTANCE:-fuuin}"
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+OUT="$HERE/out"
+IMG="rootfs-$ARCH.ext4"
+TAR="rootfs-$ARCH.tar"
+mkdir -p "$OUT"
+
+echo "build-rootfs: docker build ($PLATFORM)"
+docker build --platform "$PLATFORM" -t fuuin-guest-rootfs:"$ARCH" "$HERE"
+CID="$(docker create --platform "$PLATFORM" fuuin-guest-rootfs:"$ARCH" /bin/true)"
+trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+docker export "$CID" > "$OUT/$TAR"
+
+if command -v limactl >/dev/null 2>&1; then
+  vm() { limactl shell "$LIMA_INSTANCE" -- "$@"; }
+  REMOTE="/tmp/fuuin-build-$$"
+  vm mkdir -p "$REMOTE"
+  limactl copy "$OUT/$TAR" "$LIMA_INSTANCE:$REMOTE/in.tar"
+  vm env SIZE_MIB="$SIZE_MIB" W0="$REMOTE" bash -c '
+set -eu
+W=$W0
+sudo mkdir -p "$W/tree"
+sudo tar -xpf "$W/in.tar" -C "$W/tree" --numeric-owner
+rm -f "$W/out.ext4"; truncate -s "${SIZE_MIB}M" "$W/out.ext4"
+sudo mkfs.ext4 -q -F -O ^has_journal -L rootfs -d "$W/tree" "$W/out.ext4"
+sudo chown "$(id -u):$(id -g)" "$W/out.ext4"
+sudo rm -rf "$W/tree" "$W/in.tar"'
+  limactl copy "$LIMA_INSTANCE:$REMOTE/out.ext4" "$OUT/$IMG"
+  vm rm -rf "$REMOTE"
+else
+  echo 'build-rootfs: limactl not found; native Linux path is not implemented yet' >&2
+  exit 3
+fi
+rm -f "$OUT/$TAR"
+
+SUM="$(shasum -a 256 "$OUT/$IMG" 2>/dev/null || sha256sum "$OUT/$IMG")"
+SUM="${SUM%% *}"
+touch "$OUT/SHA256SUMS"
+grep -v "  $IMG\$" "$OUT/SHA256SUMS" > "$OUT/SHA256SUMS.tmp" || true
+echo "$SUM  $IMG" >> "$OUT/SHA256SUMS.tmp"
+sort -k2 "$OUT/SHA256SUMS.tmp" > "$OUT/SHA256SUMS"; rm -f "$OUT/SHA256SUMS.tmp"
+echo "build-rootfs: $OUT/$IMG sha256=$SUM apparent=$(( $(stat -f %z "$OUT/$IMG" 2>/dev/null || stat -c %s "$OUT/$IMG") / 1048576 )) MiB"

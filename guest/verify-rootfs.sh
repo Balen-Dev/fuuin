@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Verify guest/out/rootfs-<arch>.ext4 by loop-mounting it read-only inside the
+# Lima VM. Usage: guest/verify-rootfs.sh [arch]
+set -uo pipefail
+ARCH="${1:-aarch64}"
+LIMA_INSTANCE="${FUUIN_LIMA_INSTANCE:-fuuin}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+IMG="$HERE/out/rootfs-$ARCH.ext4"
+[ -f "$IMG" ] || { echo "verify: $IMG missing" >&2; exit 2; }
+
+R="/tmp/fuuin-verify-$$"
+limactl shell "$LIMA_INSTANCE" -- mkdir -p "$R"
+limactl copy "$IMG" "$LIMA_INSTANCE:$R/rootfs.ext4" >/dev/null
+limactl shell "$LIMA_INSTANCE" -- env R="$R" bash -s <<'VM'
+fail=0
+ok()  { echo "ok   $*"; }
+bad() { echo "FAIL $*"; fail=1; }
+M="$R/mnt"; mkdir -p "$M"
+sudo mount -o loop,ro "$R/rootfs.ext4" "$M" || { echo "FAIL mount"; exit 1; }
+trap 'sudo umount "$M" 2>/dev/null; rm -rf "$R"' EXIT
+ok "image mounts read-only"
+
+# links are absolute inside the image, so resolve them relative to the mount
+[ "$(readlink "$M/sbin/init")" = "/sbin/fuuin-init" ] && [ -x "$M/sbin/fuuin-init" ] && ok "/sbin/init -> executable /sbin/fuuin-init" || bad "/sbin/init"
+[ "$(readlink "$M/init")" = "/sbin/fuuin-init" ] && ok "/init -> /sbin/fuuin-init" || bad "/init"
+head -c 20 "$M/sbin/fuuin-init" | grep -q '^#!/bin/sh' && ok "init is a /bin/sh script" || bad "init shebang"
+[ -d "$M/sample" ] && ok "/sample mountpoint" || bad "/sample missing"
+[ -f "$M/etc/motd" ] && ok "banner at /etc/motd" || bad "banner missing"
+grep -q devtools "$M/etc/profile.d/devtools.sh" && ok "devtools function in profile.d" || bad "devtools function missing"
+[ -x "$M/bin/bash" ] && ok "bash present" || bad "bash missing"
+
+H=/usr/lib/lsb-compat
+for t in strace ltrace tcpdump lsof inotifywait inotifywatch objdump readelf strings; do
+  [ -x "$M$H/$t" ] && ok "hidden: $t" || bad "not in hidden dir: $t"
+  for d in usr/bin usr/sbin bin sbin; do
+    if [ -e "$M/$d/$t" ] || [ -L "$M/$d/$t" ]; then bad "$t visible in /$d"; fi
+  done
+done
+for t in gdb; do
+  for d in usr/bin usr/sbin bin sbin; do
+    [ -e "$M/$d/$t" ] || [ -L "$M/$d/$t" ] && bad "$t visible in /$d"
+  done
+done
+[ -z "$(ls "$M"/usr/bin/*-readelf "$M"/usr/bin/*-objdump 2>/dev/null)" ] && ok "no prefixed binutils aliases on PATH" || bad "prefixed binutils aliases on PATH"
+for t in curl python3 file ps ip bash agetty login useradd chpasswd su; do
+  found=0; for d in usr/bin usr/sbin bin sbin; do [ -e "$M/$d/$t" ] && found=1; done
+  [ $found = 1 ] && ok "on PATH: $t" || bad "missing from PATH: $t"
+done
+for t in sudo sshd; do
+  for d in usr/bin usr/sbin bin sbin; do [ -e "$M/$d/$t" ] && bad "$t installed"; done
+done
+
+root=$(sudo grep '^root:' "$M/etc/shadow" | cut -d: -f2)
+case "$root" in '!'*|'*'*) ok "root locked in /etc/shadow ($root)";; *) bad "root not locked: '$root'";; esac
+[ "$(sudo stat -c %u:%a "$M/etc/shadow")" = "0:640" ] && ok "shadow root-owned, not world-readable" || bad "shadow ownership/mode"
+sudo grep -q '^root:.*:/bin/bash$' "$M/etc/passwd" && ok "root shell bash" || bad "root shell"
+[ "$(awk -F: '$3>=1000 && $3<60000' "$M/etc/passwd" | wc -l)" = 0 ] && ok "no pre-existing console user" || bad "unexpected user"
+
+size=$(stat -c %s "$R/rootfs.ext4"); used=$(sudo du -sm "$M" | cut -f1)
+echo "info image apparent=$((size/1048576)) MiB, content=${used} MiB"
+[ "$size" -lt $((300*1048576)) ] && ok "image < 300 MiB" || bad "image >= 300 MiB"
+exit $fail
+VM
+rc=$?
+limactl shell "$LIMA_INSTANCE" -- rm -rf "$R" 2>/dev/null
+[ $rc = 0 ] && echo "verify-rootfs: PASS" || echo "verify-rootfs: FAIL"
+exit $rc

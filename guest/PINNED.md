@@ -1,0 +1,38 @@
+# Pinned guest inputs
+
+Trust on first use (TOFU): the kernel hash below was recorded the first time the
+object was downloaded (2026-11-21); there is no upstream signature check.
+`fetch-kernel.sh` verifies against it and refuses a mismatch.
+
+## Kernel (aarch64)
+
+- Source: Firecracker CI bucket, newest 6.1 kernel at the time (v1.16+ prefixes had no kernels yet)
+- Key: `firecracker-ci/v1.15/aarch64/vmlinux-6.1.155`
+- URL: `https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155`
+- sha256: `e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591`
+- Size: 17111552 bytes. Date pinned: 2026-11-21
+- x86_64: not pinned yet.
+
+## Rootfs base
+
+- `alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf` (multi-arch index)
+- Packages are pinned to exact apk versions in the Dockerfile (hadolint DL3018); a rebuild fails if the Alpine repo drops a version. The built image is also checksummed.
+- ltrace is available for aarch64 in Alpine 3.24 and is included.
+- shadow (useradd/chpasswd) is installed; busybox applets also remain.
+
+## Hidden analysis tools
+
+- Directory: `/usr/lib/lsb-compat` (flat; tools moved out of /usr/bin, /usr/sbin, /bin, /sbin)
+- Contents: strace, strace-log-merge, ltrace, tcpdump, lsof, inotifywait, inotifywatch, objdump, readelf, strings, nm, objcopy, addr2line, c++filt, elfedit, size
+- Enable with the shell function `devtools` (defined in `/etc/profile.d/devtools.sh`, exported for bash); the banner (`/etc/motd`) names it.
+- Left on PATH by design: bash, curl, python3, file, ps/procps, ip, su, useradd.
+
+## Built artifacts (aarch64, 2026-11-21, not committed)
+
+- `rootfs-aarch64.ext4` sha256 `2a4d3429b1774e6876565cc8802f8d5099e91d2c236765f84e72b668aa4eef41`, 268435456 bytes apparent (256 MiB, sparse), ~101 MiB content, no journal
+- `vmlinux-aarch64`: as above
+
+## Init contract (for the runner)
+
+- Boot args: `init=/sbin/init` (or default), plus `fuuin.ip=<addr/prefix> fuuin.gw=<addr> fuuin.dns=<addr>`, optional `fuuin.tz=<Area/City>` and `fuuin.time=<epoch>`.
+- `/etc/fuuin/console-user` (default `ubuntu`), `/etc/hostname` (default `localhost`), sample disk `/dev/vdb` mounted ro at `/sample`.

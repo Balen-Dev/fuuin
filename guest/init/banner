@@ -1,0 +1,5 @@
+
+Welcome. Files under /sample are read-only.
+Run `devtools` to enable the diagnostic tools (strace, ltrace, tcpdump,
+lsof, objdump, readelf, strings, inotifywait) for this session.
+
