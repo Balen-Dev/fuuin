@@ -14,7 +14,7 @@ fn main() -> std::process::ExitCode {
             return fuuin::check::run_check(&file, vt_key.as_deref(), json);
         }
         Mode::Sandbox { .. } => "sandbox",
-        Mode::Doctor => "doctor",
+        Mode::Doctor => return fuuin::doctor::run_doctor(),
         Mode::RunSandbox(_) => "run-sandbox",
     };
     eprintln!("{name} mode: not implemented yet");

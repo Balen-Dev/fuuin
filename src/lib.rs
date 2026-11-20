@@ -5,7 +5,9 @@ pub fn fuuin_version() -> &'static str {
 
 pub mod check;
 pub mod cli;
+pub mod doctor;
 /// Streaming SHA-256 of files.
 pub mod hash;
+pub mod sandbox;
 pub mod ui;
 pub mod virustotal;
