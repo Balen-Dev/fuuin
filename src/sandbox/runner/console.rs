@@ -114,6 +114,15 @@ impl DetachDetector {
 
 /// Longest CSI parameter/intermediate run kept; longer ones are discarded.
 const CSI_MAX: usize = 32;
+/// Longest any escape sequence or control string may run before the filter
+/// gives up on it and returns to ground state, so one stray introducer
+/// cannot blank the rest of the session.
+const SEQ_MAX: usize = 4096;
+
+/// Written to the host terminal whenever the bridge ends: default
+/// attributes, visible cursor, main screen. Undoes whatever allowlisted
+/// state (SGR, `?25l`, `?1049h`) the guest left behind.
+pub const TERMINAL_RESET: &[u8] = b"\x1b[0m\x1b[?25h\x1b[?1049l";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -147,6 +156,8 @@ pub struct EscapeFilter {
     utf8: [u8; 4],
     utf8_len: usize,
     utf8_need: usize,
+    /// Bytes consumed by the current escape sequence or control string.
+    seq_len: usize,
 }
 
 impl EscapeFilter {
@@ -173,14 +184,27 @@ impl EscapeFilter {
         const ESC: u8 = 0x1b;
         const CAN: u8 = 0x18;
         const SUB: u8 = 0x1a;
+        if matches!(self.state, State::Ground | State::Utf8) {
+            self.seq_len = 0;
+        } else {
+            self.seq_len += 1;
+            if self.seq_len > SEQ_MAX {
+                // Unterminated sequence: abandon it; `b` is looked at afresh.
+                self.state = State::Ground;
+                self.seq_len = 0;
+                return Some(b);
+            }
+        }
         match self.state {
             State::Ground => match b {
                 ESC => self.state = State::Esc,
                 b'\r' | b'\n' | b'\t' | 0x08 | 0x07 => out.push(b),
                 0x20..=0x7e => out.push(b),
                 0x00..=0x1f | 0x7f => {}
-                0x80..=0x9f => self.c1(b),
-                0xa0..=0xbf | 0xc0 | 0xc1 | 0xf5..=0xff => {}
+                // A bare 0x80..0xbf is invalid UTF-8, including the 8-bit C1
+                // controls (CSI 0x9b, OSC 0x9d, ...): drop just that byte.
+                // Only 7-bit `ESC x` introduces a sequence.
+                0x80..=0xbf | 0xc0 | 0xc1 | 0xf5..=0xff => {}
                 0xc2..=0xf4 => {
                     self.utf8[0] = b;
                     self.utf8_len = 1;
@@ -281,18 +305,6 @@ impl EscapeFilter {
         }
         None
     }
-
-    /// A bare 8-bit C1 control byte in ground state.
-    fn c1(&mut self, b: u8) {
-        match b {
-            0x9b => {
-                self.csi.clear();
-                self.state = State::Csi;
-            }
-            0x90 | 0x98 | 0x9d | 0x9e | 0x9f => self.state = State::Str,
-            _ => {}
-        }
-    }
 }
 
 /// Whether a complete CSI sequence (`params` holds parameter and
@@ -303,7 +315,9 @@ fn csi_allowed(params: &[u8], fin: u8) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, b';' | b':'))
     };
     match fin {
-        b'm' | b'A' | b'B' | b'C' | b'D' | b'H' | b'f' | b'G' | b'J' | b'K' => plain(params),
+        b'm' | b'A' | b'B' | b'C' | b'D' | b'H' | b'f' | b'G' | b'K' => plain(params),
+        // `ED 3` erases the scrollback; only 0..2 (or none) may pass.
+        b'J' => matches!(params, b"" | b"0" | b"1" | b"2"),
         // With several parameters `T` is xterm's mouse highlight tracking.
         b'S' | b'T' => params.iter().all(u8::is_ascii_digit),
         b'h' | b'l' => matches!(params, b"?25" | b"?1049"),
@@ -395,8 +409,13 @@ fn write_fd(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
 }
 
 /// Writes all of `buf` to the host terminal, waiting if it is non-blocking.
-fn write_all_host(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
+/// Gives up silently once `give_up()` is true, so a stalled terminal cannot
+/// hold off a stop request.
+fn write_all_host(fd: RawFd, mut buf: &[u8], give_up: impl Fn() -> bool) -> io::Result<()> {
     while !buf.is_empty() {
+        if give_up() {
+            return Ok(());
+        }
         let n = write_fd(fd, buf)?;
         if n == 0 {
             let mut p = libc::pollfd {
@@ -440,8 +459,23 @@ pub fn bridge(
         guest_in: guest_in.as_fd().as_raw_fd(),
         guest_out: guest_out.as_fd().as_raw_fd(),
     };
-    shuttle(fds, stop, || fc.try_wait().map(|s| s.is_some()))
+    shuttle_and_reset(fds, stop, || fc.try_wait().map(|s| s.is_some()))
     // `_raw` restores the terminal here; the pipes close after it.
+}
+
+/// [`shuttle`], then [`TERMINAL_RESET`] to the host on every outcome (still
+/// in raw mode, before any runner message), bounded to one second.
+fn shuttle_and_reset(
+    fds: Fds,
+    stop: &AtomicBool,
+    guest_gone: impl FnMut() -> io::Result<bool>,
+) -> io::Result<ExitReason> {
+    let reason = shuttle(fds, stop, guest_gone);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let reset = write_all_host(fds.host_out, TERMINAL_RESET, || Instant::now() > deadline);
+    let reason = reason?;
+    reset?;
+    Ok(reason)
 }
 
 #[derive(Clone, Copy)]
@@ -469,7 +503,7 @@ fn shuttle(
             return Ok(ExitReason::Signal);
         }
         if guest_gone()? {
-            drain_guest(fds, &mut filter, &mut buf, &mut shown)?;
+            drain_guest(fds, stop, &mut filter, &mut buf, &mut shown)?;
             return Ok(ExitReason::GuestExited);
         }
         let held = detach.flush_expired(Instant::now());
@@ -516,7 +550,7 @@ fn shuttle(
                 Some(n) => {
                     shown.clear();
                     filter.feed(&buf[..n], &mut shown);
-                    write_all_host(fds.host_out, &shown)?;
+                    write_all_host(fds.host_out, &shown, || stop.load(Ordering::SeqCst))?;
                 }
                 None => {}
             }
@@ -567,6 +601,7 @@ fn shuttle(
 /// Shows whatever the guest printed just before Firecracker exited.
 fn drain_guest(
     fds: Fds,
+    stop: &AtomicBool,
     filter: &mut EscapeFilter,
     buf: &mut [u8],
     shown: &mut Vec<u8>,
@@ -574,7 +609,7 @@ fn drain_guest(
     while let Some(n @ 1..) = read_fd(fds.guest_out, buf)? {
         shown.clear();
         filter.feed(&buf[..n], shown);
-        write_all_host(fds.host_out, shown)?;
+        write_all_host(fds.host_out, shown, || stop.load(Ordering::SeqCst))?;
     }
     Ok(())
 }
@@ -723,6 +758,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn filter_recovers_from_stray_c1_and_unterminated_strings() {
+        let mut s = b"\x9d".to_vec();
+        s.extend(std::iter::repeat_n(b'a', 10_000));
+        s.extend(b"\r\nPROMPT");
+        let out = filt(&[&s]);
+        assert!(out.ends_with(b"\r\nPROMPT"), "{:?}", &out[out.len() - 20..]);
+        let mut s = b"\x1b]".to_vec();
+        s.extend(std::iter::repeat_n(b'a', 10_000));
+        s.extend(b"\r\nPROMPT");
+        let out = filt(&[&s]);
+        assert!(out.ends_with(b"\r\nPROMPT"));
+        // The cap holds across feeds and for over-long CSI too.
+        let mut f = EscapeFilter::default();
+        let mut out = Vec::new();
+        f.feed(b"\x1bP", &mut out);
+        for _ in 0..10 {
+            f.feed(&[b'x'; 1000], &mut out);
+        }
+        f.feed(b"\r\nPROMPT", &mut out);
+        assert!(out.ends_with(b"\r\nPROMPT"));
+        let mut s = b"\x1b[".to_vec();
+        s.extend(std::iter::repeat_n(b'1', 10_000));
+        s.extend(b"\r\nPROMPT");
+        assert!(filt(&[&s]).ends_with(b"\r\nPROMPT"));
+    }
+
+    #[test]
+    fn bridge_end_resets_terminal_state_left_by_guest() {
+        let (hin_r, hin_w) = pipe();
+        let (hout_r, hout_w) = pipe();
+        let (gin_r, gin_w) = pipe();
+        let (gout_r, gout_w) = pipe();
+        set_nonblocking(gout_r).unwrap();
+        let fds = Fds {
+            host_in: hin_r,
+            host_out: hout_w,
+            guest_in: gin_w,
+            guest_out: gout_r,
+        };
+        // Concealed text, hidden cursor, alternate screen, then the guest dies.
+        write_fd(gout_w, b"\x1b[8m\x1b[?25l\x1b[?1049hbye").unwrap();
+        let stop = AtomicBool::new(false);
+        let r = shuttle_and_reset(fds, &stop, || Ok(true)).unwrap();
+        assert_eq!(r, ExitReason::GuestExited);
+        let mut want = b"\x1b[8m\x1b[?25l\x1b[?1049hbye".to_vec();
+        want.extend_from_slice(TERMINAL_RESET);
+        assert_eq!(read_avail(hout_r), want);
+        // Also on the signal path.
+        let stop = AtomicBool::new(true);
+        let r = shuttle_and_reset(fds, &stop, || Ok(false)).unwrap();
+        assert_eq!(r, ExitReason::Signal);
+        assert_eq!(read_avail(hout_r), TERMINAL_RESET);
+        for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r, gout_w] {
+            // SAFETY: closing fds this test opened.
+            unsafe { libc::close(fd) };
+        }
+    }
+
     fn filt(chunks: &[&[u8]]) -> Vec<u8> {
         let mut f = EscapeFilter::default();
         let mut out = Vec::new();
@@ -737,7 +831,8 @@ mod tests {
         // BEL- and ST-terminated, 7-bit and 8-bit introducers.
         assert_eq!(filt(&[b"a\x1b]52;c;ZXZpbA==\x07b"]), b"ab");
         assert_eq!(filt(&[b"a\x1b]52;c;ZXZpbA==\x1b\\b"]), b"ab");
-        assert_eq!(filt(&[b"a\x9d52;c;ZXZpbA==\x9cb"]), b"ab");
+        // 8-bit introducers are dropped as invalid bytes, not interpreted.
+        assert_eq!(filt(&[b"a\x9d52;c;ZXZpbA==\x9cb"]), b"a52;c;ZXZpbA==b");
     }
 
     #[test]
@@ -748,7 +843,7 @@ mod tests {
         assert_eq!(filt(&[b"x\x1b_apc\x1b\\y"]), b"xy");
         assert_eq!(filt(&[b"x\x1b^pm\x1b\\y"]), b"xy");
         assert_eq!(filt(&[b"x\x1bXsos\x1b\\y"]), b"xy");
-        assert_eq!(filt(&[b"x\x90dcs\x9cy"]), b"xy");
+        assert_eq!(filt(&[b"x\x90dcs\x9cy"]), b"xdcsy");
     }
 
     #[test]
@@ -760,7 +855,7 @@ mod tests {
         assert_eq!(filt(&[b"a\x1b[5nb"]), b"ab");
         assert_eq!(filt(&[b"a\x1b[1;1Rb"]), b"ab");
         assert_eq!(filt(&[b"a\x1b[21tb"]), b"ab");
-        assert_eq!(filt(&[b"a\x9b6nb"]), b"ab");
+        assert_eq!(filt(&[b"a\x9b6nb"]), b"a6nb"); // 8-bit CSI dropped
         assert_eq!(filt(&[b"a\x1b[2$pb"]), b"ab"); // DECRQM
         assert_eq!(filt(&[b"a\x1b[?1000hb"]), b"ab"); // mouse tracking
         assert_eq!(filt(&[b"a\x1b[1;2;3;4;5Tb"]), b"ab"); // xterm mouse hilite
@@ -775,8 +870,11 @@ mod tests {
         assert_eq!(filt(&[s]), s);
         let s: &[u8] = b"\x1b[?25l\x1b[?25h\x1b[?1049h\x1b[?1049l";
         assert_eq!(filt(&[s]), s);
-        // 8-bit CSI is normalised to its 7-bit form.
-        assert_eq!(filt(&[b"\x9b1m"]), b"\x1b[1m");
+        // 8-bit CSI is dropped as an invalid byte, not normalised.
+        assert_eq!(filt(&[b"\x9b1m"]), b"1m");
+        // ED 0..2 pass; ED 3 (erase scrollback) does not.
+        assert_eq!(filt(&[b"\x1b[0J\x1b[1J"]), b"\x1b[0J\x1b[1J");
+        assert_eq!(filt(&[b"a\x1b[3Jb"]), b"ab");
     }
 
     #[test]
