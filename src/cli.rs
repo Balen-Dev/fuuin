@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// Whether the sandboxed guest gets network access.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum NetChoice {
     On,
     Off,
@@ -21,7 +21,8 @@ pub enum Mode {
     },
     Sandbox {
         file: PathBuf,
-        net: NetChoice,
+        /// `None` when neither `--net` nor `--no-net` was given (prompt).
+        net: Option<NetChoice>,
         root_password: Option<String>,
         user: Option<String>,
         hostname: Option<String>,
@@ -71,7 +72,7 @@ struct Cli {
     /// Allow guest network access (with --sandbox)
     #[arg(long, conflicts_with_all = ["check", "doctor", "no_net"])]
     net: bool,
-    /// Deny guest network access, the default (with --sandbox)
+    /// Deny guest network access (with --sandbox; asked if neither is given)
     #[arg(long, conflicts_with_all = ["check", "doctor"])]
     no_net: bool,
     /// Guest root password (with --sandbox)
@@ -126,7 +127,11 @@ impl From<Cli> for Mode {
         } else if let Some(file) = c.sandbox {
             Mode::Sandbox {
                 file,
-                net: if c.net { NetChoice::On } else { NetChoice::Off },
+                net: match (c.net, c.no_net) {
+                    (true, _) => Some(NetChoice::On),
+                    (_, true) => Some(NetChoice::Off),
+                    _ => None,
+                },
                 root_password: c.root_password,
                 user: c.user,
                 hostname: c.hostname,
@@ -179,15 +184,15 @@ mod tests {
     #[test]
     fn sandbox_no_net() {
         match p(&["--sandbox", "f", "--no-net"]).unwrap() {
-            Mode::Sandbox { net, .. } => assert_eq!(net, NetChoice::Off),
+            Mode::Sandbox { net, .. } => assert_eq!(net, Some(NetChoice::Off)),
             m => panic!("{m:?}"),
         }
     }
 
     #[test]
-    fn sandbox_default_net_off() {
+    fn sandbox_default_net_unset() {
         match p(&["--sandbox", "f"]).unwrap() {
-            Mode::Sandbox { net, .. } => assert_eq!(net, NetChoice::Off),
+            Mode::Sandbox { net, .. } => assert_eq!(net, None),
             m => panic!("{m:?}"),
         }
     }
@@ -195,7 +200,7 @@ mod tests {
     #[test]
     fn sandbox_net_on() {
         match p(&["--sandbox", "f", "--net"]).unwrap() {
-            Mode::Sandbox { net, .. } => assert_eq!(net, NetChoice::On),
+            Mode::Sandbox { net, .. } => assert_eq!(net, Some(NetChoice::On)),
             m => panic!("{m:?}"),
         }
     }

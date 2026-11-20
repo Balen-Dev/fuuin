@@ -19,6 +19,7 @@ pub mod session;
 use crate::cli::NetChoice;
 use crate::persona;
 use crate::ui::{Phase, error_panel, note};
+use clap::Parser;
 use console::ExitReason;
 use firecracker::{ConsoleIo, Firecracker, JailSpec, VmConfig};
 use session::Session;
@@ -47,6 +48,176 @@ pub struct RunOpts {
     pub cpus: u32,
     pub mem_mib: u32,
     pub disk_gib: u32,
+}
+
+/// Arguments of the hidden `fuuin __run-sandbox` command: what the front
+/// passes to the runner. The root password never appears here, only the
+/// path of a 0600 file in `/dev/shm` that the runner reads and unlinks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerArgs {
+    pub sample: PathBuf,
+    pub net: NetChoice,
+    pub password_file: PathBuf,
+    pub user: Option<String>,
+    pub hostname: Option<String>,
+    pub lived_in: bool,
+    pub cpus: u32,
+    pub mem_mib: u32,
+    pub disk_gib: u32,
+}
+
+impl RunnerArgs {
+    /// Parses the arguments that follow `__run-sandbox`.
+    pub fn parse(args: &[String]) -> Result<RunnerArgs, clap::Error> {
+        let r = RawRunnerArgs::try_parse_from(args)?;
+        Ok(RunnerArgs {
+            sample: r.sample,
+            net: r.net,
+            password_file: r.password_file,
+            user: r.user,
+            hostname: r.hostname,
+            lived_in: r.lived_in,
+            cpus: r.cpus,
+            mem_mib: r.mem,
+            disk_gib: r.disk,
+        })
+    }
+
+    /// The argument list [`RunnerArgs::parse`] accepts back.
+    pub fn to_args(&self) -> Vec<String> {
+        let mut a = vec![
+            "--sample".to_string(),
+            self.sample.to_string_lossy().into_owned(),
+            "--net".to_string(),
+            match self.net {
+                NetChoice::On => "on",
+                NetChoice::Off => "off",
+            }
+            .to_string(),
+            "--password-file".to_string(),
+            self.password_file.to_string_lossy().into_owned(),
+        ];
+        if let Some(u) = &self.user {
+            a.extend(["--user".to_string(), u.clone()]);
+        }
+        if let Some(h) = &self.hostname {
+            a.extend(["--hostname".to_string(), h.clone()]);
+        }
+        if self.lived_in {
+            a.push("--lived-in".to_string());
+        }
+        a.extend([
+            "--cpus".to_string(),
+            self.cpus.to_string(),
+            "--mem".to_string(),
+            self.mem_mib.to_string(),
+            "--disk".to_string(),
+            self.disk_gib.to_string(),
+        ]);
+        a
+    }
+
+    /// The session options, without the password file.
+    pub fn opts(&self) -> RunOpts {
+        RunOpts {
+            sample: self.sample.clone(),
+            net: self.net,
+            user: self.user.clone(),
+            hostname: self.hostname.clone(),
+            lived_in: self.lived_in,
+            cpus: self.cpus,
+            mem_mib: self.mem_mib,
+            disk_gib: self.disk_gib,
+        }
+    }
+}
+
+#[derive(clap::Parser, Debug)]
+#[command(name = "fuuin __run-sandbox", no_binary_name = true)]
+struct RawRunnerArgs {
+    #[arg(long, value_name = "PATH")]
+    sample: PathBuf,
+    #[arg(long, value_enum)]
+    net: NetChoice,
+    #[arg(long, value_name = "PATH")]
+    password_file: PathBuf,
+    #[arg(long, value_name = "NAME")]
+    user: Option<String>,
+    #[arg(long, value_name = "NAME")]
+    hostname: Option<String>,
+    #[arg(long)]
+    lived_in: bool,
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    cpus: u32,
+    #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u32).range(1..))]
+    mem: u32,
+    #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u32).range(1..))]
+    disk: u32,
+}
+
+/// Reads the root password from `path` and unlinks the file straight away,
+/// whether or not the read worked. Symlinks and non-regular files are
+/// refused (and still unlinked). One trailing newline is dropped.
+pub fn take_password_file(path: &Path) -> io::Result<String> {
+    let read = (|| {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        fs::read_to_string(path)
+    })();
+    let removed = fs::remove_file(path);
+    let mut pw = read?;
+    removed?;
+    if pw.ends_with('\n') {
+        pw.pop();
+    }
+    Ok(pw)
+}
+
+/// Prefix of the RAM staging dirs the macOS front creates under `/dev/shm`.
+pub const STAGING_PREFIX: &str = "fuuin-stage-";
+
+/// The staging dir holding `sample` when the front copied it into
+/// `/dev/shm/fuuin-stage-*/`; `None` for a sample the runner must not move
+/// (the analyst's own file on native Linux).
+pub fn staging_dir_of(sample: &Path) -> Option<&Path> {
+    let dir = sample.parent()?;
+    let name = dir.file_name()?.to_str()?;
+    (dir.parent() == Some(Path::new("/dev/shm"))
+        && name.starts_with(STAGING_PREFIX)
+        && name.len() > STAGING_PREFIX.len())
+    .then_some(dir)
+}
+
+/// Entry point of `fuuin __run-sandbox`: parse, take the password from its
+/// file, run the session attached to this terminal.
+pub fn run_cli(args: &[String]) -> ExitCode {
+    let parsed = match RunnerArgs::parse(args) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(2);
+        }
+    };
+    let password = match take_password_file(&parsed.password_file) {
+        Ok(p) => p,
+        Err(e) => {
+            error_panel(
+                format!("could not read the root password file: {e}"),
+                "Run the sandbox through `fuuin --sandbox`, which writes this file.",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let stop = install_stop_handlers();
+    match session_main(parsed.opts(), Some(password), Console::Inherit, stop) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(()) => ExitCode::FAILURE,
+    }
 }
 
 /// How the guest serial console is wired for [`run_with`].
@@ -110,7 +281,7 @@ pub fn run_with(opts: RunOpts, console: Console, stop: &AtomicBool) -> ExitCode 
 /// step failed (already reported to the user); teardown has run either way.
 #[allow(clippy::result_unit_err)]
 pub fn run_session(opts: RunOpts, console: Console, stop: &AtomicBool) -> Result<ExitReason, ()> {
-    session_main(opts, console, stop)
+    session_main(opts, None, console, stop)
 }
 
 /// Runs `f` inside a progress phase; on error shows `what_to_do`.
@@ -154,13 +325,23 @@ fn pick_name(
     }
 }
 
-fn session_main(opts: RunOpts, console: Console, stop: &AtomicBool) -> Result<ExitReason, ()> {
-    let password = match std::env::var(ROOT_PASSWORD_ENV) {
-        Ok(p) if rootfs::valid_password(&p) => p,
+/// `password` is the one read from `--password-file`; `None` falls back to
+/// `FUUIN_ROOT_PASSWORD` (the library and test entry points).
+fn session_main(
+    mut opts: RunOpts,
+    password: Option<String>,
+    console: Console,
+    stop: &AtomicBool,
+) -> Result<ExitReason, ()> {
+    let password = match password.or_else(|| std::env::var(ROOT_PASSWORD_ENV).ok()) {
+        Some(p) if rootfs::valid_password(&p) => p,
         _ => {
             error_panel(
                 "no usable root password for the sandbox",
-                format!("Set {ROOT_PASSWORD_ENV} to a non-empty single-line password."),
+                format!(
+                    "Use a non-empty single-line password (--root-password, or \
+                     {ROOT_PASSWORD_ENV} for the library entry point)."
+                ),
             );
             return Err(());
         }
@@ -234,6 +415,30 @@ fn session_main(opts: RunOpts, console: Console, stop: &AtomicBool) -> Result<Ex
         "Run the runner as root on a Linux host with tmpfs.",
         || Session::create(budget),
     )?;
+
+    let staged = staging_dir_of(&opts.sample).map(Path::to_path_buf);
+    if let Some(stage) = staged {
+        let moved = step(
+            "Moving sample into session",
+            "Check free RAM in the Linux VM.",
+            || {
+                let name = disk::sample_file_name(&opts.sample)?;
+                let dir = sess.dir().join("sample");
+                fs::create_dir(&dir)?;
+                let dest = dir.join(name);
+                fs::copy(&opts.sample, &dest)?;
+                fs::remove_dir_all(&stage)?;
+                Ok(dest)
+            },
+        );
+        match moved {
+            Ok(dest) => opts.sample = dest,
+            Err(()) => {
+                let _ = sess.teardown();
+                return Err(());
+            }
+        }
+    }
 
     let result = boot_and_attach(
         &opts, &sess, &assets, &password, &user, &hostname, console, stop,
@@ -386,5 +591,151 @@ fn wait_for_exit(fc: &mut Firecracker, stop: &AtomicBool) -> ExitReason {
             return ExitReason::Signal;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full() -> RunnerArgs {
+        RunnerArgs {
+            sample: PathBuf::from("/dev/shm/fuuin-stage-ab12/hello elf"),
+            net: NetChoice::On,
+            password_file: PathBuf::from("/dev/shm/fuuin-pw-cd34"),
+            user: Some("alice".into()),
+            hostname: Some("web-02".into()),
+            lived_in: true,
+            cpus: 4,
+            mem_mib: 4096,
+            disk_gib: 16,
+        }
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn runner_args_round_trip_full() {
+        let a = full();
+        assert_eq!(RunnerArgs::parse(&a.to_args()).unwrap(), a);
+    }
+
+    #[test]
+    fn runner_args_round_trip_minimal() {
+        let a = RunnerArgs {
+            net: NetChoice::Off,
+            user: None,
+            hostname: None,
+            lived_in: false,
+            ..full()
+        };
+        let args = a.to_args();
+        assert!(!args.iter().any(|s| s == "--user" || s == "--lived-in"));
+        assert_eq!(RunnerArgs::parse(&args).unwrap(), a);
+    }
+
+    #[test]
+    fn runner_args_parse_explicit() {
+        let a = RunnerArgs::parse(&strs(&[
+            "--sample",
+            "/s/x",
+            "--net",
+            "off",
+            "--password-file",
+            "/dev/shm/p",
+            "--cpus",
+            "2",
+            "--mem",
+            "2048",
+            "--disk",
+            "16",
+        ]))
+        .unwrap();
+        assert_eq!(a.net, NetChoice::Off);
+        assert_eq!((a.cpus, a.mem_mib, a.disk_gib), (2, 2048, 16));
+        assert_eq!(a.password_file, PathBuf::from("/dev/shm/p"));
+    }
+
+    #[test]
+    fn runner_args_require_password_file_and_sizes() {
+        assert!(RunnerArgs::parse(&strs(&["--sample", "/s", "--net", "off"])).is_err());
+        assert!(
+            RunnerArgs::parse(&strs(&[
+                "--sample",
+                "/s",
+                "--net",
+                "maybe",
+                "--password-file",
+                "/p",
+                "--cpus",
+                "2",
+                "--mem",
+                "2048",
+                "--disk",
+                "16",
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn staging_dir_only_for_front_staging() {
+        let p = Path::new("/dev/shm/fuuin-stage-Ab12/hello");
+        assert_eq!(
+            staging_dir_of(p),
+            Some(Path::new("/dev/shm/fuuin-stage-Ab12"))
+        );
+        for other in [
+            "/home/u/hello",
+            "/dev/shm/hello",
+            "/dev/shm/fuuin-stage-/hello",
+            "/dev/shm/other-dir/hello",
+            "/dev/shm/x/fuuin-stage-a/hello",
+            "/tmp/fuuin-stage-a/hello",
+        ] {
+            assert_eq!(staging_dir_of(Path::new(other)), None, "{other}");
+        }
+    }
+
+    fn tmp_file(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("fuuin-pwtest-{}-{tag}", std::process::id()));
+        let _ = fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn password_file_is_read_and_unlinked() {
+        let p = tmp_file("ok");
+        fs::write(&p, "s3cret\n").unwrap();
+        assert_eq!(take_password_file(&p).unwrap(), "s3cret");
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn password_symlink_refused_and_unlinked() {
+        let target = tmp_file("target");
+        fs::write(&target, "x").unwrap();
+        let link = tmp_file("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(take_password_file(&link).is_err());
+        assert!(fs::symlink_metadata(&link).is_err(), "link left behind");
+        assert!(target.exists(), "symlink target must not be touched");
+        fs::remove_file(&target).unwrap();
+    }
+
+    #[test]
+    fn missing_password_file_errors() {
+        assert!(take_password_file(&tmp_file("missing")).is_err());
+    }
+
+    #[test]
+    fn runner_args_to_opts() {
+        let o = full().opts();
+        assert_eq!(o.sample, full().sample);
+        assert_eq!((o.cpus, o.mem_mib, o.disk_gib), (4, 4096, 16));
+        assert!(o.lived_in);
+        assert_eq!(o.user.as_deref(), Some("alice"));
     }
 }

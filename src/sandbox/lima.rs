@@ -1,8 +1,8 @@
 //! Thin wrappers around `limactl` for the Linux host VM that runs Firecracker on macOS.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Output};
+use std::process::{Command, ExitStatus, Output, Stdio};
 
 /// Name of the Lima instance Fuuin owns.
 pub const INSTANCE: &str = "fuuin";
@@ -78,12 +78,14 @@ pub fn start(name: &str) -> io::Result<()> {
     }
 }
 
-/// Copy a host file into the VM at `dest_in_vm`.
-pub fn copy(src: &Path, dest_in_vm: &str) -> io::Result<()> {
+/// Copy the host file `src` into VM `name` at `dest_in_vm`. `--` keeps a
+/// source path that starts with `-` from being read as a flag. A host path
+/// containing `:` would be read as `<instance>:<path>`; callers reject it.
+pub fn copy(name: &str, src: &Path, dest_in_vm: &str) -> io::Result<()> {
     let status = limactl()?
-        .arg("copy")
+        .args(["copy", "--"])
         .arg(src)
-        .arg(format!("{INSTANCE}:{dest_in_vm}"))
+        .arg(format!("{name}:{dest_in_vm}"))
         .status()?;
     if status.success() {
         Ok(())
@@ -94,14 +96,38 @@ pub fn copy(src: &Path, dest_in_vm: &str) -> io::Result<()> {
     }
 }
 
+fn shell_cmd(name: &str, argv: &[&str]) -> io::Result<Command> {
+    let mut c = limactl()?;
+    // The VM has no host mounts, so the host's cwd never exists there.
+    c.args(["shell", "--workdir", "/", name, "--"]).args(argv);
+    Ok(c)
+}
+
 /// Run `argv` inside the VM, capturing output.
 pub fn shell(name: &str, argv: &[&str]) -> io::Result<Output> {
-    limactl()?.args(["shell", name, "--"]).args(argv).output()
+    shell_cmd(name, argv)?.stdin(Stdio::null()).output()
+}
+
+/// Run `argv` inside the VM with `input` on its stdin (over ssh, never on a
+/// command line), capturing output.
+pub fn shell_with_stdin(name: &str, argv: &[&str], input: &[u8]) -> io::Result<Output> {
+    let mut child = shell_cmd(name, argv)?
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("no stdin pipe"))
+        .and_then(|mut s| s.write_all(input));
+    let out = child.wait_with_output()?;
+    written.map(|()| out)
 }
 
 /// Run `argv` inside the VM attached to this terminal.
 pub fn shell_interactive(name: &str, argv: &[&str]) -> io::Result<ExitStatus> {
-    limactl()?.args(["shell", name, "--"]).args(argv).status()
+    shell_cmd(name, argv)?.status()
 }
 
 #[cfg(test)]
