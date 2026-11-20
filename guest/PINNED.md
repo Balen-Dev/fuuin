@@ -29,10 +29,15 @@ object was downloaded (2026-11-21); there is no upstream signature check.
 
 ## Built artifacts (aarch64, 2026-11-21, not committed)
 
-- `rootfs-aarch64.ext4` sha256 `2a4d3429b1774e6876565cc8802f8d5099e91d2c236765f84e72b668aa4eef41`, 268435456 bytes apparent (256 MiB, sparse), ~101 MiB content, no journal
+- `rootfs-aarch64.ext4` sha256 `2c0e15e08851be1b37ed9f4d139757ff08af2fa018c42effd41700d784b09a6c`, 268435456 bytes apparent (256 MiB, sparse), ~101 MiB content, no journal
 - `vmlinux-aarch64`: as above
 
 ## Init contract (for the runner)
 
-- Boot args: `init=/sbin/init` (or default), plus `fuuin.ip=<addr/prefix> fuuin.gw=<addr> fuuin.dns=<addr>`, optional `fuuin.tz=<Area/City>` and `fuuin.time=<epoch>`.
-- `/etc/fuuin/console-user` (default `ubuntu`), `/etc/hostname` (default `localhost`), sample disk `/dev/vdb` mounted ro at `/sample`.
+- Boot line: `console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/init`, plus optional parameters below.
+- Kernel cmdline parameters (all optional): `net.addr=<addr/prefix>`, `net.gw=<addr>`, `net.dns=<addr>`, `tz=<Area/City>`, `time=<epoch seconds>`.
+- Console user: `/etc/default/console` with a line `USER=<name>` (default `ubuntu`).
+- Hostname: `/etc/hostname` (image ships `localhost`). `/etc/hosts` ships localhost entries; `/etc/resolv.conf` ships a placeholder comment.
+- Sample disk: `/dev/vdb` mounted read-only at `/sample` if present.
+- `/etc/default/useradd` ships `SHELL=/bin/bash`; the runner should still pass `-s /bin/bash` explicitly to `useradd`.
+- `/sbin/init` is the real init script; `/init` is a symlink to it. No path or text file in the image carries the project name.

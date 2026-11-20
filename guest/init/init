@@ -13,7 +13,7 @@ mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
 [ -e /dev/ptmx ] || ln -s pts/ptmx /dev/ptmx
 mount -o remount,rw / 2>/dev/null
 
-# Kernel command line parameters: fuuin.ip fuuin.gw fuuin.dns fuuin.tz fuuin.time
+# Kernel command line parameters: net.addr net.gw net.dns tz time
 cmdparam() {
     for w in $(cat /proc/cmdline); do
         case "$w" in "$1"=*) echo "${w#*=}"; return ;; esac
@@ -24,8 +24,8 @@ cmdparam() {
 if [ -s /etc/hostname ]; then hostname "$(head -n1 /etc/hostname)"; else hostname localhost; fi
 
 # Clock and timezone (optional; the runner passes them from the host)
-T=$(cmdparam fuuin.time); [ -n "$T" ] && date -s "@$T" >/dev/null 2>&1
-Z=$(cmdparam fuuin.tz)
+T=$(cmdparam time); [ -n "$T" ] && date -s "@$T" >/dev/null 2>&1
+Z=$(cmdparam tz)
 if [ -n "$Z" ] && [ -f "/usr/share/zoneinfo/$Z" ]; then
     ln -sf "/usr/share/zoneinfo/$Z" /etc/localtime
     echo "$Z" > /etc/timezone
@@ -35,7 +35,7 @@ fi
 ip link set lo up 2>/dev/null
 if [ -e /sys/class/net/eth0 ]; then
     ip link set eth0 up 2>/dev/null
-    IP=$(cmdparam fuuin.ip); GW=$(cmdparam fuuin.gw); DNS=$(cmdparam fuuin.dns)
+    IP=$(cmdparam net.addr); GW=$(cmdparam net.gw); DNS=$(cmdparam net.dns)
     [ -n "$IP" ] && ip addr add "$IP" dev eth0 2>/dev/null
     [ -n "$GW" ] && ip route add default via "$GW" dev eth0 2>/dev/null
     [ -n "$DNS" ] && printf 'nameserver %s\n' "$DNS" > /etc/resolv.conf
@@ -47,9 +47,12 @@ if [ -b /dev/vdb ]; then
     mount -t ext4 -o ro,nosuid,nodev /dev/vdb /sample 2>/dev/null
 fi
 
-# Console user (written into the rootfs by the runner)
+# Console user (USER=<name> in /etc/default/console, written by the runner)
 U=ubuntu
-[ -s /etc/fuuin/console-user ] && U=$(head -n1 /etc/fuuin/console-user)
+if [ -r /etc/default/console ]; then
+    V=$(sed -n 's/^USER=//p' /etc/default/console | head -n1)
+    [ -n "$V" ] && U=$V
+fi
 
 # Ctrl-Alt-Del (SIGINT to PID 1) and TERM: clean reboot
 shutdown_now() {

@@ -26,20 +26,20 @@ RUN apk add --no-cache \
       util-linux-login=2.42.3-r1
 
 COPY hide-tools.sh /tmp/hide-tools.sh
-COPY init/init /sbin/fuuin-init
+COPY init/init /tmp/init
 COPY init/banner /etc/motd
 COPY init/profile-devtools.sh /etc/profile.d/devtools.sh
 
 RUN set -eu; \
     sh /tmp/hide-tools.sh; rm -f /tmp/hide-tools.sh; \
     # PID 1: replace busybox's /sbin/init and also provide /init
-    chmod 0755 /sbin/fuuin-init; \
-    ln -sf /sbin/fuuin-init /sbin/init; ln -sf /sbin/fuuin-init /init; \
+    rm -f /sbin/init; cp /tmp/init /sbin/init; rm -f /tmp/init; \
+    chmod 0755 /sbin/init; ln -sf /sbin/init /init; \
     # bash as login shell for root; root account locked (no password, "!")
     sed -i 's#^root:[^:]*:\(.*\):/bin/ash$#root:x:\1:/bin/bash#; s#^root:\(.*\):/bin/sh$#root:\1:/bin/bash#' /etc/passwd; \
     sed -i 's#^root:[^:]*:#root:!:#' /etc/shadow; \
     # useradd default shell for runner-created console user
-    sed -i 's#^SHELL=.*#SHELL=/bin/bash#' /etc/default/useradd 2>/dev/null || true; \
-    mkdir -p /sample /etc/fuuin /var/log /run /mnt; \
+    mkdir -p /etc/default; printf 'SHELL=/bin/bash\n' > /etc/default/useradd; \
+    mkdir -p /sample /var/log /run /mnt; \
     printf '/dev/vda / ext4 rw,relatime 0 1\n' > /etc/fstab; \
     chmod 0644 /etc/profile.d/devtools.sh /etc/motd

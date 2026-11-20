@@ -38,6 +38,13 @@ set -eu
 W=$W0
 sudo mkdir -p "$W/tree"
 sudo tar -xpf "$W/in.tar" -C "$W/tree" --numeric-owner
+# strip container fingerprints and give /etc sane placeholder files
+sudo rm -f "$W/tree/.dockerenv"
+printf "127.0.0.1\tlocalhost\n::1\t\tlocalhost\n" | sudo tee "$W/tree/etc/hosts" >/dev/null
+printf "# placeholder; written at boot\n" | sudo tee "$W/tree/etc/resolv.conf" >/dev/null
+printf "localhost\n" | sudo tee "$W/tree/etc/hostname" >/dev/null
+sudo chmod 0644 "$W/tree/etc/hosts" "$W/tree/etc/resolv.conf" "$W/tree/etc/hostname"
+sudo chown 0:0 "$W/tree/etc/hosts" "$W/tree/etc/resolv.conf" "$W/tree/etc/hostname"
 rm -f "$W/out.ext4"; truncate -s "${SIZE_MIB}M" "$W/out.ext4"
 sudo mkfs.ext4 -q -F -O ^has_journal -L rootfs -d "$W/tree" "$W/out.ext4"
 sudo chown "$(id -u):$(id -g)" "$W/out.ext4"

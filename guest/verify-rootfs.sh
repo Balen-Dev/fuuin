@@ -20,10 +20,19 @@ sudo mount -o loop,ro "$R/rootfs.ext4" "$M" || { echo "FAIL mount"; exit 1; }
 trap 'sudo umount "$M" 2>/dev/null; rm -rf "$R"' EXIT
 ok "image mounts read-only"
 
-# links are absolute inside the image, so resolve them relative to the mount
-[ "$(readlink "$M/sbin/init")" = "/sbin/fuuin-init" ] && [ -x "$M/sbin/fuuin-init" ] && ok "/sbin/init -> executable /sbin/fuuin-init" || bad "/sbin/init"
-[ "$(readlink "$M/init")" = "/sbin/fuuin-init" ] && ok "/init -> /sbin/fuuin-init" || bad "/init"
-head -c 20 "$M/sbin/fuuin-init" | grep -q '^#!/bin/sh' && ok "init is a /bin/sh script" || bad "init shebang"
+# links are absolute inside the image, so inspect them relative to the mount
+[ -f "$M/sbin/init" ] && [ ! -L "$M/sbin/init" ] && [ -x "$M/sbin/init" ] && ok "/sbin/init is a real executable file" || bad "/sbin/init"
+[ "$(readlink "$M/init")" = "/sbin/init" ] && ok "/init -> /sbin/init" || bad "/init"
+head -c 20 "$M/sbin/init" | grep -q '^#!/bin/sh' && ok "init is a /bin/sh script" || bad "init shebang"
+[ ! -e "$M/.dockerenv" ] && ok ".dockerenv absent" || bad ".dockerenv present"
+grep -q localhost "$M/etc/hosts" && ok "/etc/hosts has localhost" || bad "/etc/hosts"
+for f in hosts resolv.conf hostname; do
+  [ "$(stat -c %a:%u "$M/etc/$f")" = "644:0" ] && [ -s "$M/etc/$f" ] && ok "/etc/$f 0644 root, non-empty" || bad "/etc/$f mode/content"
+done
+grep -q '^SHELL=/bin/bash' "$M/etc/default/useradd" && ok "useradd default shell bash" || bad "/etc/default/useradd"
+[ ! -e "$M/etc/fuuin" ] && ok "no /etc/fuuin" || bad "/etc/fuuin exists"
+n=$(sudo find "$M" -iname '*fuuin*' | wc -l); [ "$n" = 0 ] && ok "no path contains fuuin" || bad "$n paths contain fuuin"
+n=$(sudo grep -rIil fuuin "$M/etc" "$M/sbin" "$M/usr/sbin" "$M/usr/lib/lsb-compat" 2>/dev/null | wc -l); [ "$n" = 0 ] && ok "no text file in /etc,/sbin names the project" || bad "$n files mention fuuin"
 [ -d "$M/sample" ] && ok "/sample mountpoint" || bad "/sample missing"
 [ -f "$M/etc/motd" ] && ok "banner at /etc/motd" || bad "banner missing"
 grep -q devtools "$M/etc/profile.d/devtools.sh" && ok "devtools function in profile.d" || bad "devtools function missing"
