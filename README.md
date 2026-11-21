@@ -72,11 +72,11 @@ limactl stop fuuin
 
 ### Linux (KVM)
 
-Needs `/dev/kvm` readable and writable by you (join the `kvm` group if not), `sudo`, `curl`, and either a Rust toolchain or the `gh` CLI.
+Needs `/dev/kvm` readable and writable by you (join the `kvm` group if not), `sudo`, `curl`, and a Rust toolchain unless you use `--release`.
 
 ```sh
 scripts/install-linux.sh             # builds fuuin from source
-scripts/install-linux.sh --release   # or download the prebuilt release (needs gh auth)
+scripts/install-linux.sh --release   # or download the prebuilt release binary
 scripts/install-linux.sh --dry-run   # show the plan, change nothing
 ```
 
@@ -84,7 +84,7 @@ This installs pinned Firecracker and jailer v1.18.0 into `/usr/local/bin` (SHA-2
 
 **Architecture note.** The guest artifacts are published for **aarch64 only** at present. On an x86-64 Linux host the installer works and hash mode works, but `--sandbox` stops with a clear message that x86-64 guest artifacts are not available yet.
 
-**Known limitations.** While the GitHub repository is private, the runner's guest-artifact download uses the `gh` CLI and runs as root (under `sudo`), so it needs `gh` authenticated for root, or `FUUIN_ASSET_DIR` pre-seeded with the kernel, rootfs and persona files, or the repository made public. Otherwise the first `--sandbox` will fail at the download step. The macOS/Lima path has the same caveat: the runner inside the VM needs `gh` authenticated there, or the artifacts pre-seeded in the VM's cache (a variable set on the Mac is not forwarded over ssh into the VM).
+**Downloads.** The prebuilt binary (`--release`) and the guest artifacts are fetched over public HTTPS with `curl`, so no GitHub login is needed, but the repository must be public. For an offline or private setup, set `FUUIN_ASSET_DIR` to a directory holding the kernel, rootfs and persona files. On macOS the runner runs inside the Lima VM, so the files must be in a directory inside the VM (a variable set on the Mac is not forwarded over ssh).
 
 **Status of the native Linux path.** It is implemented and its platform selection, argument building, staging and password handoff are unit-tested, but it has not yet been run end to end on a Linux/KVM host. The macOS path has been exercised against a live Lima VM.
 

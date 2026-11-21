@@ -5,6 +5,7 @@
 //! mismatch is always an error; it is never tolerated or silently retried.
 
 use crate::hash::sha256_file;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -184,39 +185,71 @@ fn cache_dir_for(is_root: bool, xdg: Option<&str>, home: Option<&str>) -> PathBu
         .join("fuuin")
 }
 
-/// Downloads from the private GitHub release via the authenticated `gh` CLI.
+/// GitHub repository whose public release hosts the guest artifacts.
+pub const GUEST_RELEASE_REPO: &str = "Balen-Dev/fuuin";
+
+/// Upper bound on one artifact download (the rootfs is 256 MiB). The checksum
+/// is the real gate; this only stops a runaway download filling the disk.
+const MAX_ARTIFACT_BYTES: &str = "1073741824";
+
+/// Public HTTPS URL of a guest artifact in the pinned release.
+pub fn guest_artifact_url(name: &str) -> String {
+    format!("https://github.com/{GUEST_RELEASE_REPO}/releases/download/{GUEST_RELEASE_TAG}/{name}")
+}
+
+/// curl arguments that fetch `url` into `dest` over HTTPS only (redirects
+/// included), failing on any HTTP error instead of saving an error page.
+fn curl_args(url: &str, dest: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "--fail",
+        "--location",
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--retry",
+        "3",
+        "--connect-timeout",
+        "20",
+        "--max-filesize",
+        MAX_ARTIFACT_BYTES,
+        "--output",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(dest.as_os_str().to_owned());
+    args.push(OsString::from(url));
+    args
+}
+
+/// Downloads from the public GitHub release over HTTPS with `curl`. No login
+/// is needed; every file is still checked against the embedded SHA-256.
 pub struct ReleaseDownloader;
 
 impl Downloader for ReleaseDownloader {
     fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
-        // gh writes into a private scratch dir, never into the cache proper.
-        let mut scratch_name = dest.as_os_str().to_owned();
-        scratch_name.push(".d");
-        let scratch = PathBuf::from(scratch_name);
-        let _ = fs::remove_dir_all(&scratch);
-        fs::create_dir_all(&scratch)?;
-        let result = self.run_gh(name, &scratch, dest);
-        let _ = fs::remove_dir_all(&scratch);
-        result
-    }
-}
-
-impl ReleaseDownloader {
-    fn run_gh(&self, name: &str, scratch: &Path, dest: &Path) -> io::Result<()> {
-        let out = Command::new("gh")
-            .args(["release", "download", GUEST_RELEASE_TAG])
-            .args(["--repo", "Balen-Dev/fuuin", "--pattern", name])
-            .arg("--dir")
-            .arg(scratch)
-            .arg("--clobber")
-            .output()?;
+        let url = guest_artifact_url(name);
+        let out = Command::new("curl")
+            .args(curl_args(&url, dest))
+            .output()
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "curl not found; install curl to download the guest artifacts",
+                ),
+                _ => e,
+            })?;
         if !out.status.success() {
             return Err(io::Error::other(format!(
-                "gh release download failed for {name}: {}",
+                "download of {name} from {url} failed: {} (the {GUEST_RELEASE_TAG} release must exist and the repository must be public; or set FUUIN_ASSET_DIR to a directory holding the artifacts)",
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        fs::rename(scratch.join(name), dest)
+        Ok(())
     }
 }
 
@@ -448,5 +481,33 @@ mod tests {
         let f = fake(false);
         let err = ensure_assets("x86_64", false, &d, &f).unwrap_err();
         assert!(err.to_string().contains("x86_64"));
+    }
+
+    #[test]
+    fn guest_url_points_at_the_pinned_release() {
+        assert_eq!(
+            guest_artifact_url("vmlinux-aarch64"),
+            "https://github.com/Balen-Dev/fuuin/releases/download/guest-v1/vmlinux-aarch64"
+        );
+    }
+
+    #[test]
+    fn curl_args_are_https_only_fail_on_http_errors_and_write_dest() {
+        let dest = Path::new("/cache/vmlinux-aarch64.part");
+        let args: Vec<String> = curl_args("https://example.invalid/x", dest)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let has = |flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
+        assert!(args.iter().any(|a| a == "--fail"));
+        assert!(args.iter().any(|a| a == "--location"));
+        assert!(has("--proto", "=https"));
+        assert!(has("--proto-redir", "=https"));
+        assert!(has("--max-filesize", MAX_ARTIFACT_BYTES));
+        assert!(has("--output", "/cache/vmlinux-aarch64.part"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://example.invalid/x")
+        );
     }
 }

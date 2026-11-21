@@ -6,6 +6,10 @@
 #
 # Usage: scripts/install-linux.sh [--release [--version X.Y.Z]] [--dry-run]
 #
+# --release downloads over public HTTPS with curl (no login). Without
+# --version it installs the version in the Cargo.toml next to this script, or
+# the latest release when the script is used on its own.
+#
 # The Firecracker pin below matches the one in lima/fuuin.yaml (v1.18.0).
 set -euo pipefail
 
@@ -41,6 +45,22 @@ fc_sha256() {
 
 # Release asset name of the prebuilt fuuin for an arch.
 release_asset() { echo "fuuin-linux-$1"; }
+
+# Download base URL for a release version; empty means the latest release.
+release_base_url() {
+  if [ -n "$1" ]; then
+    echo "https://github.com/${RELEASE_REPO}/releases/download/v$1"
+  else
+    echo "https://github.com/${RELEASE_REPO}/releases/latest/download"
+  fi
+}
+
+# Fetches a URL to a file over HTTPS only (redirects included), failing on
+# HTTP errors instead of saving an error page.
+fetch() {
+  curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+    --tlsv1.2 --retry 3 --connect-timeout 20 -o "$2" "$1"
+}
 
 # One cleanup list and one EXIT trap for all temp dirs. make_tmp sets $TMP
 # (no subshell, so the list is really extended).
@@ -91,13 +111,14 @@ install_fuuin_source() {
 }
 
 install_fuuin_release() {
-  local arch="$1" version="$2" asset tmp
-  command -v gh >/dev/null || die "the gh CLI is required for --release (the release is on a private repository); run gh auth login first."
+  local arch="$1" version="$2" asset tmp base
   asset="$(release_asset "$arch")"
+  base="$(release_base_url "$version")"
   make_tmp
   tmp="$TMP"
-  say "Downloading fuuin v$version ($arch) from the GitHub release"
-  gh release download "v$version" --repo "$RELEASE_REPO" --pattern "$asset" --pattern SHA256SUMS --dir "$tmp"
+  say "Downloading fuuin ${version:+v$version }${version:-(latest release) }($arch) from $base"
+  fetch "$base/$asset" "$tmp/$asset" || die "could not download $asset from $base (the release must exist and the repository must be public)"
+  fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "could not download SHA256SUMS from $base"
   (cd "$tmp" && grep -F "  $asset" SHA256SUMS | sha256sum -c - >/dev/null) || die "checksum mismatch or missing entry for $asset in SHA256SUMS"
   as_root install -m 0755 "$tmp/$asset" "$BIN_DIR/fuuin"
 }
@@ -105,7 +126,7 @@ install_fuuin_release() {
 usage() {
   echo "Usage: $0 [--release [--version X.Y.Z]] [--dry-run]"
   echo "  --release        download the prebuilt fuuin from the GitHub release instead of building"
-  echo "  --version X.Y.Z  release version for --release (default: the version in Cargo.toml)"
+  echo "  --version X.Y.Z  release version for --release (default: the version in Cargo.toml, else the latest release)"
   echo "  --dry-run        print the plan and change nothing"
 }
 
@@ -137,7 +158,7 @@ main() {
     say "check /dev/kvm is present and accessible"
     say "install firecracker + jailer $FC_VERSION (sha256 $(fc_sha256 "$arch")) to $BIN_DIR"
     if [ "$release" -eq 1 ]; then
-      say "download $(release_asset "$arch") v$version from $RELEASE_REPO and install to $BIN_DIR/fuuin"
+      say "download $(release_asset "$arch") from $(release_base_url "$version") and install to $BIN_DIR/fuuin"
     else
       say "cargo build --release in $root and install to $BIN_DIR/fuuin"
     fi
@@ -152,7 +173,6 @@ main() {
 
   install_firecracker "$arch"
   if [ "$release" -eq 1 ]; then
-    [ -n "$version" ] || die "cannot tell which version to download; pass --version X.Y.Z"
     install_fuuin_release "$arch" "$version"
   else
     [ -f "$root/Cargo.toml" ] || die "no source tree next to this script; use --release."

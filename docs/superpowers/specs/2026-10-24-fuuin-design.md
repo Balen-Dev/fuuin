@@ -324,11 +324,12 @@ Artifacts are published on GitHub Releases with a `SHA256SUMS` file. The
 checksums for the artifact versions a given Fuuin build expects are embedded
 in the binary so a tampered download is rejected.
 
-The repository is `Balen-Dev/fuuin` and is private for now. Downloads from a
-private repo's releases need authentication, so while private the asset
-downloader uses the user's `gh` login (`gh release download`) and the install
-scripts build from source. When the repo goes public the downloader switches
-to plain HTTPS. Both paths exist behind one interface.
+The repository is `Balen-Dev/fuuin`; the final version is public. The asset
+downloader and the Linux installer's `--release` fetch over public HTTPS with
+`curl` (HTTPS-only, including redirects), so no login is needed. The earlier
+`gh release download` path for the private phase was dropped on 2026-11-21:
+the owner makes the repository public to test downloads, and `FUUIN_ASSET_DIR`
+covers offline or private setups.
 
 ### Binaries and version drift
 
