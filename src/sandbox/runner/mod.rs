@@ -603,10 +603,13 @@ fn boot_and_attach(
         "Kill the leftover firecracker process by hand.",
         || fc.stop(Duration::from_secs(3)),
     );
+    // Fail closed: if Firecracker may still be running, the tap is removed
+    // but its isolation rules stay, and the error lists them.
+    let vm_stopped = stopped.is_ok();
     let unplugged = step(
         "Removing guest network",
-        "Check `ip link` for fc-* devices and `iptables -S` for leftover rules.",
-        || netdev.teardown(),
+        "Follow the commands above once no firecracker process remains.",
+        || netdev.teardown(vm_stopped),
     );
     let stopped = stopped.and(unplugged);
     match attached {

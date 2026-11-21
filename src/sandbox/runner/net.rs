@@ -157,52 +157,85 @@ fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
 
-/// Firewall commands (full argv) that set up `choice` for `tap`. Filter
-/// rules are inserted at the top of their chain so nothing earlier in it
-/// overrides them. `iface` is the host's default interface (used by `On`).
+/// Private, link-local, CGNAT and loopback ranges a `--net` guest may not
+/// forward to: the Lima VM's neighbours, the analyst's Mac behind the Lima
+/// gateway, the LAN, other sessions.
+pub(crate) const BLOCKED_RANGES: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+];
+
+/// Firewall commands (full argv), in the order they are applied, that set
+/// up `choice` for `tap`. Filter rules are inserted with `-I` (top of the
+/// chain) so nothing earlier in the chain overrides them; each insert lands
+/// above the previous one, so the resulting chain order is the reverse of
+/// this list. For `On` that order is: DNS to `dns` (udp, tcp), DROP to each
+/// of [`BLOCKED_RANGES`], ACCEPT out of `iface`, ACCEPT replies back in; and
+/// the host itself is unreachable (INPUT DROP). `iface` and `dns` are only
+/// used by `On`.
 pub(crate) fn rules_for(
     choice: NetChoice,
     tap: &str,
     subnet: &str,
     iface: &str,
+    dns: &str,
 ) -> Vec<Vec<String>> {
     let w = "-w";
     match choice {
-        NetChoice::On => vec![
-            argv(&[
-                "iptables",
-                w,
-                "-t",
-                "nat",
-                "-A",
-                "POSTROUTING",
-                "-s",
-                subnet,
-                "-o",
-                iface,
-                "-j",
-                "MASQUERADE",
-            ]),
-            argv(&[
-                "iptables", w, "-I", "FORWARD", "-i", tap, "-o", iface, "-j", "ACCEPT",
-            ]),
-            argv(&[
-                "iptables",
-                w,
-                "-I",
-                "FORWARD",
-                "-i",
-                iface,
-                "-o",
-                tap,
-                "-m",
-                "conntrack",
-                "--ctstate",
-                "RELATED,ESTABLISHED",
-                "-j",
-                "ACCEPT",
-            ]),
-        ],
+        NetChoice::On => {
+            let mut v = vec![
+                argv(&["iptables", w, "-I", "INPUT", "-i", tap, "-j", "DROP"]),
+                argv(&[
+                    "iptables",
+                    w,
+                    "-t",
+                    "nat",
+                    "-A",
+                    "POSTROUTING",
+                    "-s",
+                    subnet,
+                    "-o",
+                    iface,
+                    "-j",
+                    "MASQUERADE",
+                ]),
+                argv(&[
+                    "iptables",
+                    w,
+                    "-I",
+                    "FORWARD",
+                    "-i",
+                    iface,
+                    "-o",
+                    tap,
+                    "-m",
+                    "conntrack",
+                    "--ctstate",
+                    "RELATED,ESTABLISHED",
+                    "-j",
+                    "ACCEPT",
+                ]),
+                argv(&[
+                    "iptables", w, "-I", "FORWARD", "-i", tap, "-o", iface, "-j", "ACCEPT",
+                ]),
+            ];
+            for range in BLOCKED_RANGES.iter().rev() {
+                v.push(argv(&[
+                    "iptables", w, "-I", "FORWARD", "-i", tap, "-d", range, "-j", "DROP",
+                ]));
+            }
+            for proto in ["tcp", "udp"] {
+                v.push(argv(&[
+                    "iptables", w, "-I", "FORWARD", "-i", tap, "-d", dns, "-p", proto, "--dport",
+                    "53", "-j", "ACCEPT",
+                ]));
+            }
+            v
+        }
         NetChoice::Off => ["iptables", "ip6tables"]
             .iter()
             .flat_map(|tool| {
@@ -231,8 +264,9 @@ pub(crate) fn rules_cleanup_for(
     tap: &str,
     subnet: &str,
     iface: &str,
+    dns: &str,
 ) -> Vec<Vec<String>> {
-    rules_for(choice, tap, subnet, iface)
+    rules_for(choice, tap, subnet, iface, dns)
         .iter()
         .rev()
         .map(|r| to_delete(r))
@@ -240,6 +274,64 @@ pub(crate) fn rules_cleanup_for(
 }
 
 const IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
+/// Shared record of `ip_forward`'s value before any session changed it.
+/// Root-only (`/run/fuuin` is 0700), mode 0600.
+const FORWARD_MARKER: &str = "/run/fuuin/ip_forward.orig";
+
+/// What a session does to `ip_forward` at setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardSetup {
+    /// Already on, or not needed (`Off`).
+    Leave,
+    /// Turn it on; first record the original value (0) in the marker if no
+    /// marker exists yet.
+    Enable { write_marker: bool },
+}
+
+/// Setup decision: `On` needs forwarding; the first session to change the
+/// value records the original in the shared marker.
+pub(crate) fn forward_setup_action(
+    choice: NetChoice,
+    currently_on: bool,
+    marker_present: bool,
+) -> ForwardSetup {
+    match (choice, currently_on) {
+        (NetChoice::On, false) => ForwardSetup::Enable {
+            write_marker: !marker_present,
+        },
+        _ => ForwardSetup::Leave,
+    }
+}
+
+/// What a session does to `ip_forward` once its own tap is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardTeardown {
+    /// Other sessions still exist, or nobody changed it.
+    Keep,
+    /// Write the marker's value back and delete the marker.
+    RestoreFromMarker,
+    /// The marker is gone but this session turned forwarding on from 0.
+    RestoreOff,
+}
+
+/// Teardown decision. Whichever session ends last (no other `fc-*` tap)
+/// restores the recorded original, whether or not it changed the value
+/// itself, so overlapping sessions cannot leave forwarding on.
+pub(crate) fn forward_teardown_action(
+    marker_present: bool,
+    other_taps: bool,
+    changed_by_me: bool,
+) -> ForwardTeardown {
+    if other_taps {
+        ForwardTeardown::Keep
+    } else if marker_present {
+        ForwardTeardown::RestoreFromMarker
+    } else if changed_by_me {
+        ForwardTeardown::RestoreOff
+    } else {
+        ForwardTeardown::Keep
+    }
+}
 
 /// Runs a host networking command with an empty environment.
 fn host(argv: &[String]) -> io::Result<()> {
@@ -300,6 +392,43 @@ fn other_taps_exist(ours: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn forward_is_on() -> io::Result<bool> {
+    Ok(fs::read_to_string(IP_FORWARD)?.trim() != "0")
+}
+
+fn write_forward_marker() -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::create_dir_all(Path::new(FORWARD_MARKER).parent().unwrap_or(Path::new("/")))?;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(FORWARD_MARKER)
+    {
+        Ok(mut f) => f.write_all(b"0\n"),
+        // A concurrent session recorded it first; same original value.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn restore_forward_from_marker() -> io::Result<()> {
+    let v = fs::read_to_string(FORWARD_MARKER)?;
+    let v = match v.trim() {
+        "0" => "0",
+        "1" => "1",
+        other => {
+            return Err(io::Error::other(format!(
+                "{FORWARD_MARKER} holds {other:?}, not 0 or 1"
+            )));
+        }
+    };
+    fs::write(IP_FORWARD, format!("{v}\n"))?;
+    fs::remove_file(FORWARD_MARKER)
+}
+
 /// A session's tap device and firewall rules. Removed by
 /// [`NetHandle::teardown`] or on drop.
 #[derive(Debug)]
@@ -311,8 +440,8 @@ pub struct NetHandle {
     tap_created: bool,
     /// Cleanup commands for the rules actually added, in removal order.
     cleanup: Vec<Vec<String>>,
-    /// `ip_forward` was 0 and this session set it to 1.
-    restore_forward: bool,
+    /// This session turned `ip_forward` on (from 0).
+    changed_forward: bool,
 }
 
 impl NetHandle {
@@ -336,37 +465,77 @@ impl NetHandle {
         self.backend
     }
 
-    /// Removes the rules (newest first), the tap, and restores
-    /// `ip_forward`. Safe to call repeatedly; reports the first failure but
-    /// always attempts every step.
-    pub fn teardown(&mut self) -> io::Result<()> {
-        let mut first_err = None;
-        for rule in std::mem::take(&mut self.cleanup) {
-            if let Err(e) = host(&rule) {
-                first_err.get_or_insert(e);
-            }
-        }
+    /// Fail-closed teardown. Deletes the tap first; removes the firewall
+    /// rules only once the tap is gone *and* `vm_stopped` says Firecracker
+    /// is down. Otherwise the rules stay in place (they keep isolating
+    /// anything still attached) and the error names what was left and the
+    /// exact commands to clear it; the handle then forgets them, so later
+    /// calls do not remove them either. `ip_forward` is handed back (see
+    /// [`forward_teardown_action`]) once the tap is gone. Idempotent.
+    pub fn teardown(&mut self, vm_stopped: bool) -> io::Result<()> {
+        let mut problems: Vec<String> = Vec::new();
         if self.tap_created {
-            if let Err(e) = host(&argv(&["ip", "link", "del", "dev", &self.tap])) {
-                first_err.get_or_insert(e);
+            match host(&argv(&["ip", "link", "del", "dev", &self.tap])) {
+                Ok(()) => self.tap_created = false,
+                Err(e) => problems.push(format!("tap {} not removed: {e}", self.tap)),
             }
-            self.tap_created = false;
         }
-        if self.restore_forward {
-            // Another session may still be forwarding; leave it on for them.
-            if !other_taps_exist(&self.tap)
-                && let Err(e) = fs::write(IP_FORWARD, "0\n")
-            {
-                first_err.get_or_insert(e);
+        if !self.cleanup.is_empty() {
+            if vm_stopped && !self.tap_created {
+                let mut left = Vec::new();
+                for rule in std::mem::take(&mut self.cleanup) {
+                    if let Err(e) = host(&rule) {
+                        problems.push(e.to_string());
+                        left.push(rule);
+                    }
+                }
+                self.cleanup = left;
+            } else {
+                let why = if vm_stopped {
+                    "the tap could not be removed"
+                } else {
+                    "the MicroVM may still be running"
+                };
+                let mut msg = format!(
+                    "firewall rules for {} were kept because {why}. Once no firecracker \
+                     process remains, clear them with:",
+                    self.tap
+                );
+                if self.tap_created {
+                    msg.push_str(&format!("\n  ip link del dev {}", self.tap));
+                }
+                for rule in std::mem::take(&mut self.cleanup) {
+                    msg.push_str("\n  ");
+                    msg.push_str(&rule.join(" "));
+                }
+                problems.push(msg);
             }
-            self.restore_forward = false;
         }
-        first_err.map_or(Ok(()), Err)
+        if !self.tap_created {
+            let marker = Path::new(FORWARD_MARKER).exists();
+            let action =
+                forward_teardown_action(marker, other_taps_exist(&self.tap), self.changed_forward);
+            let done = match action {
+                ForwardTeardown::Keep => Ok(()),
+                ForwardTeardown::RestoreFromMarker => restore_forward_from_marker(),
+                ForwardTeardown::RestoreOff => fs::write(IP_FORWARD, "0\n"),
+            };
+            match done {
+                Ok(()) => self.changed_forward = false,
+                Err(e) => problems.push(format!("ip_forward not restored: {e}")),
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(problems.join("\n")))
+        }
     }
 
     fn add_rules(&mut self, choice: NetChoice, subnet: &str, iface: &str) -> io::Result<()> {
-        let up = rules_for(choice, &self.tap, subnet, iface);
-        let mut down = rules_cleanup_for(choice, &self.tap, subnet, iface);
+        let dns = self.guest.dns.clone();
+        let up = rules_for(choice, &self.tap, subnet, iface, &dns);
+        let mut down = rules_cleanup_for(choice, &self.tap, subnet, iface, &dns);
         // `down` is newest-first; pair each rule with its own removal and
         // track only rules that were actually added.
         down.reverse();
@@ -379,8 +548,13 @@ impl NetHandle {
 }
 
 impl Drop for NetHandle {
+    /// The runner declares the Firecracker guard after this handle, so it
+    /// is dropped (stopped and reaped) first; hence `vm_stopped = true`.
+    /// Rules already kept by an explicit teardown stay kept.
     fn drop(&mut self) {
-        let _ = self.teardown();
+        if let Err(e) = self.teardown(true) {
+            eprintln!("error: guest network teardown: {e}");
+        }
     }
 }
 
@@ -417,7 +591,7 @@ pub fn setup_net(session_id: &str, choice: NetChoice) -> io::Result<NetHandle> {
         backend,
         tap_created: false,
         cleanup: Vec::new(),
-        restore_forward: false,
+        changed_forward: false,
     };
     let (uid, gid) = (JAIL_UID.to_string(), JAIL_GID.to_string());
     host(&argv(&[
@@ -435,9 +609,15 @@ pub fn setup_net(session_id: &str, choice: NetChoice) -> io::Result<NetHandle> {
     let subnet = format!("172.16.{octet}.0/30");
     // Rules before the link comes up, so no packet passes unfiltered.
     h.add_rules(choice, &subnet, &iface)?;
-    if choice == NetChoice::On && fs::read_to_string(IP_FORWARD)?.trim() == "0" {
+    let marker = Path::new(FORWARD_MARKER).exists();
+    if let ForwardSetup::Enable { write_marker } =
+        forward_setup_action(choice, forward_is_on()?, marker)
+    {
+        if write_marker {
+            write_forward_marker()?;
+        }
+        h.changed_forward = true;
         fs::write(IP_FORWARD, "1\n")?;
-        h.restore_forward = true;
     }
     let host_addr = format!("172.16.{octet}.1/30");
     host(&argv(&["ip", "addr", "add", &host_addr, "dev", &tap]))?;
@@ -566,95 +746,153 @@ mod tests {
         assert_eq!(off.dns, "172.16.33.1", "--no-net DNS is the gateway");
     }
 
-    fn joined(rules: &[Vec<String>]) -> Vec<String> {
-        rules.iter().map(|r| r.join(" ")).collect()
+    /// Literal expected argv lists, one command per line (no argument
+    /// contains a space).
+    fn lines(text: &str) -> Vec<Vec<String>> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.split(' ').map(str::to_string).collect())
+            .collect()
+    }
+
+    const TAP: &str = "fc-a1b2c3";
+    const NET: &str = "172.16.33.0/30";
+
+    #[test]
+    fn rules_on_exact() {
+        let expected = lines(
+            "iptables -w -I INPUT -i fc-a1b2c3 -j DROP
+             iptables -w -t nat -A POSTROUTING -s 172.16.33.0/30 -o eth0 -j MASQUERADE
+             iptables -w -I FORWARD -i eth0 -o fc-a1b2c3 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+             iptables -w -I FORWARD -i fc-a1b2c3 -o eth0 -j ACCEPT
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 127.0.0.0/8 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 100.64.0.0/10 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 169.254.0.0/16 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 192.168.0.0/16 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 172.16.0.0/12 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 10.0.0.0/8 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 192.168.5.2 -p tcp --dport 53 -j ACCEPT
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 192.168.5.2 -p udp --dport 53 -j ACCEPT",
+        );
+        assert_eq!(
+            rules_for(NetChoice::On, TAP, NET, "eth0", "192.168.5.2"),
+            expected
+        );
     }
 
     #[test]
-    fn rules_on_masquerade_and_forward() {
-        let r = joined(&rules_for(
-            NetChoice::On,
-            "fc-a1b2c3",
-            "172.16.33.0/30",
-            "eth0",
-        ));
-        assert!(
-            r.iter().any(|l| l.starts_with("iptables ")
-                && l.contains("-t nat -A POSTROUTING -s 172.16.33.0/30 -o eth0")
-                && l.ends_with("-j MASQUERADE")),
-            "{r:#?}"
+    fn rules_off_exact() {
+        let expected = lines(
+            "iptables -w -I FORWARD -i fc-a1b2c3 -j DROP
+             iptables -w -I FORWARD -o fc-a1b2c3 -j DROP
+             iptables -w -I INPUT -i fc-a1b2c3 -j DROP
+             ip6tables -w -I FORWARD -i fc-a1b2c3 -j DROP
+             ip6tables -w -I FORWARD -o fc-a1b2c3 -j DROP
+             ip6tables -w -I INPUT -i fc-a1b2c3 -j DROP",
         );
-        assert!(
-            r.iter()
-                .any(|l| l.contains(" FORWARD -i fc-a1b2c3 -o eth0 ") && l.ends_with("-j ACCEPT")),
-            "{r:#?}"
+        // iface and dns play no part in Off.
+        assert_eq!(rules_for(NetChoice::Off, TAP, NET, "", ""), expected);
+        assert_eq!(
+            rules_for(NetChoice::Off, TAP, NET, "eth0", "1.1.1.1"),
+            expected
         );
-        assert!(
-            r.iter()
-                .any(|l| l.contains(" FORWARD -i eth0 -o fc-a1b2c3 ")
-                    && l.contains("RELATED,ESTABLISHED")
-                    && l.ends_with("-j ACCEPT")),
-            "{r:#?}"
-        );
-        assert!(!r.iter().any(|l| l.contains("DROP")), "{r:#?}");
     }
 
     #[test]
-    fn rules_off_drop_everything() {
-        let r = joined(&rules_for(
-            NetChoice::Off,
-            "fc-a1b2c3",
-            "172.16.33.0/30",
-            "eth0",
-        ));
-        assert!(
-            !r.iter()
-                .any(|l| l.contains("MASQUERADE") || l.contains("ACCEPT"))
+    fn cleanup_on_exact() {
+        let expected = lines(
+            "iptables -w -D FORWARD -i fc-a1b2c3 -d 192.168.5.2 -p udp --dport 53 -j ACCEPT
+             iptables -w -D FORWARD -i fc-a1b2c3 -d 192.168.5.2 -p tcp --dport 53 -j ACCEPT
+             iptables -w -D FORWARD -i fc-a1b2c3 -d 10.0.0.0/8 -j DROP
+             iptables -w -D FORWARD -i fc-a1b2c3 -d 172.16.0.0/12 -j DROP
+             iptables -w -D FORWARD -i fc-a1b2c3 -d 192.168.0.0/16 -j DROP
+             iptables -w -D FORWARD -i fc-a1b2c3 -d 169.254.0.0/16 -j DROP
+             iptables -w -D FORWARD -i fc-a1b2c3 -d 100.64.0.0/10 -j DROP
+             iptables -w -D FORWARD -i fc-a1b2c3 -d 127.0.0.0/8 -j DROP
+             iptables -w -D FORWARD -i fc-a1b2c3 -o eth0 -j ACCEPT
+             iptables -w -D FORWARD -i eth0 -o fc-a1b2c3 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+             iptables -w -t nat -D POSTROUTING -s 172.16.33.0/30 -o eth0 -j MASQUERADE
+             iptables -w -D INPUT -i fc-a1b2c3 -j DROP",
         );
-        for tool in ["iptables", "ip6tables"] {
-            for spec in [
-                " FORWARD -i fc-a1b2c3 ",
-                " FORWARD -o fc-a1b2c3 ",
-                " INPUT -i fc-a1b2c3 ",
-            ] {
-                assert!(
-                    r.iter().any(|l| l.starts_with(&format!("{tool} "))
-                        && l.contains(spec)
-                        && l.ends_with("-j DROP")),
-                    "{tool}{spec}missing: {r:#?}"
-                );
+        assert_eq!(
+            rules_cleanup_for(NetChoice::On, TAP, NET, "eth0", "192.168.5.2"),
+            expected
+        );
+    }
+
+    #[test]
+    fn cleanup_off_exact() {
+        let expected = lines(
+            "ip6tables -w -D INPUT -i fc-a1b2c3 -j DROP
+             ip6tables -w -D FORWARD -o fc-a1b2c3 -j DROP
+             ip6tables -w -D FORWARD -i fc-a1b2c3 -j DROP
+             iptables -w -D INPUT -i fc-a1b2c3 -j DROP
+             iptables -w -D FORWARD -o fc-a1b2c3 -j DROP
+             iptables -w -D FORWARD -i fc-a1b2c3 -j DROP",
+        );
+        assert_eq!(
+            rules_cleanup_for(NetChoice::Off, TAP, NET, "", ""),
+            expected
+        );
+    }
+
+    #[test]
+    fn forward_setup_decisions() {
+        use ForwardSetup::*;
+        assert_eq!(
+            forward_setup_action(NetChoice::On, false, false),
+            Enable { write_marker: true }
+        );
+        assert_eq!(
+            forward_setup_action(NetChoice::On, false, true),
+            Enable {
+                write_marker: false
+            }
+        );
+        assert_eq!(forward_setup_action(NetChoice::On, true, false), Leave);
+        assert_eq!(forward_setup_action(NetChoice::On, true, true), Leave);
+        for on in [false, true] {
+            for m in [false, true] {
+                assert_eq!(forward_setup_action(NetChoice::Off, on, m), Leave);
             }
         }
-        // The drops go to the top of the chain so nothing earlier accepts.
-        assert!(r.iter().all(|l| l.contains(" -I ")), "{r:#?}");
     }
 
     #[test]
-    fn cleanup_mirrors_setup() {
-        for choice in [NetChoice::On, NetChoice::Off] {
-            let up = rules_for(choice, "fc-a1b2c3", "172.16.33.0/30", "eth0");
-            let mut down = rules_cleanup_for(choice, "fc-a1b2c3", "172.16.33.0/30", "eth0");
-            assert_eq!(up.len(), down.len());
-            down.reverse();
-            for (u, d) in up.iter().zip(&down) {
-                let flip: Vec<String> = u
-                    .iter()
-                    .map(|a| match a.as_str() {
-                        "-A" | "-I" => "-D".to_string(),
-                        _ => a.clone(),
-                    })
-                    .collect();
-                assert_eq!(&flip, d);
-            }
+    fn forward_teardown_decisions() {
+        use ForwardTeardown::*;
+        // (marker present, other taps, changed by me) -> action
+        let table = [
+            ((true, true, true), Keep),
+            ((true, true, false), Keep),
+            ((false, true, true), Keep),
+            ((false, true, false), Keep),
+            ((true, false, true), RestoreFromMarker),
+            // Overlap: the last session restores even if another changed it.
+            ((true, false, false), RestoreFromMarker),
+            ((false, false, true), RestoreOff),
+            ((false, false, false), Keep),
+        ];
+        for ((m, o, c), want) in table {
+            assert_eq!(forward_teardown_action(m, o, c), want, "{m} {o} {c}");
         }
     }
 
     #[test]
-    fn every_rule_waits_for_the_xtables_lock() {
-        for choice in [NetChoice::On, NetChoice::Off] {
-            for r in rules_for(choice, "fc-a1b2c3", "172.16.33.0/30", "eth0") {
-                assert_eq!(r[1], "-w", "{r:?}");
-            }
-        }
+    fn overlapping_sessions_hand_back_forwarding() {
+        // A (On) sees 0, records it; B (Off) starts; A ends first; B ends last.
+        let a = forward_setup_action(NetChoice::On, false, false);
+        assert_eq!(a, ForwardSetup::Enable { write_marker: true });
+        let b = forward_setup_action(NetChoice::Off, true, true);
+        assert_eq!(b, ForwardSetup::Leave);
+        assert_eq!(
+            forward_teardown_action(true, true, true),
+            ForwardTeardown::Keep
+        );
+        assert_eq!(
+            forward_teardown_action(true, false, false),
+            ForwardTeardown::RestoreFromMarker
+        );
     }
 }

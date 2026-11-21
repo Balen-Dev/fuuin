@@ -895,9 +895,17 @@ fn drop_count(counters: &str, chain: &str, col: usize) -> u64 {
 fn net_allows_egress() {
     let forward_before = ip_forward();
     let host = host_ip();
+    let gateway = host_cmd(&["ip", "-o", "-4", "route", "show", "default"])
+        .split_whitespace()
+        .nth(2)
+        .expect("no default gateway")
+        .to_string();
     let l = Listeners::start(&host);
+    // Positive: the internet (DNS through the given resolver, HTTP).
+    // Negative: the Lima VM itself and a private address behind it.
     let script = probe_script(&host, l.tcp_port, l.udp_port)
-        + "; curl -sS -o /dev/null -w 'EXT-HTTP=%{http_code}\\n' --max-time 10 http://example.com/";
+        + "; curl -sS -o /dev/null -w 'EXT-HTTP=%{http_code}\\n' --max-time 10 http://example.com/"
+        + &format!("; curl -sS --max-time 3 http://{gateway}:80/ >/dev/null; echo PRIV-RC=$?");
     let (log, mid) = net_session(NetChoice::On, &script);
     std::thread::sleep(Duration::from_secs(1));
     let heard = std::mem::take(&mut *l.heard.lock().unwrap());
@@ -910,13 +918,35 @@ fn net_allows_egress() {
     );
 
     assert_looks_connected(&out);
-    assert_eq!(heard.tcp.len(), 1, "TCP connection did not arrive");
-    assert!(heard.tcp[0].starts_with("172.16."), "{:?}", heard.tcp);
-    assert!(heard.tcp[0].contains("GET / HTTP/1.1"), "{:?}", heard.tcp);
-    assert!(out.contains("LISTENER-HIT"), "guest did not get the reply");
-    assert_eq!(value_after(&out, "CURL-RC=").unwrap(), "0");
-    assert_eq!(heard.udp.len(), 1, "UDP datagram did not arrive");
-    assert!(heard.udp[0].contains("udp-probe"));
+    assert_eq!(
+        value_after(&out, "EXT-HTTP=").unwrap(),
+        "200",
+        "no internet"
+    );
+    assert_eq!(value_after(&out, "DNS-RC=").unwrap(), "0", "DNS failed");
+    assert!(out.contains(&format!("nameserver {gateway}")) || out.contains("nameserver "));
+    assert!(
+        heard.tcp.is_empty(),
+        "TCP reached the Lima VM: {:?}",
+        heard.tcp
+    );
+    assert!(
+        heard.udp.is_empty(),
+        "UDP reached the Lima VM: {:?}",
+        heard.udp
+    );
+    assert!(!out.contains("LISTENER-HIT"));
+    assert_ne!(value_after(&out, "CURL-RC=").unwrap(), "0");
+    assert_ne!(
+        value_after(&out, "PRIV-RC=").unwrap(),
+        "0",
+        "private address {gateway}:80 reachable"
+    );
+    let in_drops = drop_count(&mid.counters, "INPUT", 5);
+    let priv_drops = drop_count(&mid.counters, "FORWARD", 5);
+    println!("DROP counters for the tap: INPUT {in_drops}, FORWARD private ranges {priv_drops}");
+    assert!(in_drops > 0, "INPUT drop never matched");
+    assert!(priv_drops > 0, "private-range FORWARD drop never matched");
     assert!(
         mid.rules.iter().any(|r| r.contains("MASQUERADE")),
         "{:#?}",
@@ -925,4 +955,100 @@ fn net_allows_egress() {
     assert_eq!(mid.forward, "1", "ip_forward not enabled for --net");
     assert_net_clean("after --net", &forward_before);
     assert_clean("after --net");
+}
+
+const FORWARD_MARKER: &str = "/run/fuuin/ip_forward.orig";
+
+/// Starts a session in the background that boots and idles until `stop`.
+fn idle_session(
+    net: NetChoice,
+    sample: &Path,
+    stop: &'static AtomicBool,
+) -> std::thread::JoinHandle<std::process::ExitCode> {
+    let opts = RunOpts {
+        net,
+        ..sandbox_opts(sample, None)
+    };
+    std::thread::spawn(move || run_with(opts, Console::Piped(Box::new(|_, _| {})), stop))
+}
+
+fn wait_until(what: &str, limit: Duration, cond: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < limit, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+#[ignore = "boots two overlapping MicroVMs; run as root inside the Lima VM"]
+fn overlapping_sessions_restore_ip_forward() {
+    assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
+    assert!(session_mounts().is_empty(), "stale session mounts present");
+    assert!(fc_taps().is_empty(), "stale fc-* taps present");
+    let original = ip_forward();
+    std::fs::write("/proc/sys/net/ipv4/ip_forward", "0\n").unwrap();
+    let _restore = RestoreForward(original);
+    let dir = std::env::temp_dir().join(format!("sbx-overlap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("hello-elf");
+    std::fs::write(&sample, tiny_elf()).unwrap();
+
+    static STOP_OFF: AtomicBool = AtomicBool::new(false);
+    static STOP_ON: AtomicBool = AtomicBool::new(false);
+    // 1. An Off session starts first and keeps running.
+    let off = idle_session(NetChoice::Off, &sample, &STOP_OFF);
+    wait_until("the Off tap", Duration::from_secs(90), || {
+        fc_taps().len() == 1
+    });
+    assert_eq!(ip_forward(), "0", "Off changed ip_forward");
+    // 2. An On session starts, turns forwarding on, records the original.
+    let on = idle_session(NetChoice::On, &sample, &STOP_ON);
+    wait_until("the On tap", Duration::from_secs(90), || {
+        fc_taps().len() == 2
+    });
+    wait_until("ip_forward=1", Duration::from_secs(10), || {
+        ip_forward() == "1"
+    });
+    let marker = std::fs::read_to_string(FORWARD_MARKER).expect("no marker");
+    assert_eq!(marker.trim(), "0");
+    println!(
+        "both running: taps {:?}, ip_forward 1, marker {:?}",
+        fc_taps(),
+        marker.trim()
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    // 3. The On session ends first: the Off tap still exists, so keep.
+    STOP_ON.store(true, Ordering::SeqCst);
+    let code = on.join().unwrap();
+    assert_eq!(
+        format!("{code:?}"),
+        format!("{:?}", std::process::ExitCode::SUCCESS)
+    );
+    assert_eq!(fc_taps().len(), 1);
+    assert_eq!(
+        ip_forward(),
+        "1",
+        "restored while the Off session still runs"
+    );
+    assert!(
+        Path::new(FORWARD_MARKER).exists(),
+        "marker removed too early"
+    );
+    println!(
+        "On ended first: taps {:?}, ip_forward 1, marker kept",
+        fc_taps()
+    );
+    // 4. The Off session ends last and hands forwarding back.
+    STOP_OFF.store(true, Ordering::SeqCst);
+    let code = off.join().unwrap();
+    assert_eq!(
+        format!("{code:?}"),
+        format!("{:?}", std::process::ExitCode::SUCCESS)
+    );
+    assert!(!Path::new(FORWARD_MARKER).exists(), "marker left behind");
+    println!("Off ended last: ip_forward {}, marker gone", ip_forward());
+    assert_net_clean("after overlap", "0");
+    assert_clean("after overlap");
+    let _ = std::fs::remove_dir_all(&dir);
 }
