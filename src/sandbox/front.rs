@@ -4,8 +4,10 @@
 //! checks the runner's version, copies the sample into a RAM staging dir,
 //! writes the root password into a 0600 file in the VM's `/dev/shm` over ssh
 //! stdin, and then attaches this terminal to `sudo fuuin __run-sandbox`. On
-//! Linux it re-executes itself under `sudo` as the runner. The password
-//! never appears on any command line or in `sudo`'s environment.
+//! native Linux there is no Lima layer: the same steps run locally (sample
+//! staged in `/dev/shm`, password in a 0600 `/dev/shm` file) and the front
+//! re-executes the installed runner under `sudo` on the same machine. The
+//! password never appears on any command line or in `sudo`'s environment.
 
 use std::fs;
 use std::io::{self, IsTerminal};
@@ -23,6 +25,28 @@ use crate::ui::{self, Phase, error_panel, note};
 /// Path of the runner inside the Lima VM.
 const VM_RUNNER: &str = "/usr/local/bin/fuuin";
 const INSTALL_HINT: &str = "Run scripts/install-macos.sh to set up the Linux VM and runner.";
+/// Path of the installed runner on a native Linux host.
+const NATIVE_RUNNER: &str = "/usr/local/bin/fuuin";
+const INSTALL_HINT_LINUX: &str =
+    "Run scripts/install-linux.sh to install Firecracker and the runner.";
+
+/// Which front flow a platform uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    /// Drive the `fuuin` Lima VM (macOS).
+    Lima,
+    /// Same machine, no Lima (Linux with KVM).
+    Native,
+    Unsupported,
+}
+
+fn flow_for(platform: Platform) -> Flow {
+    match platform {
+        Platform::MacOs => Flow::Lima,
+        Platform::Linux => Flow::Native,
+        Platform::Unsupported => Flow::Unsupported,
+    }
+}
 
 /// MicroVM resources the front asks the runner for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,10 +165,10 @@ pub struct SandboxRequest {
 /// `fuuin --sandbox`: runs one session and returns the runner's exit code.
 pub fn run_sandbox(req: SandboxRequest) -> ExitCode {
     ui::banner();
-    let result = match current_platform() {
-        Platform::MacOs => run_macos(&req),
-        Platform::Linux => run_linux(&req),
-        Platform::Unsupported => {
+    let result = match flow_for(current_platform()) {
+        Flow::Lima => run_macos(&req),
+        Flow::Native => run_linux(&req),
+        Flow::Unsupported => {
             error_panel(
                 "sandbox mode is not supported on this platform",
                 "It needs an Apple Silicon Mac with macOS 15+ or Linux with KVM. \
@@ -255,6 +279,40 @@ fn choose_password(given: Option<&str>) -> Result<String, ()> {
         })
         .interact()
         .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --root-password."))
+}
+
+/// The `__run-sandbox` argument list, shared by both platform flows.
+fn runner_args(
+    req: &SandboxRequest,
+    net: NetChoice,
+    res: Resources,
+    sample: PathBuf,
+    password_file: PathBuf,
+) -> Vec<String> {
+    RunnerArgs {
+        sample,
+        net,
+        password_file,
+        user: req.user.clone(),
+        hostname: req.hostname.clone(),
+        lived_in: req.lived_in,
+        cpus: res.cpus,
+        mem_mib: res.mem_mib,
+        disk_gib: res.disk_gib,
+    }
+    .to_args()
+}
+
+/// Ok when the runner reports the same version as this front.
+fn check_runner_version(reported: &str) -> io::Result<()> {
+    if reported == crate::fuuin_version() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "runner is {reported:?}, this front is {:?}",
+            crate::fuuin_version()
+        )))
+    }
 }
 
 fn exit_code_of(status: ExitStatus) -> ExitCode {
@@ -401,14 +459,7 @@ fn run_macos(req: &SandboxRequest) -> Result<ExitCode, ()> {
             lima::shell(INSTANCE, &[VM_RUNNER, "__version"]),
             "fuuin __version",
         )?;
-        if v == crate::fuuin_version() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "runner in the VM is {v:?}, this front is {:?}",
-                crate::fuuin_version()
-            )))
-        }
+        check_runner_version(&v)
     })?;
 
     // From here files exist in the VM: let SIGINT/SIGTERM/SIGHUP end the
@@ -463,18 +514,13 @@ fn run_macos(req: &SandboxRequest) -> Result<ExitCode, ()> {
     )?;
     drop(password);
 
-    let args = RunnerArgs {
-        sample: PathBuf::from(vm_sample),
+    let args = runner_args(
+        req,
         net,
-        password_file: PathBuf::from(pw_file),
-        user: req.user.clone(),
-        hostname: req.hostname.clone(),
-        lived_in: req.lived_in,
-        cpus: res.cpus,
-        mem_mib: res.mem_mib,
-        disk_gib: res.disk_gib,
-    }
-    .to_args();
+        res,
+        PathBuf::from(vm_sample),
+        PathBuf::from(pw_file),
+    );
     let prefix = vm_runner_prefix(
         std::env::var_os("NO_COLOR").is_some(),
         std::env::var("FUUIN_PLAIN").ok().as_deref(),
@@ -512,54 +558,108 @@ fn finish(status: io::Result<ExitStatus>) -> ExitCode {
     }
 }
 
-/// Native Linux: re-exec this binary under `sudo` as the runner. The sample
-/// path is passed as is (the runner never moves it); the password goes
-/// through a local 0600 file in `/dev/shm`.
+/// Full argv (starting with `sudo`) that runs the installed runner on this
+/// host. The environment is inherited, so the plain-output variables only
+/// need `sudo` to keep them.
+fn native_runner_argv(args: &[String]) -> Vec<String> {
+    let mut v = vec![
+        "sudo".to_string(),
+        PRESERVE_ENV.to_string(),
+        NATIVE_RUNNER.to_string(),
+        "__run-sandbox".to_string(),
+    ];
+    v.extend(args.iter().cloned());
+    v
+}
+
+/// Files and dirs the native front created in `/dev/shm`; removed on drop if
+/// still there (the runner normally consumes them first).
+#[derive(Default)]
+struct LocalScratch {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for LocalScratch {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = fs::remove_dir_all(p).or_else(|_| fs::remove_file(p));
+        }
+    }
+}
+
+/// Creates a private (0700, random name) staging dir under `base` and copies
+/// `sample` into it as `name`. Returns `(dir, staged file)`. The dir is
+/// removed again if the copy fails.
+fn stage_sample_in(base: &Path, sample: &Path, name: &str) -> io::Result<(PathBuf, PathBuf)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = base.join(format!("{STAGING_PREFIX}{}", crate::persona::random_hex(8)));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let dest = dir.join(name);
+    if let Err(e) = fs::copy(sample, &dest) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok((dir, dest))
+}
+
+/// Native Linux: no Lima. Stage the sample and password in `/dev/shm`, then
+/// re-exec the installed runner under `sudo` on this host.
 fn run_linux(req: &SandboxRequest) -> Result<ExitCode, ()> {
     let (sample, res) = prepare(req)?;
     let net = choose_net(req.net)?;
     let password = choose_password(req.root_password.as_deref())?;
-    let exe = std::env::current_exe().map_err(|e| {
-        error_panel(
-            format!("cannot find this executable: {e}"),
-            "Run fuuin by its full path.",
-        )
+
+    phase("Checking runner version", INSTALL_HINT_LINUX, || {
+        let v = vm_out(
+            Command::new(NATIVE_RUNNER).arg("__version").output(),
+            "fuuin __version",
+        )?;
+        check_runner_version(&v)
     })?;
-    let pw_file = write_local_password(&password).map_err(|e| {
-        error_panel(
-            format!("could not write the password file in /dev/shm: {e}"),
-            "Check that /dev/shm is a writable tmpfs.",
-        )
-    })?;
-    drop(password);
+
+    // From here files exist in /dev/shm: let signals end the current child
+    // instead of this process, so the cleanup below runs.
     install_stop_handlers();
-    let args = RunnerArgs {
-        sample,
-        net,
-        password_file: pw_file.clone(),
-        user: req.user.clone(),
-        hostname: req.hostname.clone(),
-        lived_in: req.lived_in,
-        cpus: res.cpus,
-        mem_mib: res.mem_mib,
-        disk_gib: res.disk_gib,
-    }
-    .to_args();
+    let mut scratch = LocalScratch::default();
+    let name = staged_name(
+        &sample
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    let staged = phase(
+        "Staging sample in RAM",
+        "Check that /dev/shm is a writable tmpfs with free space.",
+        || {
+            let (dir, dest) = stage_sample_in(Path::new(PASSWORD_DIR), &sample, &name)?;
+            scratch.paths.push(dir);
+            Ok(dest)
+        },
+    )?;
+    let pw_file = phase(
+        "Handing over root password",
+        "Check that /dev/shm is a writable tmpfs.",
+        || {
+            let f = write_local_password_in(Path::new(PASSWORD_DIR), &password)?;
+            scratch.paths.push(f.clone());
+            Ok(f)
+        },
+    )?;
+    drop(password);
+
+    let args = runner_args(req, net, res, staged, pw_file);
+    let argv = native_runner_argv(&args);
     detach_note();
-    let status = Command::new("sudo")
-        .arg(PRESERVE_ENV)
-        .arg(&exe)
-        .arg("__run-sandbox")
-        .args(&args)
-        .status();
-    let _ = fs::remove_file(&pw_file);
+    let status = Command::new(&argv[0]).args(&argv[1..]).status();
+    drop(scratch);
     Ok(finish(status))
 }
 
-fn write_local_password(password: &str) -> io::Result<PathBuf> {
+/// Writes `password` to a new 0600 `fuuin-pw-*` file under `dir`.
+fn write_local_password_in(dir: &Path, password: &str) -> io::Result<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let path = Path::new(PASSWORD_DIR).join(format!(
+    let path = dir.join(format!(
         "{PASSWORD_PREFIX}{}",
         crate::persona::random_hex(16)
     ));
@@ -693,5 +793,134 @@ mod tests {
         assert_eq!(staged_name("..."), "sample");
         assert_eq!(staged_name(""), "sample");
         assert_eq!(staged_name("-rf"), "_rf");
+    }
+
+    #[test]
+    fn flow_selection_by_platform() {
+        assert_eq!(flow_for(Platform::MacOs), Flow::Lima);
+        assert_eq!(flow_for(Platform::Linux), Flow::Native);
+        assert_eq!(flow_for(Platform::Unsupported), Flow::Unsupported);
+        // The platform this binary was built for picks its own flow, and
+        // only macOS ever touches Lima.
+        let here = flow_for(current_platform());
+        if cfg!(target_os = "linux") {
+            assert_eq!(here, Flow::Native);
+        }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(here, Flow::Lima);
+        }
+    }
+
+    #[test]
+    fn native_argv_runs_installed_runner_under_sudo() {
+        let a = native_runner_argv(&["--sample".into(), "/dev/shm/fuuin-stage-x/s".into()]);
+        assert_eq!(
+            a,
+            [
+                "sudo",
+                PRESERVE_ENV,
+                "/usr/local/bin/fuuin",
+                "__run-sandbox",
+                "--sample",
+                "/dev/shm/fuuin-stage-x/s"
+            ]
+        );
+        assert_eq!(PRESERVE_ENV, "--preserve-env=FUUIN_PLAIN,NO_COLOR");
+    }
+
+    #[test]
+    fn runner_args_roundtrip_and_never_hold_the_password() {
+        let req = SandboxRequest {
+            file: PathBuf::from("x"),
+            net: None,
+            root_password: Some("hunter2-secret".into()),
+            user: Some("bob".into()),
+            hostname: None,
+            lived_in: true,
+            cpus: None,
+            mem: None,
+            disk: None,
+        };
+        let res = default_resources(4, 8 * GIB);
+        let args = runner_args(
+            &req,
+            NetChoice::On,
+            res,
+            PathBuf::from("/dev/shm/fuuin-stage-a/s"),
+            PathBuf::from("/dev/shm/fuuin-pw-b"),
+        );
+        assert!(args.iter().all(|a| !a.contains("hunter2")));
+        let back = RunnerArgs::parse(&args).unwrap();
+        assert_eq!(back.net, NetChoice::On);
+        assert_eq!(back.user.as_deref(), Some("bob"));
+        assert!(back.lived_in);
+        assert_eq!(back.cpus, 2);
+        assert_eq!(back.password_file, PathBuf::from("/dev/shm/fuuin-pw-b"));
+    }
+
+    #[test]
+    fn runner_version_must_match() {
+        assert!(check_runner_version(crate::fuuin_version()).is_ok());
+        assert!(check_runner_version("0.0.0-other").is_err());
+    }
+
+    /// A private scratch dir standing in for `/dev/shm`.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fronttest-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn staging_is_private_and_recognised_by_the_runner() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch_dir("stage");
+        let src = base.join("orig.bin");
+        fs::write(&src, b"payload").unwrap();
+        let (dir, dest) = stage_sample_in(&base, &src, "orig.bin").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"payload");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(STAGING_PREFIX)
+        );
+        // Missing source: no leftover dir.
+        let before = fs::read_dir(&base).unwrap().count();
+        assert!(stage_sample_in(&base, &base.join("nope"), "n").is_err());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), before);
+        let mut sc = LocalScratch::default();
+        sc.paths.push(dir.clone());
+        drop(sc);
+        assert!(!dir.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_password_file_is_0600_and_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch_dir("pw");
+        let f = write_local_password_in(&base, "s3cret").unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "s3cret");
+        assert_eq!(
+            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            f.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(PASSWORD_PREFIX)
+        );
+        let g = write_local_password_in(&base, "s3cret").unwrap();
+        assert_ne!(f, g);
+        let _ = fs::remove_dir_all(&base);
     }
 }

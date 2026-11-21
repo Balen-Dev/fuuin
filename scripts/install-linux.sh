@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Fuuin Linux installer: checks /dev/kvm, installs pinned and checksum-verified
+# Firecracker + jailer into /usr/local/bin, installs fuuin (built from source,
+# or downloaded from the GitHub release with --release), and runs --doctor.
+# Idempotent: pinned binaries already present at the right version are kept.
+#
+# Usage: scripts/install-linux.sh [--release [--version X.Y.Z]] [--dry-run]
+#
+# The Firecracker pin below matches the one in lima/fuuin.yaml (v1.18.0).
+set -euo pipefail
+
+FC_VERSION="v1.18.0"
+# sha256 of the release tarballs, from the v1.18.0 release's .sha256.txt files
+# (checked against the downloaded tarballs on 2026-11-21).
+FC_SHA256_X86_64="1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd"
+FC_SHA256_AARCH64="2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2"
+FC_BASE="https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}"
+RELEASE_REPO="Balen-Dev/fuuin"
+BIN_DIR="${FUUIN_BIN_DIR:-/usr/local/bin}"
+
+die() { echo "error: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+
+# Maps `uname -m` to the release arch name; empty output means unsupported.
+host_arch() {
+  case "$1" in
+    x86_64 | amd64) echo "x86_64" ;;
+    aarch64 | arm64) echo "aarch64" ;;
+    *) echo "" ;;
+  esac
+}
+
+# Pinned Firecracker tarball sha256 for an arch.
+fc_sha256() {
+  case "$1" in
+    x86_64) echo "$FC_SHA256_X86_64" ;;
+    aarch64) echo "$FC_SHA256_AARCH64" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Release asset name of the prebuilt fuuin for an arch.
+release_asset() { echo "fuuin-linux-$1"; }
+
+# Prints "$@" prefixed with sudo unless already root.
+as_root() {
+  if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+check_kvm() {
+  [ -e /dev/kvm ] || die "/dev/kvm does not exist. Enable virtualization (VT-x/AMD-V) in firmware and load the kvm module (modprobe kvm_intel or kvm_amd)."
+  if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+    die "/dev/kvm is not readable and writable by $(id -un). Join the kvm group: sudo usermod -aG kvm \"$(id -un)\" then log out and in again, and rerun."
+  fi
+}
+
+install_firecracker() {
+  local arch="$1" sha tgz tmp
+  local want="${FC_VERSION#v}"
+  if "$BIN_DIR/firecracker" --version 2>/dev/null | grep -q "$want" \
+    && "$BIN_DIR/jailer" --version 2>/dev/null | grep -q "$want"; then
+    say "Firecracker and jailer $FC_VERSION already installed"
+    return
+  fi
+  sha="$(fc_sha256 "$arch")"
+  tgz="firecracker-${FC_VERSION}-${arch}.tgz"
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064  # expand $tmp now
+  trap "rm -rf '$tmp'" EXIT
+  say "Downloading Firecracker $FC_VERSION ($arch)"
+  curl -fsSL -o "$tmp/$tgz" "${FC_BASE}/${tgz}"
+  echo "${sha}  $tmp/$tgz" | sha256sum -c - >/dev/null || die "checksum mismatch for $tgz; refusing to install"
+  tar -xzf "$tmp/$tgz" -C "$tmp"
+  as_root install -m 0755 "$tmp/release-${FC_VERSION}-${arch}/firecracker-${FC_VERSION}-${arch}" "$BIN_DIR/firecracker"
+  as_root install -m 0755 "$tmp/release-${FC_VERSION}-${arch}/jailer-${FC_VERSION}-${arch}" "$BIN_DIR/jailer"
+  say "Installed firecracker and jailer to $BIN_DIR"
+}
+
+install_fuuin_source() {
+  local root="$1"
+  command -v cargo >/dev/null || die "cargo not found; install Rust from https://rustup.rs (or use --release)."
+  say "Building fuuin from source"
+  (cd "$root" && cargo build --release)
+  as_root install -m 0755 "$root/target/release/fuuin" "$BIN_DIR/fuuin"
+}
+
+install_fuuin_release() {
+  local arch="$1" version="$2" asset tmp
+  command -v gh >/dev/null || die "the gh CLI is required for --release (the release is on a private repository); run gh auth login first."
+  asset="$(release_asset "$arch")"
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  say "Downloading fuuin v$version ($arch) from the GitHub release"
+  gh release download "v$version" --repo "$RELEASE_REPO" --pattern "$asset" --pattern SHA256SUMS --dir "$tmp"
+  (cd "$tmp" && grep -F "  $asset" SHA256SUMS | sha256sum -c - >/dev/null) || die "checksum mismatch or missing entry for $asset in SHA256SUMS"
+  as_root install -m 0755 "$tmp/$asset" "$BIN_DIR/fuuin"
+}
+
+usage() {
+  echo "Usage: $0 [--release [--version X.Y.Z]] [--dry-run]"
+  echo "  --release        download the prebuilt fuuin from the GitHub release instead of building"
+  echo "  --version X.Y.Z  release version for --release (default: the version in Cargo.toml)"
+  echo "  --dry-run        print the plan and change nothing"
+}
+
+main() {
+  local root release=0 dry=0 version="" arch
+  root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --release) release=1 ;;
+      --version) shift; version="${1:-}"; [ -n "$version" ] || die "--version needs a value" ;;
+      --dry-run) dry=1 ;;
+      -h | --help) usage; exit 0 ;;
+      *) usage >&2; die "unknown argument: $1" ;;
+    esac
+    shift
+  done
+
+  [ "$(uname -s)" = "Linux" ] || die "this installer is for Linux; on macOS run scripts/install-macos.sh."
+  arch="$(host_arch "$(uname -m)")"
+  [ -n "$arch" ] || die "unsupported architecture $(uname -m); x86_64 and aarch64 are supported."
+
+  if [ -z "$version" ] && [ -f "$root/Cargo.toml" ]; then
+    version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n1)"
+  fi
+
+  if [ "$dry" -eq 1 ]; then
+    say "dry run: nothing will be changed"
+    say "arch: $arch"
+    say "check /dev/kvm is present and accessible"
+    say "install firecracker + jailer $FC_VERSION (sha256 $(fc_sha256 "$arch")) to $BIN_DIR"
+    if [ "$release" -eq 1 ]; then
+      say "download $(release_asset "$arch") v$version from $RELEASE_REPO and install to $BIN_DIR/fuuin"
+    else
+      say "cargo build --release in $root and install to $BIN_DIR/fuuin"
+    fi
+    say "run fuuin --doctor"
+    exit 0
+  fi
+
+  check_kvm
+  command -v curl >/dev/null || die "curl is required."
+  command -v sha256sum >/dev/null || die "sha256sum is required."
+  if [ "$(id -u)" -ne 0 ]; then command -v sudo >/dev/null || die "sudo is required to install into $BIN_DIR."; fi
+
+  install_firecracker "$arch"
+  if [ "$release" -eq 1 ]; then
+    [ -n "$version" ] || die "cannot tell which version to download; pass --version X.Y.Z"
+    install_fuuin_release "$arch" "$version"
+  else
+    [ -f "$root/Cargo.toml" ] || die "no source tree next to this script; use --release."
+    install_fuuin_source "$root"
+  fi
+
+  case "$arch" in
+    x86_64) echo "note: the guest artifacts are published for aarch64 only; --sandbox on x86_64 will say so. Hash mode (fuuin --check FILE) works regardless." ;;
+  esac
+
+  "$BIN_DIR/fuuin" --doctor
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

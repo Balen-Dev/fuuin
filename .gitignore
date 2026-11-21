@@ -1,4 +1,5 @@
 /target
+guest/out/
 *.ext4
 vmlinux-*
 persona-*.tar
