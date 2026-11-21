@@ -1,0 +1,1612 @@
+//! Memory checkpoints: pause the guest, write a diff snapshot into the
+//! capped snapshot tmpfs, resume, analyse the sparse file, delete it.
+//!
+//! The login checkpoint turns the kernel pages written during boot into the
+//! baseline; every later checkpoint folds the kernel code/rodata pages it
+//! saw into [`State`] and compares the whole state with that baseline, so
+//! findings are cumulative. A checkpoint that fails is recorded as
+//! `skipped` and never ends the session; the guest is resumed on every
+//! error path once it may have been paused.
+
+use super::diff::{self, Baseline, Class, Finding, PageCounts, State};
+use super::sparse::{self, PAGE};
+use super::symbols::{KernelMap, Region};
+use crate::cli::MemoryCheck;
+use crate::sandbox::runner::evidence::Evidence;
+use crate::ui::Look;
+use owo_colors::OwoColorize;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// The pause/snapshot/resume calls a checkpoint needs; implemented by
+/// Firecracker's API and by test fakes.
+pub trait SnapshotApi {
+    fn pause(&self) -> io::Result<()>;
+    fn resume(&self) -> io::Result<()>;
+    /// A Diff snapshot; paths are chroot-relative.
+    fn snapshot_diff(&self, mem: &str, state: &str) -> io::Result<()>;
+}
+
+/// Guest physical address the kernel Image is loaded at (`text_offset` 0).
+pub const IMAGE_LOAD_GPA: u64 = 0x8020_0000;
+/// Snapshot files as Firecracker sees them inside its chroot.
+pub const SNAP_MEM: &str = "/snap/mem";
+pub const SNAP_STATE: &str = "/snap/state";
+/// The evidence file.
+pub const FILE_NAME: &str = "memory.json";
+/// Free space the snapshot tmpfs must have before the guest is paused.
+pub const HEADROOM_BYTES: u64 = 64 << 20;
+/// Most data pages listed per checkpoint.
+const MAX_DATA_PAGES: usize = 500;
+
+pub const FINAL_DONE: &str = "done";
+pub const FINAL_MISSED: &str = "missed: the guest shut down before the final check";
+/// Why a snapshot file the jail could have replaced is not read.
+pub const NOT_REGULAR: &str = "snapshot file is not a regular file of the expected size";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataPage {
+    pub symbol: String,
+    pub address: String,
+}
+
+/// One checkpoint in `memory.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    pub t: String,
+    pub trigger: String,
+    pub pause_ms: u64,
+    /// Pages written since the previous checkpoint, by region.
+    pub pages: PageCounts,
+    /// Kernel code or rodata differs from login (self-patches excepted).
+    pub kernel_modified: bool,
+    /// Every difference from the login state now (cumulative).
+    pub findings: Vec<Finding>,
+    /// Pages in the previous checkpoint's findings that are back to their
+    /// login bytes.
+    pub restored: Vec<String>,
+    pub data_pages: Vec<DataPage>,
+    pub skipped: Option<String>,
+    /// For the rail line: self-patch sites (findings may be capped).
+    #[serde(skip)]
+    pub self_patch_sites: usize,
+    /// For the rail line: every difference, cut ones included.
+    #[serde(skip)]
+    pub changes: usize,
+    /// For the rail line: whether a symbol map classified the findings.
+    #[serde(skip)]
+    pub regions_known: bool,
+    /// The guest could not be resumed (after one retry); the runner reports
+    /// it loudly and in `meta.json` notes.
+    #[serde(skip)]
+    pub resume_error: Option<String>,
+    /// For the rail line: the trigger of the latest checkpoint whose
+    /// snapshot was lost (pages written before it were never analysed).
+    #[serde(skip)]
+    pub gap_since: Option<String>,
+}
+
+/// `memory.json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryJson {
+    pub mode: String,
+    pub symbols: Option<String>,
+    pub final_check: String,
+    /// A post-login snapshot was lost after the guest was paused: its pages
+    /// may never have been analysed.
+    pub tracking_gap: bool,
+    /// Why the memory check did not run at all (set before boot).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    pub checkpoints: Vec<Entry>,
+}
+
+impl MemoryJson {
+    /// An empty log. `final_check` says "missed" until the final checkpoint
+    /// runs, so a session that dies first keeps the truth on disk.
+    pub fn new(mode: MemoryCheck) -> MemoryJson {
+        MemoryJson {
+            mode: mode.to_string(),
+            symbols: None,
+            final_check: FINAL_MISSED.to_string(),
+            tracking_gap: false,
+            skipped: None,
+            checkpoints: Vec::new(),
+        }
+    }
+
+    /// The log of a memory check that was skipped before boot: no
+    /// checkpoints, no map, the final check missed for `reason`.
+    pub fn skipped(mode: MemoryCheck, reason: &str) -> MemoryJson {
+        MemoryJson {
+            final_check: format!("missed: {reason}"),
+            skipped: Some(reason.to_string()),
+            ..MemoryJson::new(mode)
+        }
+    }
+
+    /// Writes `memory.json` atomically into the evidence folder.
+    pub fn write(&self, ev: &Evidence) -> io::Result<()> {
+        let mut body = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        body.push(b'\n');
+        ev.write_atomic(FILE_NAME, &body)
+    }
+}
+
+/// Written pages and the bytes of those kept, from one snapshot.
+type Diff = (Vec<u64>, BTreeMap<u64, [u8; 4096]>);
+
+/// Finds the written pages (file offsets) of a snapshot memory file.
+pub type PageFinder = fn(&File) -> io::Result<Vec<u64>>;
+
+/// The written pages of a sparse diff snapshot: its data extents.
+pub fn sparse_pages(f: &File) -> io::Result<Vec<u64>> {
+    Ok(sparse::written_pages(&sparse::data_extents(f)?))
+}
+
+/// Runs checkpoints against one guest and keeps the cumulative state.
+pub struct Checkpointer<'a> {
+    api: &'a dyn SnapshotApi,
+    finder: PageFinder,
+    snap_dir: PathBuf,
+    cap_bytes: u64,
+    /// Guest RAM size: the exact length of a snapshot memory file.
+    ram_bytes: u64,
+    /// The Image until the login checkpoint turns it into the baseline.
+    image: Vec<u8>,
+    map: Option<KernelMap>,
+    baseline: Option<Baseline>,
+    /// Why there is no baseline, once the login checkpoint failed.
+    no_baseline: Option<String>,
+    state: State,
+    /// Pages that differed from the baseline at the previous checkpoint.
+    differing: BTreeSet<u64>,
+    log: MemoryJson,
+    /// The latest resume failure not yet taken by the caller.
+    resume_error: Option<String>,
+    /// Trigger of the latest post-login checkpoint whose snapshot was lost
+    /// after the guest was paused (see [`MemoryJson::tracking_gap`]).
+    gap: Option<String>,
+}
+
+/// The loud message for a guest left paused by a checkpoint.
+pub fn resume_failed_message(err: &str) -> String {
+    format!(
+        "the guest could not be resumed after the memory checkpoint: {err}; \
+         the console may be frozen — detach to end the session"
+    )
+}
+
+/// What one snapshot attempt did.
+struct Taken {
+    pause_ms: u64,
+    /// `Err`: no usable snapshot (the reason becomes `skipped`).
+    snapshot: Result<(), String>,
+    /// A resume that failed twice; reported apart from the analysis.
+    resume_error: Option<String>,
+    /// The guest was paused and the snapshot then failed for a reason
+    /// other than a confirmed lack of space: Firecracker may have written
+    /// the diff and reset its dirty tracking anyway.
+    lost: bool,
+}
+
+impl<'a> Checkpointer<'a> {
+    /// `snap_dir` is the host path of `<chroot>/snap`; `cap_bytes` its size;
+    /// `ram_bytes` the guest RAM size.
+    pub fn new(
+        api: &'a dyn SnapshotApi,
+        snap_dir: PathBuf,
+        cap_bytes: u64,
+        ram_bytes: u64,
+        image: Vec<u8>,
+        map: Option<KernelMap>,
+        mode: MemoryCheck,
+    ) -> Checkpointer<'a> {
+        Checkpointer {
+            api,
+            finder: sparse_pages,
+            snap_dir,
+            cap_bytes,
+            ram_bytes,
+            image,
+            map,
+            baseline: None,
+            no_baseline: None,
+            state: State::default(),
+            differing: BTreeSet::new(),
+            log: MemoryJson::new(mode),
+            resume_error: None,
+            gap: None,
+        }
+    }
+
+    /// Replaces how written pages are found (tests on filesystems that do
+    /// not keep small files sparse).
+    #[cfg(test)]
+    fn with_page_finder(mut self, finder: PageFinder) -> Self {
+        self.finder = finder;
+        self
+    }
+
+    /// A resume failure since the last call, for the caller (runner or
+    /// console hooks) to show and record; `None` when the guest runs.
+    pub fn take_resume_error(&mut self) -> Option<String> {
+        self.resume_error.take()
+    }
+
+    /// The log so far, as `memory.json` writes it.
+    pub fn log(&self) -> &MemoryJson {
+        &self.log
+    }
+
+    /// The symbol map's identity for `memory.json` (`None`: no map).
+    pub fn set_symbols(&mut self, symbols: Option<String>) {
+        self.log.symbols = symbols;
+    }
+
+    pub fn set_final_check(&mut self, s: &str) {
+        self.log.final_check = s.to_string();
+    }
+
+    fn cap_mb(&self) -> u64 {
+        self.cap_bytes >> 20
+    }
+
+    fn no_space(&self) -> String {
+        format!("not enough session memory ({} MB)", self.cap_mb())
+    }
+
+    /// Physical span of the pages read into memory: the kernel image's
+    /// regions with a map, else the whole Image.
+    fn kernel_span(&self, image_len: u64) -> (u64, u64) {
+        match &self.map {
+            Some(m) => m.kernel_bounds(),
+            None => (
+                IMAGE_LOAD_GPA,
+                IMAGE_LOAD_GPA + image_len.max(1).div_ceil(PAGE) * PAGE - 1,
+            ),
+        }
+    }
+
+    /// Space check, pause, diff snapshot, resume (if `resume`, and always
+    /// after an error). A resume that fails is retried once.
+    fn snapshot(&self, resume: bool) -> Taken {
+        let early = |r: String| Taken {
+            pause_ms: 0,
+            snapshot: Err(r),
+            resume_error: None,
+            lost: false,
+        };
+        match free_bytes(&self.snap_dir) {
+            Ok(free) if free >= HEADROOM_BYTES => {}
+            Ok(_) => return early(self.no_space()),
+            Err(e) => return early(format!("snapshot space unavailable: {e}")),
+        }
+        let start = Instant::now();
+        let mut lost = false;
+        let snapshot = match self.api.pause() {
+            Err(e) => Err(format!("could not pause the guest: {e}")),
+            Ok(()) => self.api.snapshot_diff(SNAP_MEM, SNAP_STATE).map_err(|e| {
+                lost = !is_no_space(&e);
+                self.snapshot_error(&e)
+            }),
+        };
+        let resume_error = if resume || snapshot.is_err() {
+            self.api
+                .resume()
+                .or_else(|_| self.api.resume())
+                .err()
+                .map(|e| e.to_string())
+        } else {
+            None
+        };
+        Taken {
+            pause_ms: start.elapsed().as_millis() as u64,
+            snapshot,
+            resume_error,
+            lost,
+        }
+    }
+
+    fn snapshot_error(&self, e: &io::Error) -> String {
+        if is_no_space(e) {
+            self.no_space()
+        } else {
+            format!("snapshot failed: {e}")
+        }
+    }
+
+    fn remove_files(&self) {
+        for name in ["mem", "state"] {
+            let _ = std::fs::remove_file(self.snap_dir.join(name));
+        }
+    }
+
+    /// The written pages of the snapshot, and the bytes of those `keep`
+    /// selects. Reads page by page; never the whole file.
+    fn read_diff(&self, keep: impl Fn(u64) -> bool) -> Result<Diff, String> {
+        let f = open_snapshot(&self.snap_dir.join("mem"), self.ram_bytes)?;
+        // No size check here: Firecracker has already reset its dirty
+        // tracking, so a snapshot that was written is always analysed. A
+        // diff too big for the cap fails earlier, inside the snapshot.
+        let offsets = (self.finder)(&f).map_err(|e| format!("could not read the snapshot: {e}"))?;
+        let gpas: Vec<u64> = offsets.into_iter().map(sparse::gpa_of).collect();
+        let mut pages = BTreeMap::new();
+        for &g in gpas.iter().filter(|g| keep(**g)) {
+            let p = sparse::read_page(&f, g - sparse::GPA_BASE)
+                .map_err(|e| format!("could not read the snapshot: {e}"))?;
+            pages.insert(g, p);
+        }
+        Ok((gpas, pages))
+    }
+
+    fn entry(&self, trigger: &str, now: i64, pause_ms: u64) -> Entry {
+        Entry {
+            t: crate::clock::rfc3339_utc(now),
+            trigger: trigger.to_string(),
+            pause_ms,
+            pages: PageCounts::default(),
+            kernel_modified: false,
+            findings: Vec::new(),
+            restored: Vec::new(),
+            data_pages: Vec::new(),
+            skipped: None,
+            self_patch_sites: 0,
+            changes: 0,
+            regions_known: self.map.is_some(),
+            resume_error: None,
+            gap_since: None,
+        }
+    }
+
+    /// A new entry for `taken`, its resume failure kept for the caller.
+    fn taken_entry(&mut self, trigger: &str, now: i64, taken: &Taken) -> Entry {
+        let mut e = self.entry(trigger, now, taken.pause_ms);
+        if let Some(r) = &taken.resume_error {
+            e.resume_error = Some(r.clone());
+            self.resume_error = Some(r.clone());
+        }
+        e
+    }
+
+    fn record(&mut self, e: Entry) -> Entry {
+        self.log.checkpoints.push(e.clone());
+        e
+    }
+
+    /// The login reset: the kernel pages written during boot become the
+    /// baseline (with the Image for every other page).
+    pub fn login(&mut self, now: i64) -> Entry {
+        let taken = self.snapshot(true);
+        let mut e = self.taken_entry("login", now, &taken);
+        let span = self.kernel_span(self.image.len() as u64);
+        let read = match taken.snapshot {
+            Ok(()) => self.read_diff(|g| g >= span.0 && g <= span.1),
+            Err(r) => Err(r),
+        };
+        self.remove_files();
+        match read {
+            Ok((gpas, login_pages)) => {
+                e.pages = diff::count_pages(&gpas, self.map.as_ref());
+                let image = std::mem::take(&mut self.image);
+                self.baseline = Some(Baseline::from_image_and_login(
+                    &image,
+                    IMAGE_LOAD_GPA,
+                    &login_pages,
+                    self.map.as_ref(),
+                ));
+            }
+            Err(r) => {
+                self.no_baseline = Some(r.clone());
+                e.skipped = Some(r);
+            }
+        }
+        self.record(e)
+    }
+
+    /// One checkpoint: `trigger` is `interval`, `detach` or `shutdown`;
+    /// `resume: false` leaves the guest paused (detach).
+    pub fn checkpoint(&mut self, trigger: &str, now: i64, resume: bool) -> Entry {
+        if self.baseline.is_none() {
+            let mut e = self.entry(trigger, now, 0);
+            e.skipped = Some(match &self.no_baseline {
+                Some(r) => format!("no login baseline ({r})"),
+                None => "no login baseline (the guest never reached its login)".to_string(),
+            });
+            return self.record(e);
+        }
+        let taken = self.snapshot(resume);
+        let mut e = self.taken_entry(trigger, now, &taken);
+        // Lost: the guest was paused and nothing was analysed, while
+        // Firecracker may have reset its dirty tracking (a confirmed lack
+        // of space excepted).
+        let mut lost = taken.lost;
+        let read = match taken.snapshot {
+            Ok(()) => {
+                let base = self.baseline.as_ref().expect("checked above");
+                let r = self.read_diff(|g| base.page(g).is_some());
+                lost = r.is_err();
+                r
+            }
+            Err(r) => Err(r),
+        };
+        self.remove_files();
+        let (gpas, kernel_pages) = match read {
+            Ok(v) => v,
+            Err(r) => {
+                if lost {
+                    self.gap = Some(trigger.to_string());
+                    self.log.tracking_gap = true;
+                }
+                e.skipped = Some(r);
+                return self.record(e);
+            }
+        };
+        e.gap_since = self.gap.clone();
+        let map = self.map.as_ref();
+        e.pages = diff::count_pages(&gpas, map);
+        if let Some(m) = map {
+            e.data_pages = gpas
+                .iter()
+                .filter(|g| matches!(m.region(**g), Region::Data | Region::Bss))
+                .take(MAX_DATA_PAGES)
+                .map(|&g| DataPage {
+                    symbol: m.describe(g),
+                    address: diff::address(g, map),
+                })
+                .collect();
+        }
+        self.state.pages.extend(kernel_pages);
+        let base = self.baseline.as_ref().expect("checked above");
+        let r = diff::compare(base, &self.state, map);
+        let now_differing: BTreeSet<u64> = self
+            .state
+            .pages
+            .iter()
+            .filter(|(g, cur)| base.page(**g).is_some_and(|b| b != *cur))
+            .map(|(g, _)| *g)
+            .collect();
+        e.restored = self
+            .differing
+            .difference(&now_differing)
+            .map(|&g| diff::address(g, map))
+            .collect();
+        self.differing = now_differing;
+        e.kernel_modified = r.any_modified;
+        e.self_patch_sites = r.self_patch_sites;
+        e.changes = r.total;
+        e.findings = r.findings;
+        self.record(e)
+    }
+
+    /// The detach checkpoint (the guest stays paused). `final_check` is
+    /// `done` only when it was analysed, else `missed: <why it was skipped>`.
+    pub fn final_checkpoint(&mut self, now: i64) -> Entry {
+        let e = self.checkpoint("detach", now, false);
+        match &e.skipped {
+            None => self.set_final_check(FINAL_DONE),
+            Some(r) => self.set_final_check(&format!("missed: {r}")),
+        }
+        e
+    }
+}
+
+fn is_no_space(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ENOSPC) || e.to_string().contains("No space left on device")
+}
+
+/// Opens the snapshot memory file, which lives in a folder the jailed
+/// Firecracker owns: never through a symlink, never blocking on a FIFO, and
+/// only a regular file exactly `ram_bytes` long. The returned file reads
+/// blocking again.
+pub fn open_snapshot(path: &std::path::Path, ram_bytes: u64) -> Result<File, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                NOT_REGULAR.to_string()
+            } else {
+                format!("could not open the snapshot: {e}")
+            }
+        })?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("could not open the snapshot: {e}"))?;
+    if !meta.is_file() || meta.len() != ram_bytes {
+        return Err(NOT_REGULAR.to_string());
+    }
+    let fd = f.as_raw_fd();
+    // SAFETY: fcntl on a descriptor this function owns; no memory is passed.
+    let cleared = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) == 0
+    };
+    if !cleared {
+        return Err(format!(
+            "could not open the snapshot: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(f)
+}
+
+/// Bytes free in the filesystem holding `dir`.
+#[allow(clippy::useless_conversion)] // the field types differ by platform
+fn free_bytes(dir: &std::path::Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: statvfs fills the zeroed struct we pass; the path is a valid C string.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize)))
+}
+
+/// `48523` → `48,523`.
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", thousands(n), if n == 1 { one } else { many })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tone {
+    Ok,
+    Warn,
+    Fail,
+}
+
+/// The rail line for a checkpoint: green when the kernel is unchanged,
+/// yellow for self-patches, a skip or an unclassified change, red when
+/// kernel code or rodata was modified.
+pub fn rail_line(entry: &Entry, look: Look) -> String {
+    let (tone, text) = if let Some(r) = &entry.skipped {
+        return skipped_line(r, look);
+    } else if !entry.regions_known && entry.changes > 0 {
+        (
+            Tone::Warn,
+            format!(
+                "Memory check: {} in the kernel image span (no symbol map; regions unknown)",
+                plural(entry.changes as u64, "change", "changes")
+            ),
+        )
+    } else if entry.kernel_modified {
+        let first = entry
+            .findings
+            .iter()
+            .find(|f| f.class == Class::Modified && !f.address.is_empty());
+        let text = match first {
+            Some(f) => format!(
+                "Memory check: {} modified at {}+{:#x} ({})",
+                if f.region == Region::Rodata {
+                    "kernel read-only data"
+                } else {
+                    "kernel code"
+                },
+                f.symbol,
+                f.offset,
+                plural(f.length, "byte", "bytes")
+            ),
+            None => format!(
+                "Memory check: kernel code modified ({})",
+                plural(entry.changes as u64, "change", "changes")
+            ),
+        };
+        (Tone::Fail, text)
+    } else if entry.self_patch_sites > 0 {
+        let at = entry
+            .findings
+            .iter()
+            .find(|f| f.class == Class::SelfPatch && !f.address.is_empty())
+            .map(|f| format!(" at {}+{:#x}", f.symbol, f.offset))
+            .unwrap_or_default();
+        (
+            Tone::Warn,
+            format!(
+                "Memory check: kernel self-patch{at} ({})",
+                plural(entry.self_patch_sites as u64, "site", "sites")
+            ),
+        )
+    } else if let Some(since) = &entry.gap_since {
+        (
+            Tone::Warn,
+            format!(
+                "Memory check: kernel unchanged since {since} · an earlier snapshot was lost · {} written (user space)",
+                plural(entry.pages.other, "page", "pages")
+            ),
+        )
+    } else {
+        (
+            Tone::Ok,
+            format!(
+                "Memory check  kernel unchanged · {} written (user space)",
+                plural(entry.pages.other, "page", "pages")
+            ),
+        )
+    };
+    render(look, tone, text)
+}
+
+/// The yellow `Memory check skipped: <reason>` line.
+pub fn skipped_line(reason: &str, look: Look) -> String {
+    render(look, Tone::Warn, format!("Memory check skipped: {reason}"))
+}
+
+fn render(look: Look, tone: Tone, text: String) -> String {
+    match (look, tone) {
+        (Look::Plain, Tone::Ok) => format!("[ok] {text}"),
+        (Look::Plain, Tone::Warn) => format!("[warn] {text}"),
+        (Look::Plain, Tone::Fail) => format!("[fail] {text}"),
+        (Look::Styled, Tone::Ok) => format!("{} {}", "✔".green(), text.green()),
+        (Look::Styled, Tone::Warn) => format!("{} {}", "⚠".yellow(), text.yellow()),
+        (Look::Styled, Tone::Fail) => format!("{}", format!("■ {text}").red()),
+        (Look::Rail, Tone::Ok) => {
+            let (label, detail) = text.split_once("  ").unwrap_or((&text, ""));
+            format!(
+                "{}  {} {label}  {}",
+                "│".dimmed(),
+                "✓".green(),
+                detail.dimmed()
+            )
+        }
+        (Look::Rail, Tone::Warn) => crate::ui::rail::warn(&text),
+        (Look::Rail, Tone::Fail) => format!("{}  {}", "│".dimmed(), format!("■ {text}").red()),
+    }
+}
+
+/// The console hooks of a memory check: the login checkpoint when the
+/// guest reaches its login line, `interval` checkpoints, and a `shutdown`
+/// checkpoint just before a typed shutdown command reaches the guest.
+/// Every checkpoint rewrites `memory.json`. The bridge is in raw mode, so
+/// lines come back with `\r\n` ends; notes for `meta.json` are kept for
+/// [`MemoryHooks::finish`].
+pub struct MemoryHooks<'c, 'a> {
+    cp: &'c mut Checkpointer<'a>,
+    ev: &'c Evidence,
+    interval: Option<Duration>,
+    look: Look,
+    clock: fn() -> i64,
+    shutdown_checked: bool,
+    notes: Vec<String>,
+}
+
+/// What the hooks leave for the runner once the console has ended.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HooksOutcome {
+    /// A `shutdown` checkpoint ran and the guest saw no Enter or tick
+    /// after it (`final_check` is `done`).
+    pub shutdown_checked: bool,
+    /// Notes for `meta.json`.
+    pub notes: Vec<String>,
+}
+
+impl<'c, 'a> MemoryHooks<'c, 'a> {
+    /// `interval`: time between `interval` checkpoints (`None`: none).
+    pub fn new(
+        cp: &'c mut Checkpointer<'a>,
+        ev: &'c Evidence,
+        interval: Option<Duration>,
+        look: Look,
+    ) -> MemoryHooks<'c, 'a> {
+        MemoryHooks {
+            cp,
+            ev,
+            interval,
+            look,
+            clock: crate::clock::now_secs,
+            shutdown_checked: false,
+            notes: Vec::new(),
+        }
+    }
+
+    /// The interval of a memory-check mode: `every=N` is N minutes.
+    pub fn interval_of(mode: MemoryCheck) -> Option<Duration> {
+        match mode {
+            MemoryCheck::Every(n) => Some(Duration::from_secs(u64::from(n) * 60)),
+            MemoryCheck::Off | MemoryCheck::End => None,
+        }
+    }
+
+    /// Ends the hooks, giving the checkpointer back to the runner.
+    pub fn finish(self) -> HooksOutcome {
+        HooksOutcome {
+            shutdown_checked: self.shutdown_checked,
+            notes: self.notes,
+        }
+    }
+
+    /// A shutdown checkpoint's "done" is provisional: the guest is still
+    /// running at the next Enter or tick (a `shutdown -c`, a failed `sudo
+    /// reboot`), so the final check is missed again until a later one.
+    fn revoke_shutdown_check(&mut self) {
+        if std::mem::take(&mut self.shutdown_checked) {
+            self.cp.set_final_check(FINAL_MISSED);
+            self.write_log();
+        }
+    }
+
+    fn write_log(&mut self) {
+        if let Err(e) = self.cp.log().write(self.ev) {
+            self.notes.push(format!("could not write memory.json: {e}"));
+        }
+    }
+
+    /// After a checkpoint: `memory.json`, then the entry's line (if
+    /// `show`) and a resume failure, as raw-mode text.
+    fn after(&mut self, e: &Entry, show: bool) -> Vec<u8> {
+        let mut out = String::new();
+        if show {
+            out.push_str(&rail_line(e, self.look));
+            out.push('\n');
+        }
+        if let Some(err) = self.cp.take_resume_error() {
+            let msg = resume_failed_message(&crate::ui::report::sanitize(&err));
+            out.push_str(&error_text(self.look, &msg, RESUME_HINT));
+            out.push('\n');
+            self.notes.push(msg);
+        }
+        self.write_log();
+        out.replace('\n', "\r\n").into_bytes()
+    }
+}
+
+/// What to do after a failed resume, under its red message.
+pub const RESUME_HINT: &str = "The memory check goes on; the evidence so far is kept.";
+
+/// A red error panel's text in `look`, as `error_panel` prints it.
+fn error_text(look: Look, msg: &str, hint: &str) -> String {
+    match look {
+        Look::Rail => crate::ui::rail::error(msg, hint),
+        Look::Plain => crate::ui::render_error_panel(true, msg, hint),
+        Look::Styled => crate::ui::render_error_panel(false, msg, hint),
+    }
+}
+
+impl crate::sandbox::runner::console::ConsoleHooks for MemoryHooks<'_, '_> {
+    fn interval(&self) -> Option<Duration> {
+        self.interval
+    }
+
+    /// The login checkpoint; a line only when it was skipped.
+    fn on_login(&mut self) -> Vec<u8> {
+        let e = self.cp.login((self.clock)());
+        self.after(&e, e.skipped.is_some())
+    }
+
+    fn on_tick(&mut self, _now: Instant) -> Vec<u8> {
+        self.revoke_shutdown_check();
+        let e = self.cp.checkpoint("interval", (self.clock)(), true);
+        self.after(&e, true)
+    }
+
+    fn on_enter(&mut self) -> Vec<u8> {
+        self.revoke_shutdown_check();
+        Vec::new()
+    }
+
+    fn on_shutdown_command(&mut self) -> Vec<u8> {
+        let e = self.cp.checkpoint("shutdown", (self.clock)(), true);
+        match &e.skipped {
+            None => self.cp.set_final_check(FINAL_DONE),
+            Some(r) => self.cp.set_final_check(&format!("missed: {r}")),
+        }
+        self.shutdown_checked = true;
+        self.after(&e, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::MemoryCheck;
+    use crate::sandbox::runner::evidence::memory::symbols::KernelMap;
+    use std::cell::{Cell, RefCell};
+    use std::io;
+    use std::os::unix::fs::FileExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Code 0x80200000-0x80203fff, rodata 0x80204000-0x80205fff,
+    // data 0x80206000-0x80206fff, bss 0x80207000-0x80207fff.
+    const MAP: &str = "# iomem\n\
+80000000-801fffff : System RAM\n\
+  80200000-80203fff : Kernel code\n\
+  80204000-80205fff : Kernel rodata\n\
+  80206000-80206fff : Kernel data\n\
+  80207000-80207fff : Kernel bss\n\
+# kallsyms\n\
+ffff800008010000 T _text\n\
+ffff800008010000 T _stext\n\
+ffff800008010030 t foo\n\
+ffff800008011000 T bar\n";
+
+    const LOAD: u64 = 0x8020_0000;
+    const VA: u64 = 0xffff_8000_0801_0000;
+    const MIB: u64 = 1 << 20;
+    /// Guest RAM of the fake: 4 MiB from 0x8000_0000.
+    const RAM: u64 = 4 * MIB;
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Stage {
+        Pause,
+        Snapshot,
+        Resume,
+    }
+
+    /// What a hostile jail leaves at `mem` instead of the snapshot.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Plant {
+        Fifo,
+        /// A symlink to a regular file of the right size.
+        Symlink,
+        /// A regular file one page short.
+        Short,
+    }
+
+    /// Stands in for Firecracker: each diff writes the queued pages into a
+    /// sparse `mem` file of guest-RAM size in the snapshot folder.
+    struct FakeApi {
+        dir: PathBuf,
+        next: RefCell<Vec<(u64, Vec<u8>)>>,
+        /// The stage that fails, and how many more times it does.
+        fail: Cell<Option<(Stage, u32)>>,
+        /// Space in the fake's snapshot tmpfs: a diff writing more fails
+        /// with ENOSPC, as Firecracker does on a full tmpfs.
+        space: Cell<Option<u64>>,
+        /// Replaces the next `mem` written.
+        plant: Cell<Option<Plant>>,
+        calls: RefCell<Vec<Stage>>,
+    }
+
+    impl FakeApi {
+        fn queue(&self, gpa: u64, bytes: Vec<u8>) {
+            self.next.borrow_mut().push((gpa, bytes));
+        }
+        fn calls(&self) -> Vec<Stage> {
+            self.calls.take()
+        }
+        fn fail(&self, s: Stage, times: u32) {
+            self.fail.set(Some((s, times)));
+        }
+        fn step(&self, s: Stage) -> io::Result<()> {
+            self.calls.borrow_mut().push(s);
+            if let Some((f, n)) = self.fail.get()
+                && f == s
+            {
+                self.fail.set((n > 1).then_some((f, n - 1)));
+                return Err(io::Error::other(format!("{s:?} failed")));
+            }
+            Ok(())
+        }
+    }
+
+    impl SnapshotApi for FakeApi {
+        fn pause(&self) -> io::Result<()> {
+            self.step(Stage::Pause)
+        }
+        fn resume(&self) -> io::Result<()> {
+            self.step(Stage::Resume)
+        }
+        fn snapshot_diff(&self, mem: &str, state: &str) -> io::Result<()> {
+            assert_eq!((mem, state), ("/snap/mem", "/snap/state"));
+            let writes = self.next.take();
+            self.step(Stage::Snapshot)?;
+            let f = std::fs::File::create(self.dir.join("mem"))?;
+            f.set_len(RAM)?;
+            let mut used = 0u64;
+            for (gpa, bytes) in writes {
+                used += bytes.len() as u64;
+                if self.space.get().is_some_and(|cap| used > cap) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                }
+                f.write_all_at(&bytes, gpa - 0x8000_0000)?;
+            }
+            f.sync_all()?;
+            drop(f);
+            let mem = self.dir.join("mem");
+            match self.plant.take() {
+                None => {}
+                Some(Plant::Fifo) => {
+                    std::fs::remove_file(&mem)?;
+                    let c = std::ffi::CString::new(mem.to_str().unwrap()).unwrap();
+                    // SAFETY: a valid C string path; mkfifo touches nothing else.
+                    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                }
+                Some(Plant::Symlink) => {
+                    let target = self.dir.join("elsewhere");
+                    std::fs::rename(&mem, &target)?;
+                    std::os::unix::fs::symlink(&target, &mem)?;
+                }
+                Some(Plant::Short) => {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&mem)?
+                        .set_len(RAM - 4096)?;
+                }
+            }
+            std::fs::write(self.dir.join("state"), b"state")
+        }
+    }
+
+    static N: AtomicU32 = AtomicU32::new(0);
+
+    fn fake() -> FakeApi {
+        let dir = std::env::temp_dir().join(format!(
+            "fuuin-ckpt-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        FakeApi {
+            dir,
+            next: RefCell::new(Vec::new()),
+            fail: Cell::new(None),
+            space: Cell::new(None),
+            plant: Cell::new(None),
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Page `n` of the Image is filled with byte `n + 1`.
+    fn image() -> Vec<u8> {
+        (0..6 * 4096).map(|i| (i / 4096) as u8 + 1).collect()
+    }
+
+    fn map() -> Option<KernelMap> {
+        Some(KernelMap::parse(MAP).unwrap())
+    }
+
+    /// Linux keeps the fake's file sparse, so the real walk is tested
+    /// there; APFS reports small files as all data, so elsewhere the fake's
+    /// pages (never all zero) are found by their content.
+    #[cfg(target_os = "linux")]
+    const FINDER: PageFinder = sparse_pages;
+    #[cfg(not(target_os = "linux"))]
+    const FINDER: PageFinder = nonzero_pages;
+
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    fn nonzero_pages(f: &std::fs::File) -> io::Result<Vec<u64>> {
+        let len = f.metadata()?.len();
+        let mut out = Vec::new();
+        let mut off = 0;
+        while off < len {
+            if crate::sandbox::runner::evidence::memory::sparse::read_page(f, off)?
+                .iter()
+                .any(|b| *b != 0)
+            {
+                out.push(off);
+            }
+            off += 4096;
+        }
+        Ok(out)
+    }
+
+    fn with(api: &FakeApi, cap: u64, img: Vec<u8>, map: Option<KernelMap>) -> Checkpointer<'_> {
+        Checkpointer::new(api, api.dir.clone(), cap, RAM, img, map, MemoryCheck::End)
+            .with_page_finder(FINDER)
+    }
+
+    fn cp(api: &FakeApi, cap: u64) -> Checkpointer<'_> {
+        with(api, cap, image(), map())
+    }
+
+    fn no_snapshot_files(dir: &Path) {
+        assert!(!dir.join("mem").exists(), "mem left behind");
+        assert!(!dir.join("state").exists(), "state left behind");
+    }
+
+    #[test]
+    fn memory_hooks_checkpoint_write_json_and_flag_shutdown() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::EvidenceSpec;
+        let api = fake();
+        let base = api.dir.join("ev");
+        let ev = Evidence::create(&EvidenceSpec {
+            dir: base.clone(),
+            name: "fuuin_x_2026-11-21_10-00-00".into(),
+            owner: None,
+        })
+        .unwrap();
+        let mut c = cp(&api, 64 * MIB);
+        let read = |ev: &Evidence| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(ev.dir().join(FILE_NAME)).unwrap()).unwrap()
+        };
+        {
+            let mut h = MemoryHooks::new(&mut c, &ev, Some(Duration::from_secs(60)), Look::Plain);
+            h.clock = || 1_700_000_000;
+            assert_eq!(h.interval(), Some(Duration::from_secs(60)));
+            // A clean login shows nothing.
+            assert!(h.on_login().is_empty());
+            assert_eq!(read(&ev)["checkpoints"][0]["trigger"], "login");
+            let tick = String::from_utf8(h.on_tick(Instant::now())).unwrap();
+            assert!(
+                tick.starts_with("[ok] Memory check  kernel unchanged"),
+                "{tick:?}"
+            );
+            assert!(tick.ends_with("\r\n"), "{tick:?}");
+            // A resume that fails twice is a red line and a note.
+            api.fail(Stage::Resume, 2);
+            let shut = String::from_utf8(h.on_shutdown_command()).unwrap();
+            assert!(shut.starts_with("[ok] Memory check"), "{shut:?}");
+            assert!(
+                shut.contains("\r\nerror: the guest could not be resumed"),
+                "{shut:?}"
+            );
+            assert!(!shut.replace("\r\n", "").contains('\n'), "{shut:?}");
+            let out = h.finish();
+            assert!(out.shutdown_checked);
+            assert_eq!(out.notes.len(), 1);
+            assert!(out.notes[0].starts_with("the guest could not be resumed"));
+        }
+        let j = read(&ev);
+        assert_eq!(j["final_check"], FINAL_DONE);
+        assert_eq!(j["checkpoints"][1]["trigger"], "interval");
+        assert_eq!(j["checkpoints"][2]["trigger"], "shutdown");
+        // The checkpointer is the runner's again.
+        assert_eq!(c.log().checkpoints.len(), 3);
+        assert_eq!(
+            MemoryHooks::interval_of(MemoryCheck::Every(5)),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(MemoryHooks::interval_of(MemoryCheck::End), None);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn login_builds_baseline_and_counts() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        api.queue(LOAD + 0x1000, vec![0xaa; 4096]); // code, patched at boot
+        api.queue(LOAD + 0x6000, vec![7; 4096]); // data
+        api.queue(0x8000_0000, vec![1; 4096]); // other
+        let e = c.login(1_700_000_000);
+        assert_eq!(e.trigger, "login");
+        assert_eq!(e.skipped, None);
+        assert_eq!(
+            e.pages,
+            PageCounts {
+                code: 1,
+                rodata: 0,
+                data: 1,
+                other: 1
+            }
+        );
+        assert!(e.findings.is_empty());
+        assert!(!e.kernel_modified);
+        assert_eq!(e.t, "2023-11-14T22:13:20Z");
+        assert_eq!(
+            api.calls(),
+            vec![Stage::Pause, Stage::Snapshot, Stage::Resume]
+        );
+        no_snapshot_files(&api.dir);
+
+        // The boot-patched page is the baseline now: writing it again with
+        // the same bytes is no change, while the Image page beside it is.
+        api.queue(LOAD + 0x1000, vec![0xaa; 4096]);
+        let e = c.checkpoint("interval", 1_700_000_060, true);
+        assert_eq!(e.skipped, None);
+        assert!(e.findings.is_empty(), "{:#?}", e.findings);
+        assert!(!e.kernel_modified);
+        assert_eq!(e.pages.code, 1);
+        assert_eq!(c.log().checkpoints.len(), 2);
+    }
+
+    #[test]
+    fn guest_is_resumed_after_a_failed_snapshot() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        api.calls();
+        api.fail(Stage::Snapshot, 1);
+        let e = c.checkpoint("interval", 1, true);
+        assert_eq!(
+            api.calls(),
+            vec![Stage::Pause, Stage::Snapshot, Stage::Resume]
+        );
+        let why = e.skipped.expect("skipped");
+        assert!(why.contains("Snapshot failed"), "{why}");
+        no_snapshot_files(&api.dir);
+
+        // A failed pause is resumed too, and nothing is snapshotted.
+        api.fail(Stage::Pause, 1);
+        let e = c.checkpoint("interval", 2, true);
+        assert!(e.skipped.is_some());
+        assert_eq!(api.calls(), vec![Stage::Pause, Stage::Resume]);
+
+        assert_eq!(c.take_resume_error(), None);
+    }
+
+    #[test]
+    fn resume_failure_still_analyses_and_is_loud() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        api.calls();
+        let mut page = vec![1u8; 4096];
+        page[0x40] = 9;
+        api.queue(LOAD, page);
+        api.queue(0x8000_1000, vec![5; 4096]);
+        api.fail(Stage::Resume, 2);
+        let e = c.checkpoint("interval", 1, true);
+        assert_eq!(
+            api.calls(),
+            vec![Stage::Pause, Stage::Snapshot, Stage::Resume, Stage::Resume]
+        );
+        assert_eq!(e.skipped, None, "the snapshot is analysed");
+        assert!(e.kernel_modified);
+        assert_eq!(e.findings.len(), 1);
+        assert_eq!(e.pages.other, 1);
+        let err = e.resume_error.clone().expect("resume error on the entry");
+        assert!(err.contains("Resume failed"), "{err}");
+        assert_eq!(c.take_resume_error(), Some(err.clone()));
+        assert_eq!(c.take_resume_error(), None, "taken once");
+        let msg = resume_failed_message(&err);
+        assert!(msg.starts_with("the guest could not be resumed after the memory checkpoint: "));
+        assert!(msg.ends_with("the console may be frozen — detach to end the session"));
+        no_snapshot_files(&api.dir);
+    }
+
+    #[test]
+    fn resume_retry_succeeds() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        api.calls();
+        api.fail(Stage::Resume, 1);
+        let e = c.checkpoint("interval", 1, true);
+        assert_eq!(
+            api.calls(),
+            vec![Stage::Pause, Stage::Snapshot, Stage::Resume, Stage::Resume]
+        );
+        assert_eq!(e.skipped, None);
+        assert_eq!(e.resume_error, None);
+        assert_eq!(c.take_resume_error(), None);
+    }
+
+    #[test]
+    fn oversized_checkpoint_is_skipped_not_fatal() {
+        let api = fake();
+        let mut c = cp(&api, MIB);
+        c.login(0);
+        api.space.set(Some(MIB));
+        for i in 0..512u64 {
+            api.queue(0x8010_0000 + i * 4096, vec![3; 4096]); // 2 MiB of RAM
+        }
+        let e = c.checkpoint("interval", 1, true);
+        let why = e.skipped.expect("skipped");
+        assert!(why.contains("not enough session memory (1 MB)"), "{why}");
+        assert_eq!(e.resume_error, None);
+        no_snapshot_files(&api.dir);
+        assert_eq!(api.calls().last(), Some(&Stage::Resume), "guest resumed");
+
+        api.queue(LOAD, vec![9; 4096]);
+        let e = c.checkpoint("interval", 2, true);
+        assert_eq!(e.skipped, None);
+        assert!(e.kernel_modified);
+        assert_eq!(
+            api.calls(),
+            vec![Stage::Pause, Stage::Snapshot, Stage::Resume]
+        );
+    }
+
+    #[test]
+    fn large_successful_diff_is_analysed() {
+        // 2 MiB written against a 1 MiB cap, but the snapshot succeeded:
+        // Firecracker has reset its tracking, so it must be analysed.
+        let api = fake();
+        let mut c = cp(&api, MIB);
+        c.login(0);
+        for i in 0..512u64 {
+            api.queue(0x8000_0000 + i * 4096, vec![3; 4096]); // below the kernel
+        }
+        let mut page = vec![1u8; 4096];
+        page[0x40] = 9;
+        api.queue(LOAD, page);
+        let e = c.checkpoint("interval", 1, true);
+        assert_eq!(e.skipped, None);
+        assert!(e.kernel_modified);
+        assert_eq!(e.pages.other, 512);
+        assert_eq!(e.pages.code, 1);
+        no_snapshot_files(&api.dir);
+    }
+
+    #[test]
+    fn detach_does_not_resume() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        api.calls();
+        let e = c.checkpoint("detach", 1, false);
+        assert_eq!(e.skipped, None);
+        assert_eq!(e.trigger, "detach");
+        assert_eq!(api.calls(), vec![Stage::Pause, Stage::Snapshot]);
+        no_snapshot_files(&api.dir);
+    }
+
+    #[test]
+    fn findings_are_cumulative_across_checkpoints() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        let mut page = vec![1u8; 4096];
+        page[0x40..0x48].fill(9);
+        api.queue(LOAD, page);
+        let e1 = c.checkpoint("interval", 1, true);
+        assert!(e1.kernel_modified);
+        assert_eq!(e1.findings.len(), 1);
+        assert_eq!(e1.findings[0].symbol, "foo");
+        assert_eq!(e1.findings[0].offset, 0x10);
+        assert!(e1.restored.is_empty());
+
+        api.queue(0x8000_1000, vec![5; 4096]); // user space only
+        let e2 = c.checkpoint("interval", 2, true);
+        assert!(e2.kernel_modified, "still modified");
+        assert_eq!(e2.findings, e1.findings);
+        assert_eq!(e2.pages.code, 0);
+        assert_eq!(e2.pages.other, 1);
+
+        api.queue(LOAD, vec![1u8; 4096]); // back to the Image bytes
+        api.queue(LOAD + 0x2000, vec![3u8; 4096]); // rewritten, never changed
+        let e3 = c.checkpoint("detach", 3, false);
+        assert!(!e3.kernel_modified);
+        assert!(e3.findings.is_empty(), "{:#?}", e3.findings);
+        assert_eq!(e3.restored, vec![format!("{VA:#x}")]);
+    }
+
+    #[test]
+    fn data_pages_are_listed_by_symbol() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        api.queue(LOAD + 0x6000, vec![1; 4096]);
+        api.queue(LOAD + 0x7000, vec![1; 4096]);
+        let e = c.checkpoint("interval", 1, true);
+        assert_eq!(e.data_pages.len(), 2);
+        assert_eq!(e.data_pages[0].symbol, "data+0x0");
+        assert_eq!(e.data_pages[0].address, format!("{:#x}", VA + 0x6000));
+        assert_eq!(e.data_pages[1].symbol, "bss+0x0");
+    }
+
+    #[test]
+    fn checkpoint_without_login_is_skipped() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        let e = c.checkpoint("detach", 1, false);
+        assert!(e.skipped.unwrap().contains("login"));
+        assert!(api.calls().is_empty(), "the guest is never paused");
+    }
+
+    #[test]
+    fn without_a_map_changes_are_counted_in_the_image_span() {
+        let api = fake();
+        let mut c = with(&api, 64 * MIB, image(), None);
+        c.login(0);
+        let mut page = vec![5u8; 4096];
+        page[100] = 0;
+        api.queue(LOAD + 0x4000, page);
+        let e = c.checkpoint("detach", 1, false);
+        assert!(e.kernel_modified);
+        assert_eq!(e.pages.other, 1);
+        let line = rail_line(&e, Look::Plain);
+        assert_eq!(
+            line,
+            "[warn] Memory check: 1 change in the kernel image span (no symbol map; regions unknown)"
+        );
+        assert_eq!(c.log().symbols, None);
+    }
+
+    #[test]
+    fn memory_json_shape() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.set_symbols(Some("kernel-symbols-aarch64.txt sha256=abc".into()));
+        c.login(0);
+        let mut page = vec![1u8; 4096];
+        page[0x40] = 9;
+        api.queue(LOAD, page);
+        c.checkpoint("detach", 1, false);
+        c.set_final_check(FINAL_DONE);
+        let v: serde_json::Value = serde_json::to_value(c.log()).unwrap();
+        assert_eq!(v["mode"], "end");
+        assert_eq!(v["final_check"], "done");
+        assert_eq!(v["symbols"], "kernel-symbols-aarch64.txt sha256=abc");
+        let cps = v["checkpoints"].as_array().unwrap();
+        assert_eq!(cps.len(), 2);
+        assert_eq!(cps[0]["trigger"], "login");
+        assert_eq!(cps[1]["kernel_modified"], true);
+        assert_eq!(cps[1]["findings"][0]["class"], "modified");
+        assert_eq!(cps[1]["pages"]["code"], 1);
+        assert!(cps[1]["skipped"].is_null());
+        assert_eq!(v["tracking_gap"], false);
+        assert!(
+            v.get("skipped").is_none(),
+            "only for a check that never ran"
+        );
+        for key in ["t", "pause_ms", "restored", "data_pages"] {
+            assert!(cps[1].get(key).is_some(), "{key}");
+        }
+        assert_eq!(cps[1].as_object().unwrap().len(), 9, "{}", cps[1]);
+        let text = serde_json::to_string_pretty(c.log()).unwrap();
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, v);
+        assert_eq!(
+            MemoryJson::new(MemoryCheck::Every(5)).final_check,
+            FINAL_MISSED
+        );
+    }
+
+    #[test]
+    fn rail_lines() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        api.queue(0x8000_1000, vec![5; 4096]);
+        let ok = c.checkpoint("interval", 1, true);
+        assert_eq!(
+            rail_line(&ok, Look::Plain),
+            "[ok] Memory check  kernel unchanged · 1 page written (user space)"
+        );
+        let mut many = ok.clone();
+        many.pages.other = 48_523;
+        assert_eq!(
+            console::strip_ansi_codes(&rail_line(&many, Look::Rail)),
+            "│  ✓ Memory check  kernel unchanged · 48,523 pages written (user space)"
+        );
+
+        let mut bad = vec![1u8; 4096];
+        bad[0x40..0x48].fill(9);
+        api.queue(LOAD, bad);
+        let red = c.checkpoint("detach", 4, false);
+        assert_eq!(
+            rail_line(&red, Look::Plain),
+            "[fail] Memory check: kernel code modified at foo+0x10 (8 bytes)"
+        );
+        assert_eq!(
+            console::strip_ansi_codes(&rail_line(&red, Look::Rail)),
+            "│  ■ Memory check: kernel code modified at foo+0x10 (8 bytes)"
+        );
+
+        let mut skipped = ok.clone();
+        skipped.skipped = Some("not enough session memory (88 MB)".into());
+        assert_eq!(
+            rail_line(&skipped, Look::Plain),
+            "[warn] Memory check skipped: not enough session memory (88 MB)"
+        );
+    }
+
+    #[test]
+    fn self_patch_is_yellow() {
+        // An Image whose code page 1 starts with a NOP at 0x30 (`foo`).
+        let api = fake();
+        let mut img = image();
+        img[0x1030..0x1034].copy_from_slice(&[0x1f, 0x20, 0x03, 0xd5]);
+        let mut c = with(&api, 64 * MIB, img.clone(), map());
+        c.login(0);
+        let mut page = img[0x1000..0x2000].to_vec();
+        page[0x30..0x34].copy_from_slice(&[0x10, 0, 0, 0x14]);
+        api.queue(LOAD + 0x1000, page);
+        let e = c.checkpoint("interval", 1, true);
+        assert!(!e.kernel_modified);
+        assert_eq!(
+            rail_line(&e, Look::Plain),
+            "[warn] Memory check: kernel self-patch at bar+0x30 (1 site)"
+        );
+    }
+
+    fn evidence(api: &FakeApi) -> Evidence {
+        use crate::sandbox::runner::evidence::EvidenceSpec;
+        Evidence::create(&EvidenceSpec {
+            dir: api.dir.join("ev"),
+            name: "fuuin_x_2026-11-21_10-00-00".into(),
+            owner: None,
+        })
+        .unwrap()
+    }
+
+    fn read_json(ev: &Evidence) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(ev.dir().join(FILE_NAME)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn shutdown_check_is_revoked_by_a_later_tick_or_enter() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let mut c = cp(&api, 64 * MIB);
+        {
+            let mut h = MemoryHooks::new(&mut c, &ev, Some(Duration::from_secs(60)), Look::Plain);
+            h.on_login();
+            // `shutdown -h +5`: the guest keeps running, the next tick sees it.
+            h.on_shutdown_command();
+            assert_eq!(read_json(&ev)["final_check"], FINAL_DONE);
+            h.on_tick(Instant::now());
+            assert_eq!(read_json(&ev)["final_check"], FINAL_MISSED);
+            // `shutdown -c` typed next: an Enter revokes it too.
+            h.on_shutdown_command();
+            assert!(h.on_enter().is_empty());
+            assert_eq!(read_json(&ev)["final_check"], FINAL_MISSED);
+            // An Enter with no shutdown before it changes nothing.
+            h.on_enter();
+            h.on_shutdown_command();
+            let out = h.finish();
+            assert!(out.shutdown_checked);
+        }
+        assert_eq!(c.log().final_check, FINAL_DONE);
+        // Still running after the shutdown: the detach checkpoint decides.
+        let e = c.final_checkpoint(10);
+        assert_eq!(e.skipped, None);
+        assert_eq!(c.log().final_check, FINAL_DONE);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn final_check_is_done_only_when_analysed() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        let e = c.final_checkpoint(1);
+        let why = e.skipped.expect("no login baseline");
+        assert_eq!(c.log().final_check, format!("missed: {why}"));
+        assert!(c.log().final_check.starts_with("missed: no login baseline"));
+
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        api.fail(Stage::Snapshot, 1);
+        let e = c.final_checkpoint(1);
+        assert!(e.skipped.is_some());
+        assert!(c.log().final_check.starts_with("missed: snapshot failed"));
+
+        c.final_checkpoint(2);
+        assert_eq!(c.log().final_check, FINAL_DONE);
+    }
+
+    #[test]
+    fn lost_snapshot_makes_a_later_clean_line_yellow() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        // A timeout after the pause: Firecracker may have reset its tracking.
+        api.fail(Stage::Snapshot, 1);
+        let lost = c.checkpoint("interval", 1, true);
+        assert!(lost.skipped.is_some());
+        assert!(c.log().tracking_gap);
+        api.queue(0x8000_1000, vec![5; 4096]);
+        let e = c.checkpoint("interval", 2, true);
+        assert_eq!(e.skipped, None);
+        assert_eq!(
+            rail_line(&e, Look::Plain),
+            "[warn] Memory check: kernel unchanged since interval · an earlier snapshot was lost · 1 page written (user space)"
+        );
+        // Red lines are unaffected.
+        let mut bad = vec![1u8; 4096];
+        bad[0x40] = 9;
+        api.queue(LOAD, bad);
+        let red = c.checkpoint("detach", 3, false);
+        assert!(
+            rail_line(&red, Look::Plain).starts_with("[fail] Memory check: kernel code modified")
+        );
+        let v = serde_json::to_value(c.log()).unwrap();
+        assert_eq!(v["tracking_gap"], true);
+    }
+
+    #[test]
+    fn no_space_and_failed_pause_leave_no_gap() {
+        let api = fake();
+        let mut c = cp(&api, MIB);
+        c.login(0);
+        api.space.set(Some(MIB));
+        for i in 0..512u64 {
+            api.queue(0x8010_0000 + i * 4096, vec![3; 4096]);
+        }
+        let e = c.checkpoint("interval", 1, true);
+        assert!(e.skipped.unwrap().contains("not enough session memory"));
+        api.space.set(None);
+        api.fail(Stage::Pause, 1);
+        assert!(c.checkpoint("interval", 2, true).skipped.is_some());
+        assert!(!c.log().tracking_gap);
+        let e = c.checkpoint("interval", 3, true);
+        assert!(rail_line(&e, Look::Plain).starts_with("[ok] Memory check  kernel unchanged"));
+    }
+
+    #[test]
+    fn planted_snapshot_files_are_refused_and_the_guest_resumed() {
+        for plant in [Plant::Fifo, Plant::Symlink, Plant::Short] {
+            let api = fake();
+            let mut c = cp(&api, 64 * MIB);
+            c.login(0);
+            api.calls();
+            api.plant.set(Some(plant));
+            let e = c.checkpoint("interval", 1, true);
+            assert_eq!(e.skipped.as_deref(), Some(NOT_REGULAR), "{plant:?}");
+            assert_eq!(
+                api.calls(),
+                vec![Stage::Pause, Stage::Snapshot, Stage::Resume],
+                "{plant:?}"
+            );
+            assert!(c.log().tracking_gap, "{plant:?}");
+            assert!(std::fs::symlink_metadata(api.dir.join("mem")).is_err());
+            let _ = std::fs::remove_dir_all(&api.dir);
+        }
+    }
+
+    #[test]
+    fn open_snapshot_accepts_only_a_regular_file_of_ram_size() {
+        let api = fake();
+        let p = api.dir.join("mem");
+        std::fs::File::create(&p).unwrap().set_len(RAM).unwrap();
+        let f = open_snapshot(&p, RAM).unwrap();
+        // Blocking again for the reads that follow.
+        use std::os::fd::AsRawFd;
+        // SAFETY: F_GETFL on an open descriptor.
+        let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        assert_eq!(open_snapshot(&p, RAM + 1).unwrap_err(), NOT_REGULAR);
+        assert!(
+            open_snapshot(&api.dir.join("none"), RAM)
+                .unwrap_err()
+                .starts_with("could not open the snapshot")
+        );
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn skipped_memory_json_shape() {
+        let api = fake();
+        let ev = evidence(&api);
+        MemoryJson::skipped(
+            MemoryCheck::End,
+            "memory check is not supported on a piped console",
+        )
+        .write(&ev)
+        .unwrap();
+        let v = read_json(&ev);
+        assert_eq!(v["mode"], "end");
+        assert!(v["symbols"].is_null());
+        assert_eq!(
+            v["final_check"],
+            "missed: memory check is not supported on a piped console"
+        );
+        assert_eq!(v["tracking_gap"], false);
+        assert_eq!(
+            v["skipped"],
+            "memory check is not supported on a piped console"
+        );
+        assert_eq!(v["checkpoints"], serde_json::json!([]));
+        assert_eq!(v.as_object().unwrap().len(), 6, "{v}");
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn snap_cap_rules() {
+        use crate::sandbox::runner::session::snap_cap_mib;
+        assert_eq!(snap_cap_mib(3072, 4096), Some(2560));
+        assert_eq!(snap_cap_mib(600, 4096), Some(88));
+        assert_eq!(snap_cap_mib(500, 4096), None);
+        assert_eq!(snap_cap_mib(8192, 1024), Some(1024));
+        assert_eq!(snap_cap_mib(575, 4096), None);
+        assert_eq!(snap_cap_mib(576, 4096), Some(64));
+    }
+}

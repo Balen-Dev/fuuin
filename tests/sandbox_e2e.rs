@@ -2,8 +2,9 @@
 //! bridges the console, ends the session, saves its evidence folder on the
 //! Mac, and leaves nothing behind in the VM. `#[ignore]`d.
 //!
-//! Runs: plain and guided sessions that detach (expected end, exit 0); one
-//! where the analyst powers the guest off (expected, exit 0); one where
+//! Runs: plain and guided sessions that detach (expected end, exit 0), and a
+//! plain one with `--memory-check end`; one where the analyst powers the guest
+//! off (expected, exit 0), and the same with `--memory-check end`; one where
 //! Firecracker is killed from inside the VM (unexpected, exit 3). Each run
 //! sets `FUUIN_HOME` to a fresh temporary folder, removed afterwards, so
 //! `~/.config/fuuin` is never touched. The tests take a lock and run one at
@@ -14,6 +15,16 @@
 //! the guest assets in the VM's cache dir (`/var/cache/fuuin` inside the VM;
 //! on macOS the guest images never leave the VM). Run:
 //!   cargo test --test sandbox_e2e -- --ignored --nocapture
+//!
+//! The memory-check runs need the kernel symbol map, `kernel-symbols-aarch64.txt`
+//! (release `guest-v2`), for a real verdict. If that release is not published
+//! yet, put the four artifacts (kernel, rootfs, symbol map and their checksums
+//! as the release names them) in a directory inside the VM and run with its
+//! path in the environment, which the front passes on to the runner:
+//!   FUUIN_ASSET_DIR=/path/in/the/vm cargo test --test sandbox_e2e -- --ignored --nocapture
+//! The tests pass without a symbol map too: `memory.json` then has
+//! `symbols: null` and the check line says `no symbol map`; only the
+//! `kernel_modified == false` assertion is skipped.
 //!
 //! The front runs under a pseudo-terminal (`forkpty`) so the session sees a
 //! real TTY end to end: front, `limactl shell`, ssh, sudo, runner, bridge.
@@ -333,6 +344,69 @@ fn spawn_plain(sample: &Path, home: &Path) -> PtyChild {
     )
 }
 
+/// A plain-mode run with `--memory-check end`; `FUUIN_ASSET_DIR` from the
+/// test's own environment is passed on (see the module docs).
+fn spawn_memory(sample: &Path, home: &Path) -> PtyChild {
+    let asset_dir = std::env::var("FUUIN_ASSET_DIR").ok();
+    let mut env = vec![("FUUIN_PLAIN", "1"), ("FUUIN_HOME", s(home))];
+    if let Some(d) = asset_dir.as_deref() {
+        env.push(("FUUIN_ASSET_DIR", d));
+    }
+    PtyChild::spawn(
+        fuuin(),
+        &[
+            "--sandbox",
+            s(sample),
+            "--no-net",
+            "--root-password",
+            "e2e-root-pw",
+            "--hostname",
+            "web-07",
+            "--memory-check",
+            "end",
+        ],
+        &env,
+        &[],
+    )
+}
+
+/// Checks `memory.json` of a session run with `--memory-check end` and
+/// returns its checkpoints.
+fn assert_memory_json(session: &Path) -> Vec<Value> {
+    let mem = read_json(&session.join("memory.json"));
+    assert_eq!(mem["mode"], "end", "memory.json mode");
+    assert_eq!(mem["final_check"], "done", "memory.json final_check");
+    let cps = mem["checkpoints"].as_array().expect("checkpoints").clone();
+    assert!(cps.len() >= 2, "login and final checkpoints: {cps:?}");
+    for c in &cps {
+        let trigger = c["trigger"].as_str().expect("trigger");
+        assert!(
+            ["login", "interval", "detach", "shutdown"].contains(&trigger),
+            "trigger {trigger}"
+        );
+    }
+    assert_eq!(cps[0]["trigger"], "login", "first checkpoint");
+    assert_eq!(mem["tracking_gap"], false, "memory.json tracking_gap");
+    assert!(mem.get("skipped").is_none(), "memory check skipped: {mem}");
+    // Both the login and the final checkpoint must have been analysed: a
+    // memory check that never ran cannot pass.
+    let first = &cps[0];
+    assert!(
+        first["skipped"].is_null(),
+        "login checkpoint skipped: {first}"
+    );
+    let last = cps.last().unwrap();
+    assert!(
+        last["skipped"].is_null(),
+        "final checkpoint skipped: {last}"
+    );
+    if !mem["symbols"].is_null() {
+        // A symbol map classifies the findings: a clean session is clean.
+        assert_eq!(last["kernel_modified"], false, "kernel_modified: {last}");
+    }
+    cps
+}
+
 fn read_json(path: &Path) -> Value {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -579,6 +653,30 @@ fn sandbox_end_to_end_no_net() {
     assert_no_leftovers();
     let (_, meta) = the_session(&home);
     assert_eq!(end_of(&meta), ("detached", false), "guided meta.json end");
+
+    // A plain run with the memory check: login and detach checkpoints.
+    let home = scratch.home("memory");
+    let mut front = spawn_memory(&sample, &home);
+    let at = front.wait_for("web-07:~$ ", 0, Duration::from_secs(480));
+    front.send(b"/sample/hello-elf\r");
+    let at = front.wait_for("sample-ran-ok", at, Duration::from_secs(30));
+    front.send(b"\x1d\x1d\x1d");
+    let code = front.wait_exit(Duration::from_secs(300));
+    let transcript = strip_ansi(&front.text());
+    println!("----- memory transcript -----\n{transcript}\n----- end -----");
+    let _ = at;
+
+    assert_eq!(code, 0, "memory-check front exit code");
+    assert!(
+        transcript.contains("Memory check"),
+        "a Memory check line in the transcript"
+    );
+    assert_no_leftovers();
+    let (session, meta) = the_session(&home);
+    assert_eq!(end_of(&meta), ("detached", false), "memory meta.json end");
+    let cps = assert_memory_json(&session);
+    assert_eq!(cps.len(), 2, "login and detach: {cps:?}");
+    assert_eq!(cps[1]["trigger"], "detach", "last checkpoint");
 }
 
 /// A shutdown the analyst typed is an expected end: exit 0, not 3.
@@ -631,6 +729,41 @@ fn sandbox_end_to_end_poweroff_is_expected() {
             "hidden-prompt input in {f}"
         );
     }
+}
+
+/// A typed poweroff with the memory check on: the final checkpoint runs at
+/// shutdown, before the guest is gone.
+#[test]
+#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+fn sandbox_end_to_end_memory_check_at_shutdown() {
+    let _vm = vm_lock();
+    let scratch = Scratch::new("memshutdown");
+    let sample = scratch.sample();
+    let home = scratch.home("memshutdown");
+
+    let mut front = spawn_memory(&sample, &home);
+    let at = front.wait_for("web-07:~$ ", 0, Duration::from_secs(480));
+    front.send(b"su -\r");
+    let at = front.wait_for("assword:", at, Duration::from_secs(30));
+    front.send(b"e2e-root-pw\r");
+    let at = front.wait_for(":~# ", at, Duration::from_secs(30));
+    front.send(b"poweroff\r");
+    let code = front.wait_exit(Duration::from_secs(300));
+    let transcript = strip_ansi(&front.text());
+    println!("----- memory poweroff transcript -----\n{transcript}\n----- end -----");
+    let _ = at;
+
+    assert_eq!(code, 0, "a typed poweroff is an expected end");
+    assert!(transcript.contains("Memory check"), "a Memory check line");
+    assert_no_leftovers();
+    let (session, meta) = the_session(&home);
+    assert_eq!(end_of(&meta), ("guest_exited", false), "meta.json end");
+    let cps = assert_memory_json(&session);
+    assert_eq!(
+        cps.last().unwrap()["trigger"],
+        "shutdown",
+        "last checkpoint: {cps:?}"
+    );
 }
 
 /// Firecracker dying under the session is an unexpected end: exit 3.

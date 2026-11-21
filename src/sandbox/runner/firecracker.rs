@@ -3,6 +3,7 @@
 //! The HTTP client is a minimal hand-rolled HTTP/1.1 over `UnixStream`: one
 //! connection per request, `PUT` with a JSON body, status line parsed.
 
+use super::evidence::memory::checkpoint::SnapshotApi;
 use super::net::GuestNet;
 use super::session::run_quiet;
 use serde::Serialize;
@@ -30,6 +31,7 @@ const API_SOCK: &str = "/run/firecracker.socket";
 const KERNEL_NAME: &str = "vmlinux";
 const ROOTFS_NAME: &str = "rootfs.ext4";
 const DATA_NAME: &str = "data.ext4";
+const SCRATCH_NAME: &str = "scratch.ext4";
 /// Firecracker's own log, inside the chroot, so stdout carries only the
 /// guest serial console.
 const LOG_NAME: &str = "firecracker.log";
@@ -39,6 +41,7 @@ pub struct MachineConfig {
     pub vcpu_count: u32,
     pub mem_size_mib: u32,
     pub smt: bool,
+    pub track_dirty_pages: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -83,7 +86,12 @@ pub struct VmConfig {
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
     pub sample_disk: Option<PathBuf>,
+    /// A writable third drive (`/dev/vdc`, after the sample disk) the
+    /// guest can write raw bytes to; used by `__kernel-symbols`.
+    pub scratch_disk: Option<PathBuf>,
     pub boot_args: String,
+    /// Firecracker records which guest pages change (needed for diff snapshots).
+    pub track_dirty_pages: bool,
     /// The guest's `eth0`. The tap must exist before `InstanceStart`.
     pub net: Option<NetIface>,
 }
@@ -99,6 +107,7 @@ impl VmConfig {
                     vcpu_count: self.cpus,
                     mem_size_mib: self.mem_mib,
                     smt: false,
+                    track_dirty_pages: self.track_dirty_pages,
                 }),
             ),
             (
@@ -129,6 +138,17 @@ impl VmConfig {
                 }),
             ));
         }
+        if self.scratch_disk.is_some() {
+            reqs.push((
+                "/drives/scratch".to_string(),
+                json(&Drive {
+                    drive_id: "scratch".into(),
+                    path_on_host: SCRATCH_NAME.into(),
+                    is_root_device: false,
+                    is_read_only: false,
+                }),
+            ));
+        }
         if let Some(n) = &self.net {
             reqs.push((
                 "/network-interfaces/eth0".to_string(),
@@ -148,8 +168,19 @@ impl VmConfig {
 /// keeps the kernel's informational messages off the console (and makes the
 /// boot faster, since every console line goes through an emulated UART); it
 /// is an ordinary setting on stock distribution kernels.
-pub(crate) fn boot_args(tz: Option<&str>, epoch_secs: u64, net: &GuestNet, quiet: bool) -> String {
-    let mut s = String::from(BOOT_LINE);
+pub(crate) fn boot_args(
+    tz: Option<&str>,
+    epoch_secs: u64,
+    net: &GuestNet,
+    quiet: bool,
+    freeze_on_panic: bool,
+) -> String {
+    // `panic=0` keeps a panicked guest's memory in place instead of rebooting.
+    let mut s = if freeze_on_panic {
+        BOOT_LINE.replace("panic=1", "panic=0")
+    } else {
+        String::from(BOOT_LINE)
+    };
     if quiet {
         s.push_str(" quiet");
     }
@@ -194,8 +225,13 @@ pub fn host_timezone() -> Option<String> {
 
 /// Formats one `PUT` request.
 pub fn format_put(path: &str, body: &str) -> String {
+    format_request("PUT", path, body)
+}
+
+/// Formats one request with a JSON body.
+pub fn format_request(method: &str, path: &str, body: &str) -> String {
     format!(
-        "PUT {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
@@ -213,10 +249,32 @@ pub fn parse_status_line(line: &str) -> Option<u16> {
 
 /// One `PUT` over the API socket; errors on a non-2xx status.
 pub fn api_put(sock: &Path, path: &str, body: &str) -> io::Result<()> {
+    api_request(sock, "PUT", path, body)
+}
+
+/// Socket timeout of an ordinary API request.
+const API_TIMEOUT: Duration = Duration::from_secs(10);
+/// Socket timeout of a diff snapshot: writing gigabytes of guest RAM can
+/// take far longer than an ordinary request.
+pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One request over the API socket; errors on a non-2xx status.
+pub fn api_request(sock: &Path, method: &str, path: &str, body: &str) -> io::Result<()> {
+    api_request_timeout(sock, method, path, body, API_TIMEOUT)
+}
+
+/// [`api_request`] with its own socket read/write timeout.
+pub fn api_request_timeout(
+    sock: &Path,
+    method: &str,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> io::Result<()> {
     let mut stream = UnixStream::connect(sock)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    stream.write_all(format_put(path, body).as_bytes())?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(format_request(method, path, body).as_bytes())?;
     let mut reader = BufReader::new(stream);
     let mut status = String::new();
     reader.read_line(&mut status)?;
@@ -240,7 +298,7 @@ pub fn api_put(sock: &Path, path: &str, body: &str) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "Firecracker API PUT {path} returned {code}: {}",
+            "Firecracker API {method} {path} returned {code}: {}",
             String::from_utf8_lossy(&resp).trim()
         )))
     }
@@ -301,6 +359,9 @@ impl Firecracker {
         ];
         if let Some(d) = &vm.sample_disk {
             links.push((d, DATA_NAME, 0o400));
+        }
+        if let Some(d) = &vm.scratch_disk {
+            links.push((d, SCRATCH_NAME, 0o600));
         }
         for (src, name, mode) in links {
             let dst = root.join(name);
@@ -386,14 +447,7 @@ impl Firecracker {
 
     /// Appends the tail of Firecracker's log to `e`.
     fn with_log(&self, e: io::Error) -> io::Error {
-        let log = fs::read_to_string(self.jail.chroot_root().join(LOG_NAME)).unwrap_or_default();
-        let lines: Vec<&str> = log.lines().collect();
-        let tail = lines[lines.len().saturating_sub(5)..].join("\n");
-        if tail.is_empty() {
-            e
-        } else {
-            io::Error::other(format!("{e}\nFirecracker log:\n{tail}"))
-        }
+        with_log(&self.jail, e)
     }
 
     /// Mutable access to the child (to take piped stdin/stdout).
@@ -415,6 +469,32 @@ impl Firecracker {
             }),
         )
         .map_err(|e| self.with_log(e))
+    }
+
+    /// Pauses the guest's vCPUs.
+    pub fn pause(&self) -> io::Result<()> {
+        self.api().pause()
+    }
+
+    /// Resumes a paused guest.
+    pub fn resume(&self) -> io::Result<()> {
+        self.api().resume()
+    }
+
+    /// Writes a diff snapshot of a paused guest: only pages dirtied since the
+    /// last snapshot (or boot) are non-zero in `mem_file`. Paths are
+    /// chroot-relative, e.g. `/snap/mem`.
+    pub fn snapshot_diff(&self, mem_file: &str, state_file: &str) -> io::Result<()> {
+        self.api().snapshot_diff(mem_file, state_file)
+    }
+
+    /// A handle on this Firecracker's API socket that borrows nothing, so
+    /// the memory checkpointer can hold it while the console bridge holds
+    /// `&mut Firecracker`.
+    pub fn api(&self) -> FcApi {
+        FcApi {
+            jail: self.jail.clone(),
+        }
     }
 
     /// Asks the guest to reboot (x86_64 only; Firecracker on aarch64 has no
@@ -467,6 +547,78 @@ impl Firecracker {
     }
 }
 
+/// Appends the tail of the jailed Firecracker's log to `e`.
+fn with_log(jail: &JailSpec, e: io::Error) -> io::Error {
+    let log = fs::read_to_string(jail.chroot_root().join(LOG_NAME)).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+    if tail.is_empty() {
+        e
+    } else {
+        // Keep the OS error kind (ENOSPC tells a full snapshot space apart).
+        io::Error::new(e.kind(), format!("{e}\nFirecracker log:\n{tail}"))
+    }
+}
+
+/// The pause/snapshot/resume calls of one jailed Firecracker.
+#[derive(Debug, Clone)]
+pub struct FcApi {
+    jail: JailSpec,
+}
+
+impl FcApi {
+    fn vm_state(&self, state: &str) -> io::Result<()> {
+        api_request(
+            &self.jail.api_socket(),
+            "PATCH",
+            "/vm",
+            &format!("{{\"state\":\"{state}\"}}"),
+        )
+        .map_err(|e| with_log(&self.jail, e))
+    }
+}
+
+impl SnapshotApi for FcApi {
+    fn pause(&self) -> io::Result<()> {
+        self.vm_state("Paused")
+    }
+
+    fn resume(&self) -> io::Result<()> {
+        self.vm_state("Resumed")
+    }
+
+    fn snapshot_diff(&self, mem: &str, state: &str) -> io::Result<()> {
+        let body = serde_json::json!({
+            "snapshot_type": "Diff",
+            "snapshot_path": state,
+            "mem_file_path": mem,
+        })
+        .to_string();
+        api_request_timeout(
+            &self.jail.api_socket(),
+            "PUT",
+            "/snapshot/create",
+            &body,
+            SNAPSHOT_TIMEOUT,
+        )
+        .map_err(|e| with_log(&self.jail, e))
+    }
+}
+
+impl SnapshotApi for Firecracker {
+    fn pause(&self) -> io::Result<()> {
+        Firecracker::pause(self)
+    }
+
+    fn resume(&self) -> io::Result<()> {
+        Firecracker::resume(self)
+    }
+
+    fn snapshot_diff(&self, mem: &str, state: &str) -> io::Result<()> {
+        Firecracker::snapshot_diff(self, mem, state)
+    }
+}
+
 impl Drop for Firecracker {
     fn drop(&mut self) {
         let _ = self.stop(Duration::from_secs(3));
@@ -496,7 +648,9 @@ mod tests {
             kernel: PathBuf::from("/run/x/work/vmlinux-aarch64"),
             rootfs: PathBuf::from("/run/x/work/rootfs.ext4"),
             sample_disk: Some(PathBuf::from("/run/x/work/data.ext4")),
+            scratch_disk: None,
             boot_args: boot,
+            track_dirty_pages: false,
             net: Some(NetIface {
                 tap: "fc-a1b2c3".into(),
                 mac: "3c:fd:fe:12:34:56".into(),
@@ -509,15 +663,15 @@ mod tests {
     }
 
     fn args(tz: Option<&str>, epoch: u64) -> String {
-        boot_args(tz, epoch, &gnet(crate::cli::NetChoice::Off), false)
+        boot_args(tz, epoch, &gnet(crate::cli::NetChoice::Off), false, false)
     }
 
     #[test]
     fn boot_args_quiet_only_when_asked() {
         let g = gnet(crate::cli::NetChoice::Off);
-        let quiet = boot_args(None, 1, &g, true);
+        let quiet = boot_args(None, 1, &g, true, false);
         assert!(quiet.starts_with(BOOT_LINE) && quiet.split(' ').any(|w| w == "quiet"));
-        let loud = boot_args(None, 1, &g, false);
+        let loud = boot_args(None, 1, &g, false, false);
         assert!(!loud.split(' ').any(|w| w == "quiet"), "{loud}");
     }
 
@@ -542,7 +696,7 @@ mod tests {
             (NetChoice::On, "192.168.5.2"),
             (NetChoice::Off, "172.16.33.1"),
         ] {
-            let a = boot_args(Some("Europe/Berlin"), 42, &gnet(choice), true);
+            let a = boot_args(Some("Europe/Berlin"), 42, &gnet(choice), true, false);
             assert!(a.contains(" net.addr=172.16.33.2/30"), "{a}");
             assert!(a.contains(" net.gw=172.16.33.1"), "{a}");
             assert!(a.contains(&format!(" net.dns={dns}")), "{a}");
@@ -613,6 +767,35 @@ mod tests {
     }
 
     #[test]
+    fn scratch_disk_is_a_third_writable_drive() {
+        let mut vm = sample_vm(args(None, 1));
+        vm.net = None;
+        assert!(
+            !vm.api_requests()
+                .iter()
+                .any(|(p, _)| p == "/drives/scratch")
+        );
+        vm.scratch_disk = Some(PathBuf::from("/run/x/work/scratch.img"));
+        let reqs = vm.api_requests();
+        let paths: Vec<&str> = reqs.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/machine-config",
+                "/boot-source",
+                "/drives/rootfs",
+                "/drives/data",
+                "/drives/scratch"
+            ]
+        );
+        let v: serde_json::Value = serde_json::from_str(&reqs[4].1).unwrap();
+        assert_eq!(v["drive_id"], "scratch");
+        assert_eq!(v["path_on_host"], "scratch.ext4");
+        assert_eq!(v["is_read_only"], false);
+        assert_eq!(v["is_root_device"], false);
+    }
+
+    #[test]
     fn http_helpers() {
         let r = format_put("/actions", "{}");
         assert!(r.starts_with("PUT /actions HTTP/1.1\r\n"));
@@ -621,6 +804,44 @@ mod tests {
         assert_eq!(parse_status_line("HTTP/1.1 204 No Content\r\n"), Some(204));
         assert_eq!(parse_status_line("HTTP/1.1 400 Bad Request"), Some(400));
         assert_eq!(parse_status_line("garbage"), None);
+    }
+
+    #[test]
+    fn api_requests_carry_dirty_tracking() {
+        let mut vm = sample_vm(args(None, 1));
+        let off = vm.api_requests();
+        assert!(
+            off[0].1.contains("\"track_dirty_pages\":false"),
+            "{}",
+            off[0].1
+        );
+        vm.track_dirty_pages = true;
+        let on = vm.api_requests();
+        assert!(
+            on[0].1.contains("\"track_dirty_pages\":true"),
+            "{}",
+            on[0].1
+        );
+    }
+
+    #[test]
+    fn format_request_patch_shape() {
+        let body = "{\"state\":\"Paused\"}";
+        let r = format_request("PATCH", "/vm", body);
+        assert!(r.starts_with("PATCH /vm HTTP/1.1\r\n"), "{r}");
+        assert!(r.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(r.ends_with(&format!("\r\n\r\n{body}")));
+        assert_eq!(format_put("/a", "{}"), format_request("PUT", "/a", "{}"));
+    }
+
+    #[test]
+    fn boot_args_freeze_on_panic() {
+        let g = gnet(crate::cli::NetChoice::Off);
+        let on = boot_args(None, 1, &g, false, true);
+        assert!(on.contains("panic=0") && !on.contains("panic=1"), "{on}");
+        let off = boot_args(None, 1, &g, false, false);
+        assert!(off.contains("panic=1") && !off.contains("panic=0"), "{off}");
+        assert!(off.starts_with(BOOT_LINE));
     }
 
     #[test]

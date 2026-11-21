@@ -112,6 +112,11 @@ pub fn note(msg: &str) -> String {
     format!("{}  {}", "│".dimmed(), msg.dimmed())
 }
 
+/// A rail line for a caution, yellow like a `Tone::Warn` header.
+pub fn warn(msg: &str) -> String {
+    format!("{}  {} {}", "│".dimmed(), "⚠".yellow(), msg.yellow())
+}
+
 pub fn error(msg: &str, hint: &str) -> String {
     let (first, rest) = split_first(msg);
     let mut out = format!("{}  {}", "■".red(), first.red());
@@ -150,6 +155,13 @@ mod tests {
     use crate::ui::Look;
     use console::strip_ansi_codes as s;
     use std::time::Duration;
+
+    #[test]
+    fn warn_is_a_yellow_rail_line() {
+        let w = warn("hello");
+        assert_eq!(s(&w), "│  ⚠ hello");
+        assert!(w.contains('\x1b'), "{w:?}");
+    }
 
     #[test]
     fn fmt_elapsed_rules() {

@@ -16,7 +16,7 @@
 
 #![cfg(target_os = "linux")]
 
-use fuuin::cli::NetChoice;
+use fuuin::cli::{MemoryCheck, NetChoice};
 use fuuin::sandbox::runner::console::ExitReason;
 use fuuin::sandbox::runner::{Console, RunOpts, install_stop_handlers, run_session, run_with};
 use std::fs::File;
@@ -138,6 +138,7 @@ fn boots_and_runs_sample() {
         mem_mib: 1024,
         disk_gib: 4,
         verbose: false,
+        memory_check: MemoryCheck::Off,
         evidence: None,
         cache_dir: None,
     };
@@ -264,6 +265,7 @@ fn sandbox_opts(sample: &Path, user: Option<&str>) -> RunOpts {
         mem_mib: 1024,
         disk_gib: 4,
         verbose: false,
+        memory_check: MemoryCheck::Off,
         evidence: None,
         cache_dir: None,
     }

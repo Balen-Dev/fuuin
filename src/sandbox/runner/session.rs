@@ -237,11 +237,58 @@ pub fn proc_has_id(id: &str) -> bool {
     proc_ids().iter().any(|p| p == id)
 }
 
+/// RAM kept back from the session budget when sizing the snapshot tmpfs.
+pub const SNAP_RESERVE_MIB: u64 = 512;
+/// Smallest snapshot tmpfs worth mounting.
+pub const MIN_SNAP_MIB: u64 = 64;
+
+/// Size of the memory check's snapshot tmpfs: the smaller of the guest's
+/// RAM and the session budget minus [`SNAP_RESERVE_MIB`]. `None` when that
+/// is under [`MIN_SNAP_MIB`].
+pub fn snap_cap_mib(budget_mib: u64, guest_mib: u64) -> Option<u64> {
+    budget_mib
+        .checked_sub(SNAP_RESERVE_MIB)
+        .map(|b| b.min(guest_mib))
+        .filter(|c| *c >= MIN_SNAP_MIB)
+}
+
+/// Creates `<root>/snap` and mounts a private tmpfs of `cap_mib` there,
+/// owned by `uid`/`gid` (the jailed Firecracker) with mode 0700, so
+/// snapshot files stay in RAM and cannot starve the session tmpfs.
+/// Returns the host path of the mount; the caller hands it to
+/// [`Session::track_mount`] so teardown unmounts it.
+pub fn mount_snap(root: &Path, cap_mib: u64, uid: u32, gid: u32) -> io::Result<PathBuf> {
+    let dir = root.join("snap");
+    // `create` (not recursive): a name already there, symlink included, is
+    // refused rather than mounted over.
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    run_quiet(
+        Command::new("mount")
+            .args(["-t", "tmpfs", "-o"])
+            .arg(format!("mode=0700,uid={uid},gid={gid},size={cap_mib}m"))
+            .arg("tmpfs")
+            .arg(&dir),
+        "mount snapshot tmpfs",
+    )?;
+    Ok(dir)
+}
+
+/// `umount`, falling back to a lazy unmount when something holds it.
+fn unmount(dir: &Path, what: &str) -> io::Result<()> {
+    if run_quiet(Command::new("umount").arg(dir), what).is_err() {
+        run_quiet(Command::new("umount").arg("-l").arg(dir), what)?;
+    }
+    Ok(())
+}
+
 /// A mounted session tmpfs. Unmounted by [`Session::teardown`] or on drop.
 #[derive(Debug)]
 pub struct Session {
     id: String,
     dir: PathBuf,
+    size_mib: u64,
+    /// Mounts inside the session (the snapshot tmpfs), unmounted first.
+    inner_mounts: Vec<PathBuf>,
     mounted: bool,
     dir_exists: bool,
     /// Held from before the mount until teardown; proves the session live
@@ -266,6 +313,8 @@ impl Session {
         let mut s = Session {
             id,
             dir,
+            size_mib,
+            inner_mounts: Vec::new(),
             mounted: false,
             dir_exists: true,
             lock: Some(lock),
@@ -292,23 +341,30 @@ impl Session {
         &self.dir
     }
 
+    /// Size of the session tmpfs (the session budget), in MiB.
+    pub fn size_mib(&self) -> u64 {
+        self.size_mib
+    }
+
+    /// Records a mount inside the session directory so teardown unmounts
+    /// it before the session tmpfs.
+    pub fn track_mount(&mut self, dir: PathBuf) {
+        self.inner_mounts.push(dir);
+    }
+
     /// Unmounts the tmpfs and removes the directory, then releases and
     /// removes the lock file. On a failure the lock stays held until the
     /// `Session` is dropped. Safe to call repeatedly.
     pub fn teardown(&mut self) -> io::Result<()> {
+        // An inner mount that will not go is taken along by the session
+        // tmpfs's lazy unmount below (it detaches the whole subtree).
+        for inner in self.inner_mounts.drain(..).rev() {
+            let _ = unmount(&inner, "unmount snapshot tmpfs");
+        }
         if self.mounted {
-            let plain = run_quiet(
-                Command::new("umount").arg(&self.dir),
-                "unmount session tmpfs",
-            );
-            if plain.is_err() {
-                // Something still holds it open; detach it so RAM is freed
-                // as soon as the last user goes away.
-                run_quiet(
-                    Command::new("umount").arg("-l").arg(&self.dir),
-                    "unmount session tmpfs",
-                )?;
-            }
+            // Something may still hold it open; a lazy unmount then frees
+            // the RAM as soon as the last user goes away.
+            unmount(&self.dir, "unmount session tmpfs")?;
             self.mounted = false;
         }
         if self.dir_exists {

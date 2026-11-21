@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::{Duration, Instant};
 
-use crate::cli::NetChoice;
+use crate::cli::{MemoryCheck, NetChoice};
 use crate::doctor::{Platform, current_platform};
 use crate::sandbox::export::{self, VM_SESSIONS};
 use crate::sandbox::lima::{self, INSTANCE, LimaState};
@@ -168,6 +168,8 @@ pub struct SandboxRequest {
     pub disk: Option<String>,
     /// Show the full boot log instead of a spinner.
     pub verbose: bool,
+    /// `None` when `--memory-check` was not given; the runner then uses off.
+    pub memory_check: Option<MemoryCheck>,
 }
 
 /// The questions a sandbox run may need answered. The classic front asks
@@ -408,6 +410,7 @@ fn runner_args(
         mem_mib: res.mem_mib,
         disk_gib: res.disk_gib,
         verbose: req.verbose,
+        memory_check: req.memory_check.unwrap_or(MemoryCheck::Off),
         rail: ui::is_rail(),
         evidence_dir: Some(evidence.dir),
         session_name: Some(evidence.name),
@@ -570,24 +573,50 @@ fn save_vm_evidence(name: &str) -> Option<PathBuf> {
 /// `sudo` flag that keeps the analyst's plain-output choice for the runner.
 const PRESERVE_ENV: &str = "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,XDG_CACHE_HOME";
 
+/// Why a `FUUIN_ASSET_DIR` the front cannot pass into the VM is refused.
+const ASSET_DIR_ERROR: &str =
+    "FUUIN_ASSET_DIR must be an absolute path of plain characters (letters, digits, . _ / -)";
+
+/// Whether `dir` can be placed on the remote shell's command line as is:
+/// absolute, and only `[A-Za-z0-9._/-]`.
+fn plain_asset_dir(dir: &str) -> bool {
+    dir.starts_with('/')
+        && dir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
 /// Start of the runner command inside the Lima VM. The ssh session does not
 /// carry the Mac's environment, so the plain-output variables that are set
-/// here are re-set with `env` (fixed values only) before `sudo` keeps them.
-fn vm_runner_prefix(no_color: bool, plain: Option<&str>) -> Vec<String> {
-    let mut env = Vec::new();
+/// here are re-set with `env` (fixed values only), and the Mac's
+/// `FUUIN_ASSET_DIR` is passed on when it is a plain absolute path, before
+/// `sudo` keeps them. Any other `FUUIN_ASSET_DIR` is an error: the command
+/// line is interpreted by a remote shell.
+fn vm_runner_prefix(
+    no_color: bool,
+    plain: Option<&str>,
+    asset_dir: Option<&str>,
+) -> Result<Vec<String>, &'static str> {
+    let mut env: Vec<String> = Vec::new();
     if no_color {
-        env.push("NO_COLOR=1");
+        env.push("NO_COLOR=1".into());
     }
     if plain == Some("1") {
-        env.push("FUUIN_PLAIN=1");
+        env.push("FUUIN_PLAIN=1".into());
+    }
+    if let Some(dir) = asset_dir {
+        if !plain_asset_dir(dir) {
+            return Err(ASSET_DIR_ERROR);
+        }
+        env.push(format!("FUUIN_ASSET_DIR={dir}"));
     }
     let mut v: Vec<String> = Vec::new();
     if !env.is_empty() {
         v.push("env".into());
-        v.extend(env.iter().map(|e| e.to_string()));
+        v.extend(env);
     }
     v.extend(["sudo".to_string(), PRESERVE_ENV.to_string()]);
-    v
+    Ok(v)
 }
 
 /// Writes stdin into the file named by `$1`; the path is an argument, never
@@ -646,6 +675,18 @@ fn phase<T>(label: &str, what_to_do: &str, f: impl FnOnce() -> io::Result<T>) ->
 }
 
 fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<SandboxOutcome, ()> {
+    let asset_dir = std::env::var_os("FUUIN_ASSET_DIR").map(|d| d.to_string_lossy().into_owned());
+    let prefix = vm_runner_prefix(
+        std::env::var_os("NO_COLOR").is_some(),
+        std::env::var("FUUIN_PLAIN").ok().as_deref(),
+        asset_dir.as_deref(),
+    )
+    .map_err(|e| {
+        error_panel(
+            e,
+            "Unset FUUIN_ASSET_DIR, or set it to the artifacts directory's path inside the Linux VM.",
+        )
+    })?;
     let sample = prepare_sample(req)?;
     if sample.to_string_lossy().contains(':') {
         error_panel(
@@ -769,10 +810,6 @@ fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
             owner: None,
         },
         None,
-    );
-    let prefix = vm_runner_prefix(
-        std::env::var_os("NO_COLOR").is_some(),
-        std::env::var("FUUIN_PLAIN").ok().as_deref(),
     );
     let mut argv: Vec<&str> = prefix.iter().map(String::as_str).collect();
     argv.extend([VM_RUNNER, "__run-sandbox"]);
@@ -1108,19 +1145,64 @@ mod tests {
 
     #[test]
     fn vm_runner_prefix_forwards_plain_choice() {
-        assert_eq!(vm_runner_prefix(false, None), ["sudo", PRESERVE_ENV]);
         assert_eq!(
-            vm_runner_prefix(true, Some("1")),
+            vm_runner_prefix(false, None, None).unwrap(),
+            ["sudo", PRESERVE_ENV]
+        );
+        assert_eq!(
+            vm_runner_prefix(true, Some("1"), None).unwrap(),
             ["env", "NO_COLOR=1", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("$(evil)")),
+            vm_runner_prefix(true, Some("$(evil)"), None).unwrap(),
             ["env", "NO_COLOR=1", "sudo", PRESERVE_ENV]
         );
         assert_eq!(
-            vm_runner_prefix(false, Some("1")),
+            vm_runner_prefix(false, Some("1"), None).unwrap(),
             ["env", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
         );
+    }
+
+    #[test]
+    fn vm_runner_prefix_forwards_a_plain_asset_dir() {
+        assert_eq!(
+            vm_runner_prefix(false, None, Some("/home/u.guest/guest-assets_1")).unwrap(),
+            [
+                "env",
+                "FUUIN_ASSET_DIR=/home/u.guest/guest-assets_1",
+                "sudo",
+                PRESERVE_ENV
+            ]
+        );
+        assert_eq!(
+            vm_runner_prefix(true, Some("1"), Some("/a")).unwrap(),
+            [
+                "env",
+                "NO_COLOR=1",
+                "FUUIN_PLAIN=1",
+                "FUUIN_ASSET_DIR=/a",
+                "sudo",
+                PRESERVE_ENV
+            ]
+        );
+    }
+
+    #[test]
+    fn vm_runner_prefix_rejects_unsafe_asset_dirs() {
+        for bad in [
+            "/tmp/a b",
+            "$(x)",
+            "/tmp/$(x)",
+            "relative/dir",
+            "",
+            "/tmp/`x`",
+            "/tmp/a;b",
+            "/tmp/'a'",
+            "/tmp/a\nb",
+        ] {
+            let e = vm_runner_prefix(false, None, Some(bad)).unwrap_err();
+            assert_eq!(e, ASSET_DIR_ERROR, "{bad:?}");
+        }
     }
 
     #[test]
@@ -1269,6 +1351,7 @@ mod tests {
             mem: None,
             disk: None,
             verbose: true,
+            memory_check: Some(crate::cli::MemoryCheck::Every(5)),
         };
         let res = default_resources(4, 8 * GIB);
         let args = runner_args(
@@ -1298,6 +1381,7 @@ mod tests {
         );
         assert_eq!(back.owner, None);
         assert_eq!(back.cache_dir, None);
+        assert_eq!(back.memory_check, crate::cli::MemoryCheck::Every(5));
     }
 
     /// Records which questions were asked, in order.
@@ -1333,6 +1417,7 @@ mod tests {
             mem: None,
             disk: None,
             verbose: false,
+            memory_check: None,
         }
     }
 

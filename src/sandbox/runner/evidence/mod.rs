@@ -9,6 +9,7 @@
 
 pub mod dns;
 pub mod fsdiff;
+pub mod memory;
 pub mod meta;
 pub mod pcap;
 pub mod transcript;
@@ -136,13 +137,20 @@ impl Evidence {
 
     /// Writes `meta.json` atomically: `meta.json.tmp`, then rename.
     pub fn write_meta(&self, m: &Meta) -> io::Result<()> {
-        let tmp = "meta.json.tmp";
-        let mut f = self.create_file(tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(m).map_err(io::Error::other)?)?;
-        f.write_all(b"\n")?;
+        let mut body = serde_json::to_vec_pretty(m).map_err(io::Error::other)?;
+        body.push(b'\n');
+        self.write_atomic("meta.json", &body)
+    }
+
+    /// Writes `name` atomically: `<name>.tmp` (0600, as the owner), then
+    /// rename, so a crash leaves the previous version whole.
+    pub fn write_atomic(&self, name: &str, body: &[u8]) -> io::Result<()> {
+        let tmp = format!("{name}.tmp");
+        let mut f = self.create_file(&tmp)?;
+        f.write_all(body)?;
         f.sync_all()?;
         let _as = AsOwner::enter(self.owner)?;
-        fs::rename(self.dir.join(tmp), self.dir.join("meta.json"))
+        fs::rename(self.dir.join(&tmp), self.dir.join(name))
     }
 
     /// Size in bytes of each regular file in the folder, by name.

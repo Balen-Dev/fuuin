@@ -14,12 +14,13 @@ pub mod console;
 pub mod disk;
 pub mod evidence;
 pub mod firecracker;
+pub mod ksyms;
 pub mod net;
 pub mod rootfs;
 pub mod session;
 pub mod sweep;
 
-use crate::cli::NetChoice;
+use crate::cli::{MemoryCheck, NetChoice};
 use crate::persona;
 use crate::ui::{Phase, error_panel, note};
 use clap::Parser;
@@ -55,6 +56,8 @@ pub struct RunOpts {
     pub disk_gib: u32,
     /// Full kernel boot log on the console instead of a spinner.
     pub verbose: bool,
+    /// Whether and when to compare guest kernel memory with its login state.
+    pub memory_check: MemoryCheck,
     /// Where to write the session's evidence folder; `None` writes none.
     pub evidence: Option<evidence::EvidenceSpec>,
     /// Guest-image cache; `None` uses [`assets::default_cache_dir`].
@@ -76,6 +79,7 @@ pub struct RunnerArgs {
     pub mem_mib: u32,
     pub disk_gib: u32,
     pub verbose: bool,
+    pub memory_check: MemoryCheck,
     pub rail: bool,
     pub evidence_dir: Option<PathBuf>,
     pub session_name: Option<String>,
@@ -117,6 +121,7 @@ impl RunnerArgs {
             mem_mib: r.mem,
             disk_gib: r.disk,
             verbose: r.verbose,
+            memory_check: r.memory_check,
             rail: r.rail,
             evidence_dir: r.evidence_dir,
             session_name: r.session_name,
@@ -159,6 +164,9 @@ impl RunnerArgs {
         if self.verbose {
             a.push("--verbose".to_string());
         }
+        if self.memory_check != MemoryCheck::Off {
+            a.extend(["--memory-check".to_string(), self.memory_check.to_string()]);
+        }
         if self.rail {
             a.push("--rail".to_string());
         }
@@ -192,6 +200,7 @@ impl RunnerArgs {
             mem_mib: self.mem_mib,
             disk_gib: self.disk_gib,
             verbose: self.verbose,
+            memory_check: self.memory_check,
             evidence: match (&self.evidence_dir, &self.session_name) {
                 (Some(dir), Some(name)) => Some(evidence::EvidenceSpec {
                     dir: dir.clone(),
@@ -228,6 +237,8 @@ struct RawRunnerArgs {
     disk: u32,
     #[arg(long)]
     verbose: bool,
+    #[arg(long, value_name = "MODE", value_parser = clap::value_parser!(MemoryCheck), default_value = "off")]
+    memory_check: MemoryCheck,
     #[arg(long)]
     rail: bool,
     #[arg(long, value_name = "PATH")]
@@ -359,6 +370,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
         Console::Inherit,
         stop,
         front_alerts,
+        None,
     ))
 }
 
@@ -441,7 +453,16 @@ pub fn run_session_meta(
     console: Console,
     stop: &AtomicBool,
 ) -> Result<(ExitReason, Option<EndMeta>), ()> {
-    session_main(opts, None, console, stop, false)
+    session_main(opts, None, console, stop, false, None)
+}
+
+/// A writable scratch drive for the guest (`/dev/vdc`): a zero-filled
+/// image of `size` bytes in the session tmpfs. After Firecracker stopped,
+/// and before the session tmpfs goes, its bytes are read into `contents`.
+#[derive(Debug, Default)]
+pub(crate) struct Scratch {
+    pub size: u64,
+    pub contents: Option<Vec<u8>>,
 }
 
 /// Runs `f` inside a progress phase; on error shows `what_to_do`.
@@ -488,12 +509,15 @@ fn pick_name(
 /// `password` is the one read from `--password-file`; `None` falls back to
 /// `FUUIN_ROOT_PASSWORD` (the library and test entry points).
 /// `front_alerts`: the front shows the unexpected-end alert, not the runner.
+/// `scratch`: attach a writable scratch drive and read it back after the VM
+/// stopped (`__kernel-symbols`).
 fn session_main(
     mut opts: RunOpts,
     password: Option<String>,
     console: Console,
     stop: &AtomicBool,
     front_alerts: bool,
+    scratch: Option<&mut Scratch>,
 ) -> Result<(ExitReason, Option<EndMeta>), ()> {
     // Leftovers of crashed sessions first; only ids proven dead (no held
     // lock, no process) are touched, so a session running in another
@@ -575,6 +599,12 @@ fn session_main(
         .and_then(|e| e.owner);
     let dl = assets::downloader_from_env(cache_owner);
     let legacy = Path::new(assets::SYSTEM_CACHE_DIR);
+    // The kernel symbol map is fetched for a memory check once it is pinned;
+    // best effort: a failure is a note and the check runs without it.
+    let need_symbols = assets::symbols_wanted(
+        opts.memory_check,
+        assets::manifest_for(std::env::consts::ARCH).and_then(|m| m.symbols.as_ref()),
+    );
     let assets = step(
         "Preparing guest image",
         "Check network access to the release, or set FUUIN_ASSET_DIR.",
@@ -582,6 +612,7 @@ fn session_main(
             assets::ensure_assets(
                 std::env::consts::ARCH,
                 opts.lived_in,
+                need_symbols,
                 &cache_dir,
                 Some(legacy).filter(|l| *l != cache_dir),
                 cache_owner,
@@ -671,6 +702,7 @@ fn session_main(
                             cpus: opts.cpus,
                             mem_mib: opts.mem_mib,
                             disk_gib: opts.disk_gib,
+                            memory_check: opts.memory_check.to_string(),
                         },
                         end: None,
                         files: Default::default(),
@@ -690,10 +722,10 @@ fn session_main(
         }
     };
 
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = assets.symbols_note.iter().cloned().collect();
     let result = boot_and_attach(
         &opts,
-        &sess,
+        &mut sess,
         &assets,
         &password,
         &user,
@@ -702,6 +734,7 @@ fn session_main(
         stop,
         evidence.as_ref().map(|(ev, _)| ev),
         &mut notes,
+        scratch,
     );
     drop(password);
 
@@ -724,7 +757,7 @@ fn session_main(
         m.files = ev
             .file_sizes()
             .into_iter()
-            .filter(|(n, _)| n != "meta.json" && n != "meta.json.tmp")
+            .filter(|(n, _)| n != "meta.json" && !n.ends_with(".tmp"))
             .map(|(n, bytes)| {
                 let format = evidence::meta::format_of(&n).to_string();
                 let accuracy = (n == evidence::fsdiff::FILE_NAME)
@@ -767,7 +800,7 @@ fn session_main(
 #[allow(clippy::too_many_arguments)]
 fn boot_and_attach(
     opts: &RunOpts,
-    sess: &Session,
+    sess: &mut Session,
     assets: &assets::Assets,
     password: &str,
     user: &str,
@@ -776,6 +809,7 @@ fn boot_and_attach(
     stop: &AtomicBool,
     evidence: Option<&evidence::Evidence>,
     notes: &mut Vec<String>,
+    scratch: Option<&mut Scratch>,
 ) -> Result<(ExitReason, Option<ExitStatus>, Option<String>), ()> {
     let work = sess.dir().join("work");
     let kernel = work.join("vmlinux");
@@ -840,6 +874,19 @@ fn boot_and_attach(
         "Check that e2fsprogs (mkfs.ext4) is installed on the Linux host.",
         || disk::build_sample_disk(&opts.sample, &data_img),
     )?;
+    // Zero-filled (sparse) in the session tmpfs, so it goes with the session.
+    let scratch_img = match scratch.as_deref() {
+        None => None,
+        Some(sc) => Some(step(
+            "Creating scratch disk",
+            "Check free RAM in the Linux VM.",
+            || {
+                let p = work.join("scratch.img");
+                fs::File::create(&p)?.set_len(sc.size)?;
+                Ok(p)
+            },
+        )?),
+    };
     // Declared before Firecracker, so on an early return Firecracker is
     // dropped (stopped) first and the tap and rules go after it.
     let mut netdev = step(
@@ -863,6 +910,88 @@ fn boot_and_attach(
         }
     });
 
+    let jail = JailSpec {
+        id: sess.id().to_string(),
+        chroot_base: sess.dir().join("jail"),
+        uid: firecracker::JAIL_UID,
+        gid: firecracker::JAIL_GID,
+        jailer_bin: PathBuf::from(JAILER_BIN),
+        firecracker_bin: PathBuf::from(FIRECRACKER_BIN),
+    };
+    // The memory check needs an evidence folder for memory.json and its
+    // own capped tmpfs inside the jail for the snapshot files. Mounted
+    // before the jailer starts, so it is in the jail's mount namespace.
+    // A piped console has no bridge to see the login line, so there is no
+    // point at which the baseline could be taken after boot.
+    let snap = match (opts.memory_check, evidence) {
+        (MemoryCheck::Off, _) => None,
+        (_, None) => {
+            memory_skipped(
+                "there is no evidence folder to write memory.json into",
+                opts.memory_check,
+                None,
+                notes,
+            );
+            None
+        }
+        (_, Some(ev)) if matches!(console, Console::Piped(_)) => {
+            memory_skipped(
+                "memory check is not supported on a piped console",
+                opts.memory_check,
+                Some(ev),
+                notes,
+            );
+            None
+        }
+        (_, Some(ev)) => match session::snap_cap_mib(sess.size_mib(), u64::from(opts.mem_mib)) {
+            None => {
+                memory_skipped(
+                    "not enough session memory for snapshots",
+                    opts.memory_check,
+                    Some(ev),
+                    notes,
+                );
+                None
+            }
+            Some(cap) => {
+                let root = jail.chroot_root();
+                let mounted = fs::create_dir_all(&root)
+                    .and_then(|()| session::mount_snap(&root, cap, jail.uid, jail.gid));
+                match mounted {
+                    Ok(dir) => {
+                        sess.track_mount(dir.clone());
+                        Some((dir, cap))
+                    }
+                    Err(e) => {
+                        memory_skipped(
+                            &format!("could not mount the snapshot space: {e}"),
+                            opts.memory_check,
+                            Some(ev),
+                            notes,
+                        );
+                        None
+                    }
+                }
+            }
+        },
+    };
+    // The Image is read now, before the jailed Firecracker (which owns the
+    // hard link to it) runs: the baseline never depends on what the jail
+    // could have touched. It is the session copy, verified after copying.
+    let snap = snap.and_then(|(dir, cap)| match fs::read(&kernel) {
+        Ok(image) => Some((dir, cap, image)),
+        Err(e) => {
+            memory_skipped(
+                &format!("could not read the kernel image: {e}"),
+                opts.memory_check,
+                evidence,
+                notes,
+            );
+            None
+        }
+    });
+    let memory_on = snap.is_some();
+
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -873,24 +1002,19 @@ fn boot_and_attach(
         kernel,
         rootfs: rootfs_img,
         sample_disk: Some(data_img),
+        scratch_disk: scratch_img.clone(),
         boot_args: firecracker::boot_args(
             firecracker::host_timezone().as_deref(),
             epoch,
             netdev.guest(),
             !opts.verbose,
+            memory_on,
         ),
+        track_dirty_pages: memory_on,
         net: Some(firecracker::NetIface {
             tap: netdev.tap().to_string(),
             mac: netdev.mac().to_string(),
         }),
-    };
-    let jail = JailSpec {
-        id: sess.id().to_string(),
-        chroot_base: sess.dir().join("jail"),
-        uid: firecracker::JAIL_UID,
-        gid: firecracker::JAIL_GID,
-        jailer_bin: PathBuf::from(JAILER_BIN),
-        firecracker_bin: PathBuf::from(FIRECRACKER_BIN),
     };
     let mut fc = step(
         "Starting MicroVM",
@@ -901,6 +1025,27 @@ fn boot_and_attach(
             Ok(fc)
         },
     )?;
+
+    // The checkpointer holds its own API handle, so the console bridge can
+    // hold `&mut fc` meanwhile.
+    let fc_api = fc.api();
+    let mut memory = match (snap, evidence) {
+        (Some((dir, cap, image)), Some(_)) => Some(start_memory_check(
+            opts, assets, image, &work, &fc_api, dir, cap, notes,
+        )),
+        _ => None,
+    };
+    // The login, interval and shutdown checkpoints run from the console
+    // bridge; the hooks hold the checkpointer until the bridge returns.
+    let mut hooks = match (memory.as_mut(), evidence) {
+        (Some(cp), Some(ev)) => Some(evidence::memory::checkpoint::MemoryHooks::new(
+            cp,
+            ev,
+            evidence::memory::checkpoint::MemoryHooks::interval_of(opts.memory_check),
+            crate::ui::look(),
+        )),
+        _ => None,
+    };
 
     // A transcript that cannot be opened is noted, not fatal: the rest of
     // the evidence is still worth having.
@@ -913,9 +1058,14 @@ fn boot_and_attach(
     });
     let attached = match console {
         Console::Piped(hand) => {
+            // No memory check here (skipped above): no bridge sees the
+            // login line, so there would be no baseline after boot.
             let c = fc.child_mut();
             if let (Some(i), Some(o)) = (c.stdin.take(), c.stdout.take()) {
                 hand(i, o);
+            } else {
+                // Nothing drives the guest: do not wait on it unbounded.
+                stop.store(true, Ordering::SeqCst);
             }
             Ok(wait_for_exit(&mut fc, stop))
         }
@@ -928,6 +1078,7 @@ fn boot_and_attach(
             transcript
                 .as_mut()
                 .map(|t| t as &mut dyn console::ConsoleSink),
+            hooks.as_mut().map(|h| h as &mut dyn console::ConsoleHooks),
         ),
         Console::Bridged { input, output } => attach(
             &mut fc,
@@ -938,8 +1089,11 @@ fn boot_and_attach(
             transcript
                 .as_mut()
                 .map(|t| t as &mut dyn console::ConsoleSink),
+            hooks.as_mut().map(|h| h as &mut dyn console::ConsoleHooks),
         ),
     };
+    let hooked = hooks.map(|h| h.finish()).unwrap_or_default();
+    notes.extend(hooked.notes);
     // Lines whose echo came without a trailing newline (a `poweroff` the
     // guest acted on at once) are settled now, before the last command is
     // read.
@@ -956,11 +1110,48 @@ fn boot_and_attach(
     let last_command = transcript.as_ref().and_then(|t| t.last_command());
     // Firecracker's own status if it exited by itself (before `stop`).
     let fc_status = fc.try_wait().ok().flatten();
+    // The final memory checkpoint, on the paused guest, while Firecracker
+    // is alive; its line is shown after `Stopping MicroVM`.
+    // After a `shutdown` checkpoint the final check is done; a guest that
+    // then went down needs no other (and says nothing more), one still
+    // running gets the detach checkpoint anyway. The pause can take a
+    // while: a spinner shows meanwhile, the line follows `Stopping MicroVM`.
+    let memory_line = memory.as_mut().and_then(|cp| {
+        let look = crate::ui::look();
+        if fc_status.is_none() {
+            let spinner = Phase::start("Memory check");
+            let e = cp.final_checkpoint(crate::clock::now_secs());
+            drop(spinner);
+            report_resume_failure(cp, notes);
+            Some(evidence::memory::checkpoint::rail_line(&e, look))
+        } else if hooked.shutdown_checked {
+            None
+        } else {
+            Some(evidence::memory::checkpoint::skipped_line(
+                "the guest shut down before the final check",
+                look,
+            ))
+        }
+    });
+    if let (Some(cp), Some(ev)) = (memory.as_ref(), evidence) {
+        write_memory_json(cp, ev, notes);
+    }
+    drop(memory);
     let stopped = step(
         "Stopping MicroVM",
         "Kill the leftover firecracker process by hand.",
         || fc.stop(Duration::from_secs(3)),
     );
+    if let Some(line) = memory_line {
+        println!("{line}");
+    }
+    // Read only from a VM that is known to be gone: the bytes are final.
+    if let (Some(sc), Some(img), Ok(())) = (scratch, &scratch_img, &stopped) {
+        match fs::read(img) {
+            Ok(bytes) => sc.contents = Some(bytes),
+            Err(e) => note(format!("could not read the scratch disk: {e}")),
+        }
+    }
     if let (Some(ev), Some(cap)) = (evidence, capture.take()) {
         finish_capture(ev, cap, &netdev.guest().addr, notes);
     }
@@ -990,6 +1181,118 @@ fn boot_and_attach(
             );
             Err(())
         }
+    }
+}
+
+/// A memory check that cannot run at all: a yellow line, a note, and (with
+/// an evidence folder) a `memory.json` that says why.
+fn memory_skipped(
+    reason: &str,
+    mode: MemoryCheck,
+    ev: Option<&evidence::Evidence>,
+    notes: &mut Vec<String>,
+) {
+    println!(
+        "{}",
+        evidence::memory::checkpoint::skipped_line(reason, crate::ui::look())
+    );
+    notes.push(format!("memory check skipped: {reason}"));
+    if let Some(ev) = ev
+        && let Err(e) = evidence::memory::checkpoint::MemoryJson::skipped(mode, reason).write(ev)
+    {
+        let n = format!("could not write memory.json: {e}");
+        note(&n);
+        notes.push(n);
+    }
+}
+
+/// Note recorded when the memory check runs without a kernel symbol map.
+const NO_SYMBOLS_NOTE: &str = "kernel symbol map unavailable: findings carry addresses only";
+
+/// The console form of [`NO_SYMBOLS_NOTE`]: with the fetch or verify
+/// failure (`Assets::symbols_note` without its
+/// [`assets::SYMBOLS_FETCH_FAILED`] prefix, sanitized) when there was one;
+/// the plain note when no map was wanted or pinned.
+fn no_symbols_console_note(reason: Option<&str>) -> String {
+    match reason {
+        Some(r) => format!(
+            "kernel symbol map unavailable ({}): findings carry addresses only",
+            crate::ui::report::sanitize(r.strip_prefix(assets::SYMBOLS_FETCH_FAILED).unwrap_or(r))
+        ),
+        None => NO_SYMBOLS_NOTE.to_string(),
+    }
+}
+
+/// Builds the checkpointer from the kernel Image bytes and the symbol map,
+/// if the cache has a pinned one that verifies; a missing map is a note.
+#[allow(clippy::too_many_arguments)]
+fn start_memory_check<'a>(
+    opts: &RunOpts,
+    assets: &assets::Assets,
+    image: Vec<u8>,
+    work: &Path,
+    api: &'a firecracker::FcApi,
+    snap_dir: PathBuf,
+    cap_mib: u64,
+    notes: &mut Vec<String>,
+) -> evidence::memory::checkpoint::Checkpointer<'a> {
+    use evidence::memory::{checkpoint::Checkpointer, symbols};
+    let map = match (&assets.symbols, assets.symbols_sha256) {
+        (Some(src), Some(sha256)) => {
+            let dst = work.join("kernel-symbols.txt");
+            let loaded = assets::copy_out(src, &dst, assets.owner)
+                .and_then(|()| assets::verify_file(&dst, sha256))
+                .and_then(|()| symbols::load(&dst));
+            let name = src.file_name().map(|n| n.to_string_lossy().into_owned());
+            loaded
+                .ok()
+                .map(|m| (m, format!("{} sha256={sha256}", name.unwrap_or_default())))
+        }
+        _ => None,
+    };
+    if map.is_none() {
+        note(no_symbols_console_note(assets.symbols_note.as_deref()));
+        notes.push(NO_SYMBOLS_NOTE.to_string());
+    }
+    let (map, label) = map.map_or((None, None), |(m, l)| (Some(m), Some(l)));
+    let mut cp = Checkpointer::new(
+        api,
+        snap_dir,
+        cap_mib << 20,
+        u64::from(opts.mem_mib) << 20,
+        image,
+        map,
+        opts.memory_check,
+    );
+    cp.set_symbols(label);
+    cp
+}
+
+/// A guest left paused by a checkpoint (resume failed twice): a red panel
+/// and a `meta.json` note. The console hooks report it the same way
+/// (`MemoryHooks`).
+fn report_resume_failure(
+    cp: &mut evidence::memory::checkpoint::Checkpointer<'_>,
+    notes: &mut Vec<String>,
+) {
+    if let Some(err) = cp.take_resume_error() {
+        let msg =
+            evidence::memory::checkpoint::resume_failed_message(&crate::ui::report::sanitize(&err));
+        error_panel(&msg, evidence::memory::checkpoint::RESUME_HINT);
+        notes.push(msg);
+    }
+}
+
+/// Rewrites `memory.json`; a failure is a note, never the end of the session.
+fn write_memory_json(
+    cp: &evidence::memory::checkpoint::Checkpointer<'_>,
+    ev: &evidence::Evidence,
+    notes: &mut Vec<String>,
+) {
+    if let Err(e) = cp.log().write(ev) {
+        let n = format!("could not write memory.json: {e}");
+        note(&n);
+        notes.push(n);
     }
 }
 
@@ -1122,6 +1425,7 @@ fn attach(
     stop: &AtomicBool,
     verbose: bool,
     sink: Option<&mut dyn console::ConsoleSink>,
+    hooks: Option<&mut dyn console::ConsoleHooks>,
 ) -> io::Result<ExitReason> {
     let boot = if verbose {
         note(ATTACH_HINT);
@@ -1134,7 +1438,7 @@ fn attach(
             std::time::Instant::now(),
         ))
     };
-    let reason = console::bridge(fc, input, output, stop, boot, sink);
+    let reason = console::bridge(fc, input, output, stop, boot, sink, hooks);
     // The terminal is back in cooked mode; start on a clean line.
     println!();
     if let Ok(r) = &reason {
@@ -1164,6 +1468,28 @@ fn wait_for_exit(fc: &mut Firecracker, stop: &AtomicBool) -> ExitReason {
 mod tests {
     use super::*;
 
+    #[test]
+    fn no_symbols_console_note_carries_the_sanitized_reason() {
+        assert_eq!(no_symbols_console_note(None), NO_SYMBOLS_NOTE);
+        assert_eq!(
+            no_symbols_console_note(Some(
+                "kernel symbol map could not be fetched: download failed"
+            )),
+            "kernel symbol map unavailable (download failed): findings carry addresses only"
+        );
+        // The prefix assets.rs actually writes is the one removed.
+        let stored = format!("{}checksum mismatch", assets::SYMBOLS_FETCH_FAILED);
+        assert_eq!(
+            no_symbols_console_note(Some(&stored)),
+            "kernel symbol map unavailable (checksum mismatch): findings carry addresses only"
+        );
+        let n = no_symbols_console_note(Some("bad\x1b[2J\u{202E}name"));
+        assert_eq!(
+            n,
+            "kernel symbol map unavailable (bad\u{FFFD}[2J\u{FFFD}name): findings carry addresses only"
+        );
+    }
+
     fn full() -> RunnerArgs {
         RunnerArgs {
             sample: PathBuf::from("/dev/shm/fuuin-stage-ab12/hello elf"),
@@ -1176,6 +1502,7 @@ mod tests {
             mem_mib: 4096,
             disk_gib: 16,
             verbose: true,
+            memory_check: crate::cli::MemoryCheck::Off,
             rail: true,
             evidence_dir: Some(PathBuf::from("/var/lib/fuuin/sessions")),
             session_name: Some("fuuin_hello_2026-11-21_10-00-00".into()),
@@ -1243,6 +1570,34 @@ mod tests {
             ..full()
         };
         assert!(!m.to_args().iter().any(|s| s == "--rail"));
+    }
+
+    #[test]
+    fn runner_args_round_trip_memory_check() {
+        use crate::cli::MemoryCheck;
+        for mc in [
+            MemoryCheck::Off,
+            MemoryCheck::End,
+            MemoryCheck::Every(5),
+            MemoryCheck::Every(120),
+        ] {
+            let a = RunnerArgs {
+                memory_check: mc,
+                ..full()
+            };
+            let args = a.to_args();
+            assert_eq!(
+                args.iter().any(|s| s == "--memory-check"),
+                mc != MemoryCheck::Off,
+                "{args:?}"
+            );
+            let back = RunnerArgs::parse(&args).unwrap();
+            assert_eq!(back, a);
+            assert_eq!(back.opts().memory_check, mc);
+        }
+        let mut args = full().to_args();
+        args.extend(["--memory-check".to_string(), "every=0".to_string()]);
+        assert!(RunnerArgs::parse(&args).is_err());
     }
 
     #[test]

@@ -48,6 +48,56 @@ pub trait ConsoleSink {
     /// Bytes forwarded to the guest (detach presses never are).
     fn input(&mut self, typed: &[u8]);
     fn event(&mut self, ev: ConsoleEvent);
+    /// Whether the line typed so far is a command that powers off or
+    /// restarts the guest (checked before its Enter is forwarded).
+    fn line_pending_shutdown(&self) -> bool {
+        false
+    }
+}
+
+/// Runner actions at points of the console session: when the guest
+/// reaches its login line, every [`ConsoleHooks::interval`], and just
+/// before a typed shutdown command's Enter reaches the guest.
+///
+/// Each hook returns bytes the bridge writes to the host terminal as they
+/// are (runner text, not guest output: `\r\n` line ends, never filtered,
+/// never reported to the [`ConsoleSink`]); empty for nothing. Hooks run on
+/// the bridge's thread, so the console waits while one runs.
+pub trait ConsoleHooks {
+    /// Time between [`ConsoleHooks::on_tick`] calls; `None` for no ticks.
+    fn interval(&self) -> Option<Duration> {
+        None
+    }
+    /// Once, when the guest reaches its login line: when the boot gate
+    /// opens, or without a boot screen when [`BOOT_MARKER`] is shown (or
+    /// the boot timeout passes without it).
+    fn on_login(&mut self) -> Vec<u8>;
+    /// When [`ConsoleHooks::interval`] has passed since the last tick,
+    /// shutdown hook or login.
+    fn on_tick(&mut self, now: Instant) -> Vec<u8>;
+    /// Before a typed shutdown command's Enter is forwarded; the Enter is
+    /// forwarded afterwards whatever this returns.
+    fn on_shutdown_command(&mut self) -> Vec<u8>;
+    /// Before any other typed Enter is forwarded (only when a sink checks
+    /// lines for shutdown commands).
+    fn on_enter(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+/// Hooks that do nothing.
+pub struct NoHooks;
+
+impl ConsoleHooks for NoHooks {
+    fn on_login(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn on_tick(&mut self, _now: Instant) -> Vec<u8> {
+        Vec::new()
+    }
+    fn on_shutdown_command(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// Why [`bridge`] returned.
@@ -647,7 +697,8 @@ fn write_all_host(fd: RawFd, mut buf: &[u8], give_up: impl Fn() -> bool) -> io::
 /// passes through [`EscapeFilter`]. With `boot`, the boot log is held back
 /// behind a spinner until the guest reaches its login line. With `sink`,
 /// what is shown, what is forwarded and the detach and `Ctrl-C` events are
-/// also reported to it.
+/// also reported to it. With `hooks`, they run at login, on their interval
+/// and before a shutdown command's Enter (see [`ConsoleHooks`]).
 pub fn bridge(
     fc: &mut Firecracker,
     host_in: BorrowedFd<'_>,
@@ -655,6 +706,7 @@ pub fn bridge(
     stop: &AtomicBool,
     boot: Option<BootScreen>,
     sink: Option<&mut dyn ConsoleSink>,
+    hooks: Option<&mut dyn ConsoleHooks>,
 ) -> io::Result<ExitReason> {
     let child = fc.child_mut();
     let (guest_in, guest_out) = match (child.stdin.take(), child.stdout.take()) {
@@ -670,7 +722,9 @@ pub fn bridge(
         guest_in: guest_in.as_fd().as_raw_fd(),
         guest_out: guest_out.as_fd().as_raw_fd(),
     };
-    shuttle_and_reset(fds, stop, boot, sink, || fc.try_wait().map(|s| s.is_some()))
+    shuttle_and_reset(fds, stop, boot, sink, hooks, || {
+        fc.try_wait().map(|s| s.is_some())
+    })
     // `_raw` restores the terminal here; the pipes close after it.
 }
 
@@ -681,9 +735,10 @@ fn shuttle_and_reset(
     stop: &AtomicBool,
     mut boot: Option<BootScreen>,
     sink: Option<&mut dyn ConsoleSink>,
+    hooks: Option<&mut dyn ConsoleHooks>,
     guest_gone: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<ExitReason> {
-    let reason = shuttle(fds, stop, boot.as_mut(), sink, guest_gone);
+    let reason = shuttle(fds, stop, boot.as_mut(), sink, hooks, guest_gone);
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut tail = match &boot {
         // Detached or interrupted mid-boot: drop the spinner line.
@@ -705,11 +760,141 @@ struct Fds {
     guest_out: RawFd,
 }
 
+/// Hook state for [`shuttle`]: when login fired, the last tick, and
+/// whether the host terminal's cursor is at the start of a line (hook
+/// lines go on a line of their own).
+struct HookState<'h> {
+    hooks: Option<&'h mut dyn ConsoleHooks>,
+    /// When login fired or the last tick or shutdown hook ran; `None`
+    /// until login.
+    last: Option<Instant>,
+    at_line_start: bool,
+    /// The Enter at the front of the guest queue was checked already.
+    enter_checked: bool,
+}
+
+impl HookState<'_> {
+    /// Notes what was written to the host terminal.
+    fn wrote(&mut self, bytes: &[u8]) {
+        if let Some(&b) = bytes.last() {
+            self.at_line_start = b == b'\n';
+        }
+    }
+
+    /// The bytes to write for a hook's output: on a line of its own.
+    fn framed(&mut self, out: Vec<u8>) -> Vec<u8> {
+        if out.is_empty() {
+            return out;
+        }
+        let mut framed = if self.at_line_start {
+            Vec::new()
+        } else {
+            b"\r\n".to_vec()
+        };
+        framed.extend(out);
+        self.wrote(&framed);
+        framed
+    }
+
+    /// Runs the login hook once, if `open`.
+    fn login(&mut self, open: bool) -> Vec<u8> {
+        if !open || self.last.is_some() {
+            return Vec::new();
+        }
+        let Some(h) = self.hooks.as_deref_mut() else {
+            return Vec::new();
+        };
+        let out = h.on_login();
+        self.last = Some(Instant::now());
+        self.framed(out)
+    }
+
+    /// Runs the tick hook if its interval has passed since login.
+    fn tick(&mut self, now: Instant) -> Vec<u8> {
+        if self.until_tick(now) != Some(Duration::ZERO) {
+            return Vec::new();
+        }
+        let Some(h) = self.hooks.as_deref_mut() else {
+            return Vec::new();
+        };
+        let out = h.on_tick(now);
+        self.last = Some(Instant::now());
+        self.framed(out)
+    }
+
+    /// Time left until the next tick is due; `None` if none is planned.
+    fn until_tick(&self, now: Instant) -> Option<Duration> {
+        let last = self.last?;
+        let every = self.hooks.as_deref()?.interval()?;
+        Some((last + every).saturating_duration_since(now))
+    }
+
+    /// Runs the shutdown hook if the sink says the line is one, else the
+    /// Enter hook.
+    fn shutdown(&mut self, sink: Option<&dyn ConsoleSink>) -> Vec<u8> {
+        let (Some(h), Some(s)) = (self.hooks.as_deref_mut(), sink) else {
+            return Vec::new();
+        };
+        if !s.line_pending_shutdown() {
+            let out = h.on_enter();
+            return self.framed(out);
+        }
+        let out = h.on_shutdown_command();
+        if self.last.is_some() {
+            self.last = Some(Instant::now());
+        }
+        self.framed(out)
+    }
+}
+
+/// Without a boot screen (`--verbose`) nothing is held back, but the
+/// login hook still waits for the guest's login line: this only watches
+/// the shown output for [`BOOT_MARKER`], across chunk boundaries. If the
+/// marker never comes, login counts as reached at [`BOOT_TIMEOUT`], as the
+/// boot screen gives up then, so a session always gets its baseline.
+struct LoginWatch {
+    tail: Vec<u8>,
+    seen: bool,
+    started: Instant,
+}
+
+impl LoginWatch {
+    fn new(now: Instant) -> LoginWatch {
+        LoginWatch {
+            tail: Vec::new(),
+            seen: false,
+            started: now,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.seen {
+            return;
+        }
+        self.tail.extend_from_slice(bytes);
+        if find(&self.tail, BOOT_MARKER).is_some() {
+            self.seen = true;
+            self.tail = Vec::new();
+            return;
+        }
+        // Keep only what could be the start of a marker split here.
+        let keep = BOOT_MARKER.len() - 1;
+        if self.tail.len() > keep {
+            self.tail.drain(..self.tail.len() - keep);
+        }
+    }
+
+    fn reached(&self, now: Instant) -> bool {
+        self.seen || now.duration_since(self.started) >= BOOT_TIMEOUT
+    }
+}
+
 fn shuttle(
     fds: Fds,
     stop: &AtomicBool,
     mut boot: Option<&mut BootScreen>,
     mut sink: Option<&mut dyn ConsoleSink>,
+    hooks: Option<&mut dyn ConsoleHooks>,
     mut guest_gone: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<ExitReason> {
     let mut detach = DetachDetector::new(DETACH_WINDOW);
@@ -718,6 +903,14 @@ fn shuttle(
     let mut shown: Vec<u8> = Vec::with_capacity(8192);
     let mut buf = [0u8; 4096];
     let mut host_open = true;
+    let mut hk = HookState {
+        hooks,
+        last: None,
+        at_line_start: true,
+        enter_checked: false,
+    };
+    let give_up = || stop.load(Ordering::SeqCst);
+    let mut watch = LoginWatch::new(Instant::now());
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -739,11 +932,19 @@ fn shuttle(
                 b.tick(now)
             };
             write_all_host(fds.host_out, &draw, || stop.load(Ordering::SeqCst))?;
+            hk.wrote(&draw);
             // The released boot log is guest output; spinner frames are not.
             if let (true, Some(s)) = (timed_out, sink.as_deref_mut()) {
                 s.output(&draw);
             }
         }
+        let open = match boot.as_deref() {
+            Some(b) => b.is_open(),
+            None => watch.reached(Instant::now()),
+        };
+        let mut hooked = hk.login(open);
+        hooked.extend(hk.tick(Instant::now()));
+        write_all_host(fds.host_out, &hooked, give_up)?;
         let held = detach.flush_expired(Instant::now());
         to_guest.extend(std::iter::repeat_n(DETACH_BYTE, held));
 
@@ -769,8 +970,12 @@ fn shuttle(
                 revents: 0,
             },
         ];
+        // A tick due sooner than the poll timeout shortens the wait.
+        let wait = hk.until_tick(Instant::now()).map_or(POLL_MS, |d| {
+            libc::c_int::try_from(d.as_millis()).map_or(POLL_MS, |ms| ms.min(POLL_MS))
+        });
         // SAFETY: a valid array of pollfds; negative fds are ignored.
-        let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, POLL_MS) };
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait) };
         if r < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -802,9 +1007,20 @@ fn shuttle(
                         None => std::mem::take(&mut shown),
                     };
                     write_all_host(fds.host_out, &out, || stop.load(Ordering::SeqCst))?;
+                    hk.wrote(&out);
                     if let Some(s) = sink.as_deref_mut() {
                         s.output(&out);
                     }
+                    // Right after the login line, when this opened the gate.
+                    let open = match boot.as_deref() {
+                        Some(b) => b.is_open(),
+                        None => {
+                            watch.feed(&out);
+                            watch.reached(Instant::now())
+                        }
+                    };
+                    let hooked = hk.login(open);
+                    write_all_host(fds.host_out, &hooked, give_up)?;
                 }
                 None => {}
             }
@@ -842,12 +1058,33 @@ fn shuttle(
         }
 
         if !to_guest.is_empty() && ready(&pfds[2], libc::POLLOUT) {
-            match write_fd(fds.guest_in, &to_guest) {
+            // An Enter goes on its own, after everything typed before it
+            // (so the sink has seen the line) and after the shutdown hook.
+            // It is forwarded whatever the hook did.
+            let mut shown_err = Ok(());
+            let len = match to_guest.iter().position(|&b| b == b'\r' || b == b'\n') {
+                Some(0) => {
+                    if !hk.enter_checked {
+                        hk.enter_checked = true;
+                        let hooked = hk.shutdown(sink.as_deref());
+                        shown_err = write_all_host(fds.host_out, &hooked, give_up);
+                    }
+                    1
+                }
+                Some(i) => i,
+                None => to_guest.len(),
+            };
+            let sent = write_fd(fds.guest_in, &to_guest[..len]);
+            match sent {
                 Ok(n) => {
                     if let Some(s) = sink.as_deref_mut() {
                         report_forwarded(s, &to_guest[..n]);
                     }
+                    if n > 0 && matches!(to_guest[0], b'\r' | b'\n') {
+                        hk.enter_checked = false;
+                    }
                     to_guest.drain(..n);
+                    shown_err?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
                     return Ok(ExitReason::GuestExited);
@@ -1052,7 +1289,7 @@ mod tests {
         static STOP: AtomicBool = AtomicBool::new(false);
         let t = std::thread::spawn(move || {
             let mut boot = BootScreen::new(Look::Plain, "HINT", Instant::now());
-            shuttle(fds, &STOP, Some(&mut boot), None, || Ok(false))
+            shuttle(fds, &STOP, Some(&mut boot), None, None, || Ok(false))
         });
         write_fd(
             gout_w,
@@ -1148,7 +1385,7 @@ mod tests {
             guest_out: gout_r,
         };
         static STOP: AtomicBool = AtomicBool::new(false);
-        let t = std::thread::spawn(move || shuttle(fds, &STOP, None, None, || Ok(false)));
+        let t = std::thread::spawn(move || shuttle(fds, &STOP, None, None, None, || Ok(false)));
         write_fd(gout_w, b"hi\x1b]52;c;eA==\x07 \x1b[6nthere\r\n").unwrap();
         std::thread::sleep(Duration::from_millis(300));
         // A lone Ctrl-] followed by another key reaches the guest; Ctrl-C is
@@ -1170,6 +1407,7 @@ mod tests {
         out: Vec<u8>,
         inp: Vec<u8>,
         events: Vec<ConsoleEvent>,
+        pending_shutdown: bool,
     }
 
     impl ConsoleSink for Rec {
@@ -1182,6 +1420,227 @@ mod tests {
         fn event(&mut self, ev: ConsoleEvent) {
             self.events.push(ev);
         }
+        fn line_pending_shutdown(&self) -> bool {
+            self.pending_shutdown
+        }
+    }
+
+    /// Records hook calls; each hook returns a fixed line.
+    #[derive(Default)]
+    struct FakeHooks {
+        interval: Option<Duration>,
+        logins: usize,
+        ticks: usize,
+        shutdowns: usize,
+        enters: usize,
+        shutdown_out: Vec<u8>,
+    }
+
+    impl ConsoleHooks for FakeHooks {
+        fn interval(&self) -> Option<Duration> {
+            self.interval
+        }
+        fn on_login(&mut self) -> Vec<u8> {
+            self.logins += 1;
+            b"LOGIN\r\n".to_vec()
+        }
+        fn on_tick(&mut self, _now: Instant) -> Vec<u8> {
+            self.ticks += 1;
+            Vec::new()
+        }
+        fn on_shutdown_command(&mut self) -> Vec<u8> {
+            self.shutdowns += 1;
+            self.shutdown_out.clone()
+        }
+        fn on_enter(&mut self) -> Vec<u8> {
+            self.enters += 1;
+            Vec::new()
+        }
+    }
+
+    fn pipes() -> (Fds, [RawFd; 4]) {
+        let (hin_r, hin_w) = pipe();
+        let (hout_r, hout_w) = pipe();
+        let (gin_r, gin_w) = pipe();
+        let (gout_r, gout_w) = pipe();
+        let fds = Fds {
+            host_in: hin_r,
+            host_out: hout_w,
+            guest_in: gin_w,
+            guest_out: gout_r,
+        };
+        (fds, [hin_w, hout_r, gin_r, gout_w])
+    }
+
+    fn close_all(fds: Fds, ends: [RawFd; 4]) {
+        for fd in [fds.host_in, fds.host_out, fds.guest_in, fds.guest_out]
+            .into_iter()
+            .chain(ends)
+        {
+            // SAFETY: closing fds this test opened.
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    #[test]
+    fn login_hook_fires_once_after_gate_opens() {
+        let (fds, [hin_w, hout_r, _gin_r, gout_w]) = pipes();
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let mut boot = BootScreen::new(Look::Plain, "HINT", Instant::now());
+            let mut hooks = FakeHooks::default();
+            let r = shuttle(fds, &STOP, Some(&mut boot), None, Some(&mut hooks), || {
+                Ok(false)
+            });
+            (r, hooks)
+        });
+        write_fd(gout_w, b"[    0.000000] Booting Linux\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !String::from_utf8(read_avail(hout_r))
+                .unwrap()
+                .contains("LOGIN")
+        );
+        write_fd(
+            gout_w,
+            b"web-3 login: bob (automatic login)\r\n\r\nweb-3:~$ ",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        write_fd(gout_w, b"more\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        write_fd(hin_w, b"\x1d\x1d\x1d").unwrap();
+        let (r, hooks) = t.join().unwrap();
+        assert_eq!(r.unwrap(), ExitReason::Detached);
+        assert_eq!(hooks.logins, 1);
+        let shown = String::from_utf8(read_avail(hout_r)).unwrap();
+        // On its own line, right after the login output.
+        assert!(
+            shown.contains("(automatic login)\r\n\r\nweb-3:~$ \r\nLOGIN\r\nmore\r\n"),
+            "{shown:?}"
+        );
+        assert_eq!(shown.matches("LOGIN").count(), 1);
+
+        close_all(fds, [hin_w, hout_r, _gin_r, gout_w]);
+    }
+
+    #[test]
+    fn verbose_login_hook_waits_for_the_marker() {
+        let (fds, [hin_w, hout_r, gin_r, gout_w]) = pipes();
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let mut hooks = FakeHooks::default();
+            let r = shuttle(fds, &STOP, None, None, Some(&mut hooks), || Ok(false));
+            (r, hooks)
+        });
+        write_fd(gout_w, b"[    0.000000] Booting Linux\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        // Shown at once (nothing held), but no login yet.
+        assert_eq!(read_avail(hout_r), b"[    0.000000] Booting Linux\r\n");
+        // The marker split across two chunks.
+        write_fd(gout_w, b"web-07 login: bob (automatic").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(read_avail(hout_r), b"web-07 login: bob (automatic");
+        write_fd(gout_w, b" login)").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        write_fd(gout_w, b"\r\n(automatic login)\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        write_fd(hin_w, b"\x1d\x1d\x1d").unwrap();
+        let (r, hooks) = t.join().unwrap();
+        assert_eq!(r.unwrap(), ExitReason::Detached);
+        assert_eq!(hooks.logins, 1);
+        let shown = String::from_utf8(read_avail(hout_r)).unwrap();
+        assert_eq!(shown, " login)\r\nLOGIN\r\n\r\n(automatic login)\r\n");
+        close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
+    }
+
+    #[test]
+    fn tick_hook_fires_on_interval() {
+        let (fds, ends) = pipes();
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let mut hooks = FakeHooks {
+                interval: Some(Duration::from_millis(50)),
+                ..FakeHooks::default()
+            };
+            let r = shuttle(fds, &STOP, None, None, Some(&mut hooks), || Ok(false));
+            (r, hooks)
+        });
+        // Ticks count from login.
+        write_fd(ends[3], b"web-07 login: bob (automatic login)\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        STOP.store(true, Ordering::SeqCst);
+        let (r, hooks) = t.join().unwrap();
+        assert_eq!(r.unwrap(), ExitReason::Signal);
+        assert_eq!(hooks.logins, 1);
+        assert!(hooks.ticks >= 3, "{} ticks", hooks.ticks);
+        assert!(hooks.ticks <= 5, "{} ticks", hooks.ticks);
+        close_all(fds, ends);
+    }
+
+    #[test]
+    fn enter_is_forwarded_even_when_the_hook_fails() {
+        let (fds, [hin_w, hout_r, gin_r, gout_w]) = pipes();
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let mut rec = Rec {
+                pending_shutdown: true,
+                ..Rec::default()
+            };
+            let mut hooks = FakeHooks {
+                shutdown_out: b"ERR guest not resumed\r\n".to_vec(),
+                ..FakeHooks::default()
+            };
+            let r = shuttle(fds, &STOP, None, Some(&mut rec), Some(&mut hooks), || {
+                Ok(false)
+            });
+            (r, rec, hooks)
+        });
+        write_fd(gout_w, b"web-3:~$ ").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        write_fd(hin_w, b"poweroff\r").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        write_fd(hin_w, b"\x1d\x1d\x1d").unwrap();
+        let (r, rec, hooks) = t.join().unwrap();
+        assert_eq!(r.unwrap(), ExitReason::Detached);
+        assert_eq!(hooks.shutdowns, 1);
+        assert_eq!(hooks.enters, 0, "the shutdown's own Enter is not another");
+        assert_eq!(read_avail(gin_r), b"poweroff\r");
+        assert_eq!(rec.inp, b"poweroff\r");
+        let shown = String::from_utf8(read_avail(hout_r)).unwrap();
+        assert!(shown.ends_with("ERR guest not resumed\r\n"), "{shown:?}");
+        close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
+    }
+
+    #[test]
+    fn no_hook_without_pending_shutdown() {
+        let (fds, [hin_w, hout_r, gin_r, gout_w]) = pipes();
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let mut rec = Rec::default();
+            let mut hooks = FakeHooks {
+                shutdown_out: b"SHUT\r\n".to_vec(),
+                ..FakeHooks::default()
+            };
+            let r = shuttle(fds, &STOP, None, Some(&mut rec), Some(&mut hooks), || {
+                Ok(false)
+            });
+            (r, hooks)
+        });
+        write_fd(hin_w, b"ls\r").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        write_fd(hin_w, b"\x1d\x1d\x1d").unwrap();
+        let (r, hooks) = t.join().unwrap();
+        assert_eq!(r.unwrap(), ExitReason::Detached);
+        assert_eq!(hooks.shutdowns, 0);
+        assert_eq!(hooks.enters, 1, "an ordinary Enter");
+        assert_eq!(read_avail(gin_r), b"ls\r");
+        assert!(
+            !String::from_utf8(read_avail(hout_r))
+                .unwrap()
+                .contains("SHUT")
+        );
+        close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
     }
 
     #[test]
@@ -1199,7 +1658,7 @@ mod tests {
         static STOP: AtomicBool = AtomicBool::new(false);
         let t = std::thread::spawn(move || {
             let mut rec = Rec::default();
-            let r = shuttle(fds, &STOP, None, Some(&mut rec), || Ok(false));
+            let r = shuttle(fds, &STOP, None, Some(&mut rec), None, || Ok(false));
             (r, rec)
         });
         write_fd(gout_w, b"hi\x1b]52;c;eA==\x07 \x1b[6nthere\r\n").unwrap();
@@ -1223,7 +1682,7 @@ mod tests {
         set_nonblocking(gout_r).unwrap();
         write_fd(gout_w, b"bye\x1b]0;t\x07\r\n").unwrap();
         let mut rec = Rec::default();
-        let r = shuttle(fds, &STOP, None, Some(&mut rec), || Ok(true)).unwrap();
+        let r = shuttle(fds, &STOP, None, Some(&mut rec), None, || Ok(true)).unwrap();
         assert_eq!(r, ExitReason::GuestExited);
         assert_eq!(read_avail(hout_r), b"bye\r\n");
         assert_eq!(rec.out, b"bye\r\n");
@@ -1250,20 +1709,20 @@ mod tests {
         set_nonblocking(gout_r).unwrap();
         let stop = AtomicBool::new(true);
         assert_eq!(
-            shuttle(fds, &stop, None, None, || Ok(false)).unwrap(),
+            shuttle(fds, &stop, None, None, None, || Ok(false)).unwrap(),
             ExitReason::Signal
         );
         let stop = AtomicBool::new(false);
         write_fd(gout_w, b"bye\r\n").unwrap();
         assert_eq!(
-            shuttle(fds, &stop, None, None, || Ok(true)).unwrap(),
+            shuttle(fds, &stop, None, None, None, || Ok(true)).unwrap(),
             ExitReason::GuestExited
         );
         assert_eq!(read_avail(hout_r), b"bye\r\n");
         // SAFETY: closing fds this test opened.
         unsafe { libc::close(gout_w) };
         assert_eq!(
-            shuttle(fds, &stop, None, None, || Ok(false)).unwrap(),
+            shuttle(fds, &stop, None, None, None, || Ok(false)).unwrap(),
             ExitReason::GuestExited
         );
         for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r] {
@@ -1315,14 +1774,14 @@ mod tests {
         // Concealed text, hidden cursor, alternate screen, then the guest dies.
         write_fd(gout_w, b"\x1b[8m\x1b[?25l\x1b[?1049hbye").unwrap();
         let stop = AtomicBool::new(false);
-        let r = shuttle_and_reset(fds, &stop, None, None, || Ok(true)).unwrap();
+        let r = shuttle_and_reset(fds, &stop, None, None, None, || Ok(true)).unwrap();
         assert_eq!(r, ExitReason::GuestExited);
         let mut want = b"\x1b[8m\x1b[?25l\x1b[?1049hbye".to_vec();
         want.extend_from_slice(TERMINAL_RESET);
         assert_eq!(read_avail(hout_r), want);
         // Also on the signal path.
         let stop = AtomicBool::new(true);
-        let r = shuttle_and_reset(fds, &stop, None, None, || Ok(false)).unwrap();
+        let r = shuttle_and_reset(fds, &stop, None, None, None, || Ok(false)).unwrap();
         assert_eq!(r, ExitReason::Signal);
         assert_eq!(read_avail(hout_r), TERMINAL_RESET);
         for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r, gout_w] {

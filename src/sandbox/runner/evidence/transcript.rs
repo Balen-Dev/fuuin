@@ -206,6 +206,33 @@ impl Recorder {
         }
     }
 
+    /// Whether the line typed so far is a shutdown command
+    /// ([`is_shutdown_command`]), asked just before its Enter is forwarded.
+    /// An edited line (history recall, completion) is decided from the
+    /// text the row shows, and only when no earlier line is waiting for
+    /// its echo. Any other line is decided from the typed bytes alone (not
+    /// blank, under [`LINE_MAX`], decoded lossily), without waiting for the
+    /// guest's echo or for earlier lines: a `poweroff` sent with its Enter
+    /// in one write reaches here before the guest has echoed it.
+    ///
+    /// So a shutdown command typed at a hidden prompt (as a password) also
+    /// counts here and runs the shutdown hook early; [`Self::end_line`]
+    /// still logs only what the guest echoed.
+    pub fn current_line_is_shutdown(&self) -> bool {
+        if !self.in_line {
+            return false;
+        }
+        if self.edited {
+            return self.pending.is_empty()
+                && shown(&self.row).is_some_and(|c| is_shutdown_command(&c));
+        }
+        let typed = &self.line;
+        if typed.iter().all(|c| c.is_ascii_whitespace()) || typed.len() >= LINE_MAX {
+            return false;
+        }
+        is_shutdown_command(&String::from_utf8_lossy(typed))
+    }
+
     /// Nothing more will be echoed: settles every line still waiting for
     /// its echo against the current row.
     pub fn finish(&mut self) {
@@ -584,6 +611,10 @@ impl ConsoleSink for Transcript {
         self.rec.event(ev);
         self.sync();
     }
+
+    fn line_pending_shutdown(&self) -> bool {
+        self.rec.current_line_is_shutdown()
+    }
 }
 
 #[cfg(test)]
@@ -726,6 +757,97 @@ mod tests {
         // Settled once: a second finish adds nothing.
         r.finish();
         assert_eq!(r.commands().len(), 1);
+    }
+
+    #[test]
+    fn line_pending_shutdown_follows_end_line_rule() {
+        let mut r = Recorder::new();
+        assert!(!r.current_line_is_shutdown());
+        // Typed and echoed.
+        r.output(b"web-07:~$ ");
+        r.input(b"poweroff");
+        r.output(b"poweroff");
+        assert!(r.current_line_is_shutdown());
+        r.input(b"\r");
+        r.output(b"\r\n");
+        assert!(!r.current_line_is_shutdown());
+        // Typed at a hidden prompt and never echoed: decided from the
+        // typed bytes, so a typed shutdown line still is one.
+        r.output(b"Password: ");
+        r.input(b"reboot");
+        assert!(r.current_line_is_shutdown());
+        r.input(b"\r");
+        r.output(b"\r\nweb-07:~$ ");
+        // Not a shutdown command.
+        r.input(b"ls");
+        r.output(b"ls");
+        assert!(!r.current_line_is_shutdown());
+        r.input(b"\r");
+        r.output(b"\r\nfile\r\nroot@web-07:~# ");
+        // Recalled: the row shown after the marker.
+        r.input(b"\x1b[A");
+        r.output(b"\rroot@web-07:~# sudo poweroff\x1b[K");
+        assert!(r.current_line_is_shutdown());
+        r.input(b"\r");
+        r.output(b"\r\n");
+        assert!(!r.current_line_is_shutdown());
+    }
+
+    #[test]
+    fn typed_shutdown_counts_before_its_echo() {
+        // `poweroff` and its Enter sent in one write: the Enter is handled
+        // before the guest echoes the line.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"poweroff");
+        assert!(r.current_line_is_shutdown());
+        // An earlier line still waiting for its echo does not matter.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"ls\r");
+        r.input(b"poweroff");
+        assert!(r.current_line_is_shutdown());
+        // Blank and over-long lines never are.
+        let mut r = Recorder::new();
+        r.input(b"   ");
+        assert!(!r.current_line_is_shutdown());
+        let mut r = Recorder::new();
+        let mut long = b"poweroff ".to_vec();
+        long.resize(LINE_MAX + 8, b'x');
+        r.input(&long);
+        assert!(!r.current_line_is_shutdown());
+    }
+
+    #[test]
+    fn typed_password_without_echo_is_not_shutdown() {
+        let mut r = Recorder::new();
+        r.output(b"Password: ");
+        r.input(b"e2e-root-pw");
+        assert!(!r.current_line_is_shutdown());
+    }
+
+    #[test]
+    fn edited_line_is_decided_from_the_row() {
+        // Typed `ls`, then recalled `poweroff` from history: the row decides.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"ls");
+        r.input(b"\x1b[A");
+        r.output(b"\rweb-07:~$ poweroff\x1b[K");
+        assert!(r.current_line_is_shutdown());
+        // Typed `poweroff`, then recalled `ls`: not a shutdown line,
+        // although the typed bytes alone would be.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"poweroff");
+        r.input(b"\x1b[A");
+        r.output(b"\rweb-07:~$ ls\x1b[K");
+        assert!(!r.current_line_is_shutdown());
+        // Edited, nothing shown yet: no command on the row.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"\x1b[A");
+        assert!(!r.current_line_is_shutdown());
     }
 
     #[test]

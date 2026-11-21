@@ -45,6 +45,7 @@ fn main() -> std::process::ExitCode {
             mem,
             disk,
             verbose,
+            memory_check,
         } => {
             let req = SandboxRequest {
                 file,
@@ -57,6 +58,7 @@ fn main() -> std::process::ExitCode {
                 mem,
                 disk,
                 verbose,
+                memory_check,
             };
             if guided {
                 guided::run(Start::Sandbox(req))
@@ -67,6 +69,7 @@ fn main() -> std::process::ExitCode {
         Mode::Doctor if guided => guided::run(Start::Doctor),
         Mode::Doctor => fuuin::doctor::run_doctor(),
         Mode::RunSandbox(args) => fuuin::sandbox::runner::run_cli(&args),
+        Mode::KernelSymbols(args) => fuuin::sandbox::runner::ksyms::run_cli(&args),
         Mode::Sessions | Mode::SessionDir => unreachable!("handled before the gate"),
     }
 }

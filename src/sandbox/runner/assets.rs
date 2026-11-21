@@ -14,8 +14,12 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// GitHub release tag that hosts the guest artifacts.
+/// GitHub release tag that hosts the kernel, rootfs and persona artifacts.
 pub const GUEST_RELEASE_TAG: &str = "guest-v1";
+
+/// GitHub release tag that hosts the kernel symbol map (published after the
+/// other three, whose checksums did not change).
+pub const SYMBOLS_RELEASE_TAG: &str = "guest-v2";
 
 /// One pinned artifact: file name and expected lowercase hex SHA-256.
 pub struct ArtifactSpec {
@@ -28,7 +32,15 @@ pub struct Manifest {
     pub kernel: ArtifactSpec,
     pub rootfs: ArtifactSpec,
     pub persona: Option<ArtifactSpec>,
+    /// Kernel symbol map for the memory check; fetched only when asked for.
+    pub symbols: Option<ArtifactSpec>,
 }
+
+/// Placeholder checksum of the kernel symbol map until it is produced and
+/// pinned (Task 8). Never matches a real file, so the artifact cannot be
+/// used before then.
+pub const SYMBOLS_SHA256_PENDING: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 static AARCH64: Manifest = Manifest {
     kernel: ArtifactSpec {
@@ -43,7 +55,19 @@ static AARCH64: Manifest = Manifest {
         name: "persona-aarch64.tar",
         sha256: "7b81c35177f4ffd32675537ca85cad0691cf9479e5922fa62b3e46d891f12984",
     }),
+    symbols: Some(ArtifactSpec {
+        name: "kernel-symbols-aarch64.txt",
+        // fill in after guest/make-kernel-symbols.sh (its sha256 line)
+        sha256: "3957ab1c9ada5a37550407f861de3319f27e11eda91b44b091523cf8daa8079f",
+    }),
 };
+
+/// Whether the runner fetches the kernel symbol map: only for a memory
+/// check, and only once the map is pinned (its checksum is not the
+/// placeholder).
+pub fn symbols_wanted(mode: crate::cli::MemoryCheck, spec: Option<&ArtifactSpec>) -> bool {
+    mode != crate::cli::MemoryCheck::Off && spec.is_some_and(|s| s.sha256 != SYMBOLS_SHA256_PENDING)
+}
 
 /// Returns the embedded manifest for `arch`, if artifacts are published for it.
 pub fn manifest_for(arch: &str) -> Option<&'static Manifest> {
@@ -60,9 +84,14 @@ pub struct Assets {
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
     pub persona: Option<PathBuf>,
+    pub symbols: Option<PathBuf>,
     pub kernel_sha256: &'static str,
     pub rootfs_sha256: &'static str,
     pub persona_sha256: Option<&'static str>,
+    pub symbols_sha256: Option<&'static str>,
+    /// Why a requested symbol map could not be fetched or verified: the
+    /// memory check then runs without it (a `meta.json` note).
+    pub symbols_note: Option<String>,
     /// Identity the cache is read as ([`open_cached`]); `None` reads as the
     /// runner itself.
     pub owner: Option<(u32, u32)>,
@@ -234,6 +263,7 @@ fn fresh_part(part: &Path) -> io::Result<File> {
 pub fn ensure_assets(
     arch: &str,
     need_persona: bool,
+    need_symbols: bool,
     cache_dir: &Path,
     legacy: Option<&Path>,
     owner: Option<(u32, u32)>,
@@ -242,13 +272,22 @@ pub fn ensure_assets(
     let manifest = manifest_for(arch).ok_or_else(|| {
         io::Error::other(format!("no guest artifacts are published for {arch} yet"))
     })?;
-    ensure_assets_with(manifest, need_persona, cache_dir, legacy, owner, dl)
+    ensure_assets_with(
+        manifest,
+        need_persona,
+        need_symbols,
+        cache_dir,
+        legacy,
+        owner,
+        dl,
+    )
 }
 
 /// Core of [`ensure_assets`] with an injectable manifest.
 pub fn ensure_assets_with(
     manifest: &Manifest,
     need_persona: bool,
+    need_symbols: bool,
     cache_dir: &Path,
     legacy: Option<&Path>,
     owner: Option<(u32, u32)>,
@@ -264,6 +303,14 @@ pub fn ensure_assets_with(
     } else {
         None
     };
+    let symbols_spec =
+        if need_symbols {
+            Some(manifest.symbols.as_ref().ok_or_else(|| {
+                io::Error::other("kernel symbol map is not available for this build")
+            })?)
+        } else {
+            None
+        };
     let lacks = {
         let _as = AsOwner::enter(owner)?;
         fs::create_dir_all(cache_dir)?;
@@ -292,13 +339,24 @@ pub fn ensure_assets_with(
         Some(spec) => Some(ensure_one(spec, cache_dir, dl)?),
         None => None,
     };
+    // Best effort: a map that cannot be fetched or verified never stops a
+    // session; the memory check then runs without it.
+    let (symbols, symbols_note) = match symbols_spec.map(|spec| ensure_one(spec, cache_dir, dl)) {
+        Some(Ok(p)) => (Some(p), None),
+        Some(Err(e)) => (None, Some(format!("{SYMBOLS_FETCH_FAILED}{e}"))),
+        None => (None, None),
+    };
+    let symbols_sha256 = symbols.as_ref().and(symbols_spec).map(|s| s.sha256);
     Ok(Assets {
         kernel,
         rootfs,
         persona,
+        symbols,
         kernel_sha256: manifest.kernel.sha256,
         rootfs_sha256: manifest.rootfs.sha256,
         persona_sha256: persona_spec.map(|s| s.sha256),
+        symbols_sha256,
+        symbols_note,
         owner,
         notes,
     })
@@ -519,9 +577,23 @@ pub const GUEST_RELEASE_REPO: &str = "Balen-Dev/fuuin";
 /// is the real gate; this only stops a runaway download filling the disk.
 const MAX_ARTIFACT_BYTES: &str = "1073741824";
 
-/// Public HTTPS URL of a guest artifact in the pinned release.
+/// The release that hosts artifact `name`: [`SYMBOLS_RELEASE_TAG`] for a
+/// kernel symbol map, [`GUEST_RELEASE_TAG`] for everything else.
+pub fn release_tag_for(name: &str) -> &'static str {
+    let is_symbols = [&AARCH64]
+        .iter()
+        .any(|m| m.symbols.as_ref().is_some_and(|s| s.name == name));
+    if is_symbols {
+        SYMBOLS_RELEASE_TAG
+    } else {
+        GUEST_RELEASE_TAG
+    }
+}
+
+/// Public HTTPS URL of a guest artifact in its pinned release.
 pub fn guest_artifact_url(name: &str) -> String {
-    format!("https://github.com/{GUEST_RELEASE_REPO}/releases/download/{GUEST_RELEASE_TAG}/{name}")
+    let tag = release_tag_for(name);
+    format!("https://github.com/{GUEST_RELEASE_REPO}/releases/download/{tag}/{name}")
 }
 
 /// curl arguments that fetch `url` into `dest` over HTTPS only (redirects
@@ -591,6 +663,7 @@ pub struct ReleaseDownloader {
 impl Downloader for ReleaseDownloader {
     fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
         let url = guest_artifact_url(name);
+        let tag = release_tag_for(name);
         let out = curl_invocation(&url, dest, self.owner)
             .command()
             .output()
@@ -603,7 +676,7 @@ impl Downloader for ReleaseDownloader {
             })?;
         if !out.status.success() {
             return Err(io::Error::other(format!(
-                "download of {name} from {url} failed: {} (the {GUEST_RELEASE_TAG} release must exist and the repository must be public; or set FUUIN_ASSET_DIR to a directory holding the artifacts)",
+                "download of {name} from {url} failed: {} (the {tag} release must exist and the repository must be public; or set FUUIN_ASSET_DIR to a directory holding the artifacts)",
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
@@ -620,6 +693,10 @@ impl Downloader for LocalDirDownloader {
         fs::copy(self.0.join(name), dest).map(|_| ())
     }
 }
+
+/// Start of `Assets::symbols_note` when the symbol map could not be
+/// fetched or verified; the error follows.
+pub const SYMBOLS_FETCH_FAILED: &str = "kernel symbol map could not be fetched: ";
 
 /// `FUUIN_ASSET_DIR` selects the local downloader; otherwise the release
 /// one, running curl as `owner` when set.
@@ -696,7 +773,7 @@ mod tests {
         fs::write(old.join("k"), b"kernel").unwrap();
         fs::write(old.join("r"), b"rootfs").unwrap();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &new, Some(&old), None, &f).unwrap();
+        let a = ensure_assets_with(&manifest(), false, false, &new, Some(&old), None, &f).unwrap();
         assert_eq!(f.calls.get(), 0);
         assert_eq!(a.kernel, new.join("k"));
         assert!(!old.join("k").exists() && !old.join("r").exists());
@@ -720,7 +797,7 @@ mod tests {
         fs::write(&victim, b"keep").unwrap();
         std::os::unix::fs::symlink(&victim, d.join("k.part")).unwrap();
         let f = fake(false);
-        let err = ensure_assets_with(&manifest(), false, &d, None, me(), &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, false, &d, None, me(), &f).unwrap_err();
         assert!(err.to_string().contains("k.part"), "{err}");
         assert_eq!(f.calls.get(), 0);
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
@@ -740,7 +817,7 @@ mod tests {
         fs::write(&target, b"kernel").unwrap();
         std::os::unix::fs::symlink(&target, d.join("k")).unwrap();
         let f = fake(false);
-        let err = ensure_assets_with(&manifest(), false, &d, None, me(), &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, false, &d, None, me(), &f).unwrap_err();
         assert!(err.to_string().contains("symbolic link"), "{err}");
         assert_eq!(f.calls.get(), 0);
         assert_eq!(fs::read(&target).unwrap(), b"kernel");
@@ -789,7 +866,7 @@ mod tests {
         // A read-only old cache: the copy works, removing the old file fails.
         fs::set_permissions(&old, fs::Permissions::from_mode(0o555)).unwrap();
         let f = fake(false);
-        let r = ensure_assets_with(&manifest(), false, &new, Some(&old), None, &f);
+        let r = ensure_assets_with(&manifest(), false, false, &new, Some(&old), None, &f);
         fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
         let a = r.unwrap();
         assert_eq!(a.notes.len(), 1, "{:?}", a.notes);
@@ -805,7 +882,7 @@ mod tests {
         let new = tmp();
         fs::write(old.join("k"), b"kernel").unwrap();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &new, Some(&old), None, &f).unwrap();
+        let a = ensure_assets_with(&manifest(), false, false, &new, Some(&old), None, &f).unwrap();
         assert_eq!(f.calls.get(), 1, "only the rootfs is downloaded");
         assert_eq!(a.notes.len(), 1);
         assert!(a.notes[0].contains('k'), "{:?}", a.notes);
@@ -861,6 +938,7 @@ mod tests {
                 sha256: hex(b"rootfs"),
             },
             persona: None,
+            symbols: None,
         }
     }
 
@@ -896,7 +974,7 @@ mod tests {
         fs::write(d.join("k"), b"kernel").unwrap();
         fs::write(d.join("r"), b"rootfs").unwrap();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap();
+        let a = ensure_assets_with(&manifest(), false, false, &d, None, None, &f).unwrap();
         assert_eq!(a.kernel, d.join("k"));
         assert!(a.persona.is_none());
         assert_eq!(f.calls.get(), 0);
@@ -907,7 +985,7 @@ mod tests {
         let d = tmp();
         fs::write(d.join("k"), b"corrupt").unwrap();
         let f = fake(false);
-        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, false, &d, None, None, &f).unwrap_err();
         let msg = err.to_string();
         let path = d.join("k");
         assert!(msg.contains(&path.display().to_string()), "{msg}");
@@ -922,7 +1000,7 @@ mod tests {
     fn missing_file_is_downloaded_verified_and_no_part_left() {
         let d = tmp();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap();
+        let a = ensure_assets_with(&manifest(), false, false, &d, None, None, &f).unwrap();
         assert_eq!(f.calls.get(), 2);
         assert_eq!(sha256_file(&a.kernel).unwrap(), hex(b"kernel"));
         assert!(!d.join("k.part").exists());
@@ -933,7 +1011,7 @@ mod tests {
     fn download_with_wrong_bytes_is_rejected_cleanly() {
         let d = tmp();
         let f = fake(true);
-        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, false, &d, None, None, &f).unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"));
         assert!(!d.join("k.part").exists());
         assert!(!d.join("k").exists());
@@ -946,7 +1024,7 @@ mod tests {
         let f = fake(false);
         let mut m = manifest();
         m.persona = None;
-        let err = ensure_assets_with(&m, true, &d, None, None, &f).unwrap_err();
+        let err = ensure_assets_with(&m, true, false, &d, None, None, &f).unwrap_err();
         assert!(err.to_string().contains("persona"));
         assert_eq!(f.calls.get(), 0);
     }
@@ -987,12 +1065,48 @@ mod tests {
             }
         }
         let f = F(Cell::new(vec![]));
-        let a = ensure_assets_with(&m, false, &d, None, None, &f).unwrap();
+        let a = ensure_assets_with(&m, false, false, &d, None, None, &f).unwrap();
         assert!(a.persona.is_none());
         assert!(!f.0.take().contains(&"p".to_string()));
-        let a = ensure_assets_with(&m, true, &d, None, None, &f).unwrap();
+        let a = ensure_assets_with(&m, true, false, &d, None, None, &f).unwrap();
         assert_eq!(a.persona, Some(d.join("p")));
         assert_eq!(f.0.take(), vec!["p".to_string()]);
+    }
+
+    #[test]
+    fn symbols_are_fetched_only_when_requested() {
+        let d = tmp();
+        let mut m = manifest();
+        m.symbols = Some(ArtifactSpec {
+            name: "s",
+            sha256: hex(b"symbols"),
+        });
+        struct F(Cell<Vec<String>>);
+        impl Downloader for F {
+            fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+                let mut v = self.0.take();
+                v.push(name.to_string());
+                self.0.set(v);
+                fs::write(
+                    dest,
+                    match name {
+                        "s" => &b"symbols"[..],
+                        "k" => b"kernel",
+                        _ => b"rootfs",
+                    },
+                )
+            }
+        }
+        let f = F(Cell::new(vec![]));
+        let a = ensure_assets_with(&m, false, false, &d, None, None, &f).unwrap();
+        assert!(a.symbols.is_none());
+        assert!(!f.0.take().contains(&"s".to_string()));
+        let a = ensure_assets_with(&m, false, true, &d, None, None, &f).unwrap();
+        assert_eq!(a.symbols, Some(d.join("s")));
+        assert_eq!(f.0.take(), vec!["s".to_string()]);
+        m.symbols = None;
+        let err = ensure_assets_with(&m, false, true, &d, None, None, &f).unwrap_err();
+        assert!(err.to_string().contains("symbol"));
     }
 
     #[test]
@@ -1000,7 +1114,7 @@ mod tests {
         let d = tmp();
         let mut m = manifest();
         m.kernel.name = "../k";
-        let err = ensure_assets_with(&m, false, &d, None, None, &fake(false)).unwrap_err();
+        let err = ensure_assets_with(&m, false, false, &d, None, None, &fake(false)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -1008,7 +1122,7 @@ mod tests {
     fn unpublished_arch_is_error() {
         let d = tmp();
         let f = fake(false);
-        let err = ensure_assets("x86_64", false, &d, None, None, &f).unwrap_err();
+        let err = ensure_assets("x86_64", false, false, &d, None, None, &f).unwrap_err();
         assert!(err.to_string().contains("x86_64"));
     }
 
@@ -1018,6 +1132,66 @@ mod tests {
             guest_artifact_url("vmlinux-aarch64"),
             "https://github.com/Balen-Dev/fuuin/releases/download/guest-v1/vmlinux-aarch64"
         );
+        let m = manifest_for("aarch64").unwrap();
+        for spec in [&m.kernel, &m.rootfs, m.persona.as_ref().unwrap()] {
+            assert!(guest_artifact_url(spec.name).contains("/guest-v1/"));
+        }
+        let symbols = m.symbols.as_ref().unwrap();
+        assert!(guest_artifact_url(symbols.name).contains("/guest-v2/"));
+        assert_eq!(release_tag_for(symbols.name), SYMBOLS_RELEASE_TAG);
+    }
+
+    #[test]
+    fn symbols_are_wanted_only_for_a_memory_check_with_a_pinned_map() {
+        use crate::cli::MemoryCheck;
+        let pinned = ArtifactSpec {
+            name: "s",
+            sha256: hex(b"symbols"),
+        };
+        let pending = ArtifactSpec {
+            name: "s",
+            sha256: SYMBOLS_SHA256_PENDING,
+        };
+        assert!(symbols_wanted(MemoryCheck::End, Some(&pinned)));
+        assert!(symbols_wanted(MemoryCheck::Every(5), Some(&pinned)));
+        assert!(!symbols_wanted(MemoryCheck::Off, Some(&pinned)));
+        assert!(!symbols_wanted(MemoryCheck::End, Some(&pending)));
+        assert!(!symbols_wanted(MemoryCheck::End, None));
+    }
+
+    #[test]
+    fn symbol_map_failure_is_a_note_not_an_error() {
+        let d = tmp();
+        let mut m = manifest();
+        m.symbols = Some(ArtifactSpec {
+            name: "s",
+            sha256: hex(b"symbols"),
+        });
+        // The fake writes `rootfs` for every name but `k`: the map's
+        // checksum does not match.
+        let f = fake(false);
+        let a = ensure_assets_with(&m, false, true, &d, None, None, &f).unwrap();
+        assert_eq!(a.kernel, d.join("k"));
+        assert!(a.symbols.is_none());
+        assert!(a.symbols_sha256.is_none());
+        let n = a.symbols_note.unwrap();
+        assert!(n.contains("kernel symbol map could not be fetched"), "{n}");
+        assert!(n.contains("checksum mismatch"), "{n}");
+        assert!(!d.join("s").exists() && !d.join("s.part").exists());
+
+        struct Down;
+        impl Downloader for Down {
+            fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+                match name {
+                    "k" => fs::write(dest, b"kernel"),
+                    "r" => fs::write(dest, b"rootfs"),
+                    _ => Err(io::Error::other("offline")),
+                }
+            }
+        }
+        let a = ensure_assets_with(&m, false, true, &tmp(), None, None, &Down).unwrap();
+        assert!(a.symbols.is_none());
+        assert!(a.symbols_note.unwrap().contains("offline"));
     }
 
     #[test]

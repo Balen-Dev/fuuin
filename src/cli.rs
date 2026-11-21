@@ -11,6 +11,55 @@ pub enum NetChoice {
     Off,
 }
 
+/// When the sandbox compares the guest's kernel memory with its login state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryCheck {
+    /// No check (the default).
+    Off,
+    /// One check, when the session ends.
+    End,
+    /// A checkpoint every N minutes (1..=120), plus one at the end.
+    Every(u32),
+}
+
+const MEMORY_CHECK_RULE: &str = "use off, end, or every=<N> with N from 1 to 120 minutes";
+
+impl std::str::FromStr for MemoryCheck {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "off" => Ok(MemoryCheck::Off),
+            "end" => Ok(MemoryCheck::End),
+            _ => match s.strip_prefix("every=").map(str::parse::<u32>) {
+                Some(Ok(n)) if (1..=120).contains(&n) => Ok(MemoryCheck::Every(n)),
+                _ => Err(format!("{s:?} is not a memory check: {MEMORY_CHECK_RULE}")),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for MemoryCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MemoryCheck::Off => f.write_str("off"),
+            MemoryCheck::End => f.write_str("end"),
+            MemoryCheck::Every(n) => write!(f, "every={n}"),
+        }
+    }
+}
+
+impl MemoryCheck {
+    /// The words used in the settings summary.
+    pub fn summary_word(&self) -> String {
+        match self {
+            MemoryCheck::Off => "no memory check".to_string(),
+            MemoryCheck::End => "memory check at end".to_string(),
+            MemoryCheck::Every(n) => format!("every {n} min"),
+        }
+    }
+}
+
 /// The operation selected on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -31,6 +80,8 @@ pub enum Mode {
         mem: Option<String>,
         disk: Option<String>,
         verbose: bool,
+        /// `None` when `--memory-check` was not given (guided mode asks).
+        memory_check: Option<MemoryCheck>,
     },
     Doctor,
     /// `--sessions`: print each saved session folder, newest first.
@@ -41,6 +92,8 @@ pub enum Mode {
     /// TTY gate passes, else today's missing-arguments error.
     Menu,
     RunSandbox(Vec<String>),
+    /// `__kernel-symbols <out>`: produce the kernel map artifact.
+    KernelSymbols(Vec<String>),
     Version,
 }
 
@@ -114,6 +167,10 @@ struct Cli {
     /// Show the guest's full boot log, for debugging (with --sandbox)
     #[arg(long, conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     verbose: bool,
+    /// Compare guest kernel memory before and after: off, end, or every=<MINUTES>
+    /// (with --sandbox)
+    #[arg(long, value_name = "MODE", value_parser = clap::value_parser!(MemoryCheck), conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    memory_check: Option<MemoryCheck>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -121,6 +178,12 @@ enum Hidden {
     /// Internal: run inside the sandbox launcher
     #[command(name = "__run-sandbox", hide = true)]
     RunSandbox {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Internal: dump the guest kernel's symbol map
+    #[command(name = "__kernel-symbols", hide = true)]
+    KernelSymbols {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -133,6 +196,7 @@ impl From<Cli> for Mode {
     fn from(c: Cli) -> Mode {
         match c.hidden {
             Some(Hidden::RunSandbox { args }) => return Mode::RunSandbox(args),
+            Some(Hidden::KernelSymbols { args }) => return Mode::KernelSymbols(args),
             Some(Hidden::Version) => return Mode::Version,
             None => {}
         }
@@ -158,6 +222,7 @@ impl From<Cli> for Mode {
                 mem: c.mem,
                 disk: c.disk,
                 verbose: c.verbose,
+                memory_check: c.memory_check,
             }
         } else if c.doctor {
             Mode::Doctor
@@ -250,6 +315,44 @@ mod tests {
     }
 
     #[test]
+    fn memory_check_parses_and_prints() {
+        for (text, want) in [
+            ("off", MemoryCheck::Off),
+            ("end", MemoryCheck::End),
+            ("every=5", MemoryCheck::Every(5)),
+            ("every=120", MemoryCheck::Every(120)),
+        ] {
+            let got: MemoryCheck = text.parse().unwrap();
+            assert_eq!(got, want);
+            assert_eq!(got.to_string(), text);
+        }
+        for bad in ["every=0", "every=121", "every=", "every=x", "later", ""] {
+            assert!(bad.parse::<MemoryCheck>().is_err(), "{bad:?} parsed");
+        }
+        let e = "every=0".parse::<MemoryCheck>().unwrap_err();
+        assert!(e.contains("1 to 120"), "{e}");
+        assert_eq!(MemoryCheck::Off.summary_word(), "no memory check");
+        assert_eq!(MemoryCheck::End.summary_word(), "memory check at end");
+        assert_eq!(MemoryCheck::Every(7).summary_word(), "every 7 min");
+    }
+
+    #[test]
+    fn memory_check_flag_reaches_the_sandbox_mode() {
+        match p(&["--sandbox", "f", "--memory-check", "every=3"]).unwrap() {
+            Mode::Sandbox { memory_check, .. } => {
+                assert_eq!(memory_check, Some(MemoryCheck::Every(3)))
+            }
+            m => panic!("{m:?}"),
+        }
+        match p(&["--sandbox", "f"]).unwrap() {
+            Mode::Sandbox { memory_check, .. } => assert_eq!(memory_check, None),
+            m => panic!("{m:?}"),
+        }
+        assert!(p(&["--check", "f", "--memory-check", "end"]).is_err());
+        assert!(p(&["--sandbox", "f", "--memory-check", "later"]).is_err());
+    }
+
+    #[test]
     fn sandbox_default_net_unset() {
         match p(&["--sandbox", "f"]).unwrap() {
             Mode::Sandbox { net, .. } => assert_eq!(net, None),
@@ -297,6 +400,10 @@ mod tests {
         assert_eq!(
             p(&["__run-sandbox", "a", "--b"]).unwrap(),
             Mode::RunSandbox(vec!["a".into(), "--b".into()])
+        );
+        assert_eq!(
+            p(&["__kernel-symbols", "/tmp/k.txt"]).unwrap(),
+            Mode::KernelSymbols(vec!["/tmp/k.txt".into()])
         );
     }
 

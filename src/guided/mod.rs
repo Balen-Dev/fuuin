@@ -201,6 +201,7 @@ fn blank_request(file: PathBuf) -> SandboxRequest {
         mem: None,
         disk: None,
         verbose: false,
+        memory_check: None,
     }
 }
 
@@ -655,6 +656,7 @@ mod tests {
             mem: None,
             disk: None,
             verbose: false,
+            memory_check: None,
         }
     }
 
@@ -778,6 +780,7 @@ mod tests {
         r.disk = Some("16G".into());
         r.lived_in = true;
         r.verbose = true;
+        r.memory_check = Some(crate::cli::MemoryCheck::Off);
         let mut p = Scripted::new(answers);
         let mut out = Vec::new();
         let _ = run_with(
@@ -1041,6 +1044,7 @@ mod tests {
         r.mem = Some("2G".into());
         r.disk = Some("16G".into());
         r.verbose = true;
+        // No --memory-check: it defaults to off and is not asked for.
         let mut a = FakeActions::default();
         // After a sandbox: [SandboxAgain, CheckThis, CheckAnother, Quit].
         let answers = vec![Answer::Text("pw".into()), Answer::Pick(3)];
@@ -1076,6 +1080,7 @@ mod tests {
             Answer::Text("2048M".into()),
             Answer::Text("16G".into()),
             Answer::Yes(false),
+            Answer::Pick(0), // Memory check: Off
             Answer::Text("pw".into()),
             Answer::Pick(3),
         ];
@@ -1261,6 +1266,7 @@ mod tests {
         r.disk = Some("16G".into());
         r.lived_in = true;
         r.verbose = true;
+        r.memory_check = Some(crate::cli::MemoryCheck::Off);
         // [GoToFolder, SandboxAgain, CheckThis, CheckAnother, Quit].
         let answers = vec![Answer::Text("pw".into()), Answer::Pick(0)];
         let (code, _, out) = drive(Start::Sandbox(r), answers, &mut a, None);

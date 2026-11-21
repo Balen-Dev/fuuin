@@ -27,6 +27,13 @@ pub struct SettingsMeta {
     pub cpus: u32,
     pub mem_mib: u32,
     pub disk_gib: u32,
+    /// `"off"`, `"end"` or `"every=N"`; absent in older sessions.
+    #[serde(default = "memory_check_off")]
+    pub memory_check: String,
+}
+
+fn memory_check_off() -> String {
+    "off".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +145,7 @@ mod tests {
                 cpus: 2,
                 mem_mib: 1024,
                 disk_gib: 4,
+                memory_check: "off".into(),
             },
             end,
             files: BTreeMap::new(),
@@ -162,6 +170,29 @@ mod tests {
         let empty = dir.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(read_end(&empty), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_without_memory_check_still_parses_and_reads_end() {
+        let m = sample_meta(Some(EndMeta {
+            reason: "detached".into(),
+            unexpected: false,
+            detail: String::new(),
+        }));
+        let mut v = serde_json::to_value(&m).unwrap();
+        v["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("memory_check");
+        let old_json = serde_json::to_vec(&v).unwrap();
+        let back: Meta = serde_json::from_slice(&old_json).unwrap();
+        assert_eq!(back.settings.memory_check, "off");
+        assert_eq!(back, m);
+        let dir = std::env::temp_dir().join(format!("fuuin-meta-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("meta.json"), old_json).unwrap();
+        assert_eq!(read_end(&dir), m.end);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

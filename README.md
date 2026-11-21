@@ -51,6 +51,47 @@ Apart from the two plain-text logs and the packet capture, every file is JSON (o
 - **`filesystem.json` is best-effort.** The disk image is read with `debugfs` after the session (it is never mounted), and writes still in the guest's page cache when it stopped are lost. `meta.json` marks it `"accuracy": "best-effort: unsynced guest writes may be missing"`.
 - **Unexpected ends.** A session that ends without a detach and without a shutdown you typed (`poweroff`, `halt`, `reboot`, `shutdown`, `init 0`, `init 6`), or because Firecracker exited with an error, is reported as `Session ended unexpectedly: ...` with `Evidence was saved; treat this sample as hostile.` `meta.json` records it in `end` (`"unexpected": true`), and `fuuin` exits with code **3**, so scripts can tell it apart from errors (1) and usage mistakes (2).
 
+### Memory check
+
+The memory check looks for a sample that patched the guest kernel (a rootkit hooking the kernel's code or read-only data). It compares the kernel's memory with its state at login, using Firecracker's diff snapshots, and writes `memory.json`.
+
+| `--memory-check` | When the guest is checked |
+|---|---|
+| `off` (default) | Never. No `memory.json`. |
+| `end` | At login (the baseline) and once more when the session ends (detach or shutdown). |
+| `every=N` | As `end`, plus every N minutes while the session runs. |
+
+**Cost.** Each checkpoint pauses the guest for a few seconds, keeps the changed pages in RAM until they are analysed, and a sample can notice the pause. The terminal does not respond while a checkpoint runs. With the check on, a kernel panic freezes the guest (`panic=0`) instead of rebooting it, so the evidence stays in memory; the default boot line is unchanged when the check is off.
+
+**Reading the result.** The check prints a `Memory check` line per checkpoint:
+
+- Green (`kernel unchanged`): kernel code and read-only data match login. Pages written in user space are counted but are not findings.
+- Yellow:
+  - `Memory check skipped: ...`: the check could not give a verdict (for example no free room for the snapshot).
+  - `kernel self-patch at <symbol>+<offset> (N sites)`: the only changes in kernel code look like the kernel's own patching (jump labels, static keys): one aligned instruction flipped between a NOP and an unconditional branch whose target is inside kernel code. It is an instruction pattern, not a list of known patch sites, so it is shown, not passed as green.
+  - `kernel unchanged since <checkpoint> · an earlier snapshot was lost`: no change was found, but an earlier checkpoint failed after the guest was paused, so pages written before it may never have been compared (`tracking_gap` in `memory.json`).
+  - No symbol map: changes inside the kernel image span are reported without regions.
+- Red (`kernel code modified at <symbol>+<offset>`): kernel code or read-only data differs from login in any other way, including a branch flipped to a target outside kernel code or a branch retargeted to another branch.
+
+**A missed final check.** If the guest shuts down before the final checkpoint can run, `final_check` says `missed: the guest shut down before the final check`, and the earlier checkpoints stand. A session killed before then keeps that value on disk.
+
+**`memory.json`**:
+
+| Field | Meaning |
+|---|---|
+| `mode` | `end`, `every=N` or `off`. |
+| `symbols` | The kernel symbol map used, or `null` when there was none. |
+| `final_check` | `done`, or the `missed: ...` reason (also when the final checkpoint was skipped). |
+| `tracking_gap` | `true` when a checkpoint after login failed once the guest was paused (other than for lack of space): its pages may never have been analysed, so later "unchanged" lines are yellow. |
+| `skipped` | Present only when the check did not run at all (for example on a piped console): the reason, with no checkpoints. |
+| `checkpoints[].trigger` | `login`, `interval`, `detach` or `shutdown`. |
+| `checkpoints[].pages` | Pages written since the previous checkpoint, by region. |
+| `checkpoints[].kernel_modified` | Kernel code or read-only data differs from login (self-patches excepted). |
+| `checkpoints[].findings[].class` | `modified` (red), or `self_patch` (yellow): a NOP/branch flip as above. |
+| `checkpoints[].findings` | Every difference from login now (cumulative). |
+| `checkpoints[].restored` | Pages of the previous findings that are back to their login bytes. |
+| `checkpoints[].skipped` | Why the checkpoint did not run, or `null`. |
+
 ## Past sessions
 
 In guided mode, `Past sessions` lists the session folders, newest first. Choosing one leaves Fuuin and opens your shell (`$SHELL`) inside that folder, with `FUUIN_SESSION` set to its path; type `exit` to return to where you started. After a sandbox run, `Go to the session folder` under "What next?" does the same for the run that just ended.
@@ -142,7 +183,7 @@ This installs the packages above if any of their tools are missing, pinned Firec
 
 **Architecture note.** The guest artifacts are published for **aarch64 only** at present. On an x86-64 Linux host the installer works and hash mode works, but `--sandbox` stops with a clear message that x86-64 guest artifacts are not available yet.
 
-**Downloads.** The prebuilt binary (`--release`) and the guest artifacts are fetched over public HTTPS with `curl`, so no GitHub login is needed, but the repository must be public. For an offline or private setup, set `FUUIN_ASSET_DIR` to a directory holding the kernel, rootfs and persona files. On macOS the runner runs inside the Lima VM, so the files must be in a directory inside the VM (a variable set on the Mac is not forwarded over ssh).
+**Downloads.** The prebuilt binary (`--release`) and the guest artifacts are fetched over public HTTPS with `curl`, so no GitHub login is needed, but the repository must be public. For an offline or private setup, set `FUUIN_ASSET_DIR` to a directory holding the kernel, rootfs and persona files (and `kernel-symbols-aarch64.txt` for the memory check; without it the check runs without a symbol map). On macOS the runner runs inside the Lima VM, so the path must name a directory inside the VM; the front forwards the variable set on the Mac, and accepts only an absolute path of letters, digits, `.`, `_`, `/` and `-`.
 
 **Status of the native Linux path.** It is implemented and its platform selection, argument building, staging and password handoff are unit-tested, but it has not yet been run end to end on a Linux/KVM host. The macOS path has been exercised against a live Lima VM.
 
@@ -173,7 +214,7 @@ git push origin v0.1.0
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the full CI (fmt, clippy, test, builds), and publishes a GitHub Release with `fuuin-linux-x86_64`, `fuuin-linux-aarch64`, `fuuin-macos-aarch64` and their `SHA256SUMS`. `scripts/install-linux.sh --release` downloads from it.
 
-**Guest artifacts (`guest-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. The runner downloads them from the release named by `GUEST_RELEASE_TAG` in `src/sandbox/runner/assets.rs` and uses each one only if its SHA-256 matches the checksum embedded there. To publish:
+**Guest artifacts (`guest-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. The runner downloads them from the release named by `GUEST_RELEASE_TAG` in `src/sandbox/runner/assets.rs` (`guest-v1`) and uses each one only if its SHA-256 matches the checksum embedded there. The kernel symbol map for the memory check ships separately in `guest-v2` (`SYMBOLS_RELEASE_TAG`), produced by `guest/make-kernel-symbols.sh`; the other three are unchanged and stay in `guest-v1`. To publish:
 
 ```sh
 (cd guest/out && shasum -a 256 -c SHA256SUMS)   # must match the checksums in assets.rs
