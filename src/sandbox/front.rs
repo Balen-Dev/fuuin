@@ -334,7 +334,7 @@ fn teardown_panel() {
 }
 
 /// `sudo` flag that keeps the analyst's plain-output choice for the runner.
-const PRESERVE_ENV: &str = "--preserve-env=FUUIN_PLAIN,NO_COLOR";
+const PRESERVE_ENV: &str = "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,XDG_CACHE_HOME";
 
 /// Start of the runner command inside the Lima VM. The ssh session does not
 /// carry the Mac's environment, so the plain-output variables that are set
@@ -825,7 +825,10 @@ mod tests {
                 "/dev/shm/fuuin-stage-x/s"
             ]
         );
-        assert_eq!(PRESERVE_ENV, "--preserve-env=FUUIN_PLAIN,NO_COLOR");
+        assert_eq!(
+            PRESERVE_ENV,
+            "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,XDG_CACHE_HOME"
+        );
     }
 
     #[test]
