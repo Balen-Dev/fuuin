@@ -144,16 +144,369 @@ impl Drop for LoopMount {
     }
 }
 
+/// Directory in the persona tar that holds the home contents. The console
+/// user's name is chosen per session, so the tar uses this placeholder and
+/// the runner renames it.
+pub const PERSONA_USER_DIR: &str = "__user__";
+/// Placeholder for the session hostname inside persona log text.
+pub const PERSONA_HOST_TOKEN: &str = "__host__";
+/// Binary logs that must not get a text replacement (the length of the user
+/// name changes the layout); wtmp is patched record by record instead.
+const BINARY_LOGS: [&str; 3] = ["wtmp", "btmp", "lastlog"];
+/// Size of one `struct utmp` record (glibc and musl, 64-bit).
+const UTMP_SIZE: usize = 384;
+/// Offset and size of `ut_user` inside a utmp record.
+const UTMP_USER: std::ops::Range<usize> = 44..76;
+/// Upper bound for the `fallocate` filler.
+const FILLER_MAX_BYTES: u64 = 4 << 30;
+
+/// One step of laying the persona over the mounted root. Paths are relative
+/// to the mount point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Move `from` onto `to`, merging into `to` when it already exists.
+    MergeDir { from: PathBuf, to: PathBuf },
+    /// `chown` (not following symlinks).
+    Chown {
+        path: PathBuf,
+        uid: u32,
+        gid: u32,
+        recursive: bool,
+    },
+    /// Set the mtime to `days_ago` days before now.
+    Touch { path: PathBuf, days_ago: u32 },
+    /// Replace the user and host placeholders in every regular text file
+    /// under `dir`, keeping each file's mtime.
+    Subst {
+        dir: PathBuf,
+        user: String,
+        hostname: String,
+    },
+    /// Replace the user placeholder in each wtmp record's `ut_user` field.
+    PatchUtmp { path: PathBuf, user: String },
+}
+
+/// What must happen after the persona tar is extracted: rename the home
+/// placeholder to the session user, hand it to that user's uid/gid, age the
+/// home directory itself, and write the session user and hostname into the
+/// logs.
+pub fn persona_apply_plan(user: &str, uid: u32, gid: u32, hostname: &str) -> Vec<Action> {
+    let home = PathBuf::from("home").join(user);
+    vec![
+        Action::MergeDir {
+            from: PathBuf::from("home").join(PERSONA_USER_DIR),
+            to: home.clone(),
+        },
+        Action::Chown {
+            path: home.clone(),
+            uid,
+            gid,
+            recursive: true,
+        },
+        Action::Touch {
+            path: home,
+            days_ago: 3,
+        },
+        Action::Subst {
+            dir: PathBuf::from("var/log"),
+            user: user.to_string(),
+            hostname: hostname.to_string(),
+        },
+        Action::PatchUtmp {
+            path: PathBuf::from("var/log/wtmp"),
+            user: user.to_string(),
+        },
+    ]
+}
+
+/// A `fallocate`d filler file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filler {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub age_days: u32,
+}
+
+/// Filler files that bring used space to a believable level: 4 GiB, or half
+/// of the filesystem when that is smaller. Sizes are whole MiB.
+pub fn filler_plan(fs_total_bytes: u64) -> Vec<Filler> {
+    const MIB: u64 = 1 << 20;
+    let target = FILLER_MAX_BYTES.min(fs_total_bytes / 2);
+    let parts: [(&str, u64, u32); 4] = [
+        ("var/backups/site-weekly.tar.gz", 35, 41),
+        ("var/backups/db-dump.sql.gz", 25, 12),
+        ("srv/archive/logs-archive.tar", 25, 203),
+        ("srv/archive/export.csv.bz2", 15, 118),
+    ];
+    parts
+        .iter()
+        .map(|(p, pct, age)| Filler {
+            path: PathBuf::from(p),
+            bytes: target / 100 * pct / MIB * MIB,
+            age_days: *age,
+        })
+        .filter(|f| f.bytes > 0)
+        .collect()
+}
+
+/// Rejects a tar listing (one member per line) that is absolute, climbs out
+/// with `..`, or reaches outside the expected top-level directories.
+pub fn validate_tar_listing(listing: &str) -> Result<(), String> {
+    const ALLOWED: [&str; 4] = ["home", "var", "srv", "root"];
+    let mut n = 0;
+    for line in listing.lines().filter(|l| !l.is_empty()) {
+        n += 1;
+        let path = Path::new(line);
+        if path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
+            return Err(format!("persona pack member {line:?} escapes the root"));
+        }
+        let top = path
+            .components()
+            .find(|c| c.as_os_str() != ".")
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !ALLOWED.contains(&top.as_str()) {
+            return Err(format!(
+                "persona pack member {line:?} is outside {ALLOWED:?}"
+            ));
+        }
+    }
+    if n == 0 {
+        return Err("persona pack is empty".into());
+    }
+    Ok(())
+}
+
+/// uid and gid of `user` in `/etc/passwd` text.
+pub fn lookup_ids(passwd: &str, user: &str) -> Option<(u32, u32)> {
+    let f: Vec<&str> = passwd
+        .lines()
+        .find(|l| l.split(':').next() == Some(user))?
+        .split(':')
+        .collect();
+    Some((f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?))
+}
+
+/// Moves `from` to `to`; when `to` exists, entries are merged, with files in
+/// `from` replacing same-named files in `to`.
+pub fn merge_dir(from: &Path, to: &Path) -> io::Result<()> {
+    if !to.exists() {
+        return fs::rename(from, to);
+    }
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let dst = to.join(entry.file_name());
+        let src = entry.path();
+        let src_is_dir = entry.file_type()?.is_dir();
+        match fs::symlink_metadata(&dst) {
+            Ok(m) if m.is_dir() && src_is_dir => merge_dir(&src, &dst)?,
+            Ok(m) => {
+                if m.is_dir() {
+                    fs::remove_dir_all(&dst)?;
+                } else {
+                    fs::remove_file(&dst)?;
+                }
+                fs::rename(&src, &dst)?;
+            }
+            Err(_) => fs::rename(&src, &dst)?,
+        }
+    }
+    fs::remove_dir(from)
+}
+
+/// Replaces each `(needle, with)` pair in every regular text file under
+/// `dir`, keeping mtimes. Symlinks are not followed; binary logs are skipped.
+pub fn subst_in_tree(dir: &Path, pairs: &[(&str, &str)]) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let path = entry.path();
+        if ft.is_dir() {
+            subst_in_tree(&path, pairs)?;
+        } else if ft.is_file() {
+            let name = entry.file_name();
+            if BINARY_LOGS.iter().any(|b| name == *b) {
+                continue;
+            }
+            let data = fs::read(&path)?;
+            let out = replace_all(&data, pairs);
+            if out == data {
+                continue;
+            }
+            let mtime = fs::metadata(&path)?.modified()?;
+            fs::write(&path, out)?;
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(mtime)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_all(data: &[u8], pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    'outer: while i < data.len() {
+        for (needle, with) in pairs {
+            if data[i..].starts_with(needle.as_bytes()) {
+                out.extend_from_slice(with.as_bytes());
+                i += needle.len();
+                continue 'outer;
+            }
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Writes `user` into the `ut_user` field of every utmp record in `data`
+/// whose user is the persona placeholder (NUL padded, truncated to 31 bytes).
+pub fn patch_utmp_user(data: &mut [u8], user: &str) {
+    for at in (0..data.len() / UTMP_SIZE).map(|i| i * UTMP_SIZE) {
+        let field = &mut data[at + UTMP_USER.start..at + UTMP_USER.end];
+        let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+        if &field[..end] == PERSONA_USER_DIR.as_bytes() {
+            field.fill(0);
+            let n = user.len().min(field.len() - 1);
+            field[..n].copy_from_slice(&user.as_bytes()[..n]);
+        }
+    }
+}
+
+fn patch_utmp_file(path: &Path, user: &str) -> io::Result<()> {
+    let mut data = fs::read(path)?;
+    patch_utmp_user(&mut data, user);
+    let mtime = fs::metadata(path)?.modified()?;
+    fs::write(path, data)?;
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(mtime)
+}
+
+fn run_action(root: &Path, a: &Action) -> io::Result<()> {
+    match a {
+        Action::MergeDir { from, to } => merge_dir(&root.join(from), &root.join(to)),
+        Action::Chown {
+            path,
+            uid,
+            gid,
+            recursive,
+        } => {
+            let mut c = Command::new("chown");
+            c.arg("-h");
+            if *recursive {
+                c.arg("-R");
+            }
+            c.arg(format!("{uid}:{gid}")).arg(root.join(path));
+            run_quiet(&mut c, "chown persona files")
+        }
+        Action::Touch { path, days_ago } => touch_aged(&root.join(path), *days_ago),
+        Action::Subst {
+            dir,
+            user,
+            hostname,
+        } => subst_in_tree(
+            &root.join(dir),
+            &[
+                (PERSONA_HOST_TOKEN, hostname.as_str()),
+                (PERSONA_USER_DIR, user.as_str()),
+            ],
+        ),
+        Action::PatchUtmp { path, user } => patch_utmp_file(&root.join(path), user),
+    }
+}
+
+fn touch_aged(path: &Path, days_ago: u32) -> io::Result<()> {
+    run_quiet(
+        Command::new("touch")
+            .arg("-h")
+            .arg("-d")
+            .arg(format!("{days_ago} days ago"))
+            .arg(path),
+        "age persona file",
+    )
+}
+
+/// Total size of the filesystem mounted at `dir`, in bytes.
+fn fs_total_bytes(dir: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::other("mount path has a NUL"))?;
+    // SAFETY: statvfs writes into a zeroed struct we own; `c` is NUL-terminated.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok(st.f_blocks as u64 * st.f_frsize as u64)
+}
+
+/// Lays the persona pack over the mounted root at `root`: extracts the tar
+/// (mtimes kept), renames and chowns the home, fills in the hostname, then
+/// `fallocate`s the filler files.
+fn apply_persona(root: &Path, tar: &Path, user: &str, hostname: &str) -> io::Result<()> {
+    if user == PERSONA_USER_DIR {
+        return Err(io::Error::other(format!(
+            "user name {user:?} collides with the persona pack placeholder; pass a different --user"
+        )));
+    }
+    let list = Command::new("tar")
+        .arg("-tf")
+        .arg(tar)
+        .env_remove(super::ROOT_PASSWORD_ENV)
+        .output()?;
+    if !list.status.success() {
+        return Err(io::Error::other(format!(
+            "cannot read persona pack: {}",
+            String::from_utf8_lossy(&list.stderr).trim()
+        )));
+    }
+    validate_tar_listing(&String::from_utf8_lossy(&list.stdout)).map_err(io::Error::other)?;
+    run_quiet(
+        Command::new("tar")
+            .args(["-xpf"])
+            .arg(tar)
+            .arg("-C")
+            .arg(root)
+            .args(["--same-owner", "--numeric-owner"]),
+        "extract persona pack",
+    )?;
+    let passwd = fs::read_to_string(root.join("etc/passwd"))?;
+    let (uid, gid) = lookup_ids(&passwd, user)
+        .ok_or_else(|| io::Error::other(format!("user {user:?} missing after creation")))?;
+    for a in persona_apply_plan(user, uid, gid, hostname) {
+        run_action(root, &a)?;
+    }
+    for f in filler_plan(fs_total_bytes(root)?) {
+        let path = root.join(&f.path);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        run_quiet(
+            Command::new("fallocate")
+                .arg("-l")
+                .arg(f.bytes.to_string())
+                .arg(&path),
+            "allocate persona filler",
+        )?;
+        touch_aged(&path, f.age_days)?;
+    }
+    Ok(())
+}
+
 /// Personalises the rootfs copy at `img` before boot: root password, console
-/// user, hostname, fresh machine-id. `lived_in`/`persona` are accepted for
-/// the persona pack, which a later task applies.
+/// user, hostname, fresh machine-id. With `lived_in`, the persona tar at
+/// `persona` is laid over the root as well.
 pub fn prepare_rootfs(
     img: &Path,
     root_pw: &str,
     user: &str,
     hostname: &str,
-    _lived_in: bool,
-    _persona: Option<&Path>,
+    lived_in: bool,
+    persona: Option<&Path>,
 ) -> io::Result<()> {
     if !valid_password(root_pw) {
         return Err(io::Error::other(
@@ -185,6 +538,10 @@ pub fn prepare_rootfs(
         )?;
     }
     set_root_password(&root, root_pw)?;
+    if lived_in {
+        let tar = persona.ok_or_else(|| io::Error::other("--lived-in needs the persona pack"))?;
+        apply_persona(&root, tar, user, hostname)?;
+    }
 
     let etc = root.join("etc");
     fs::write(etc.join("hostname"), format!("{hostname}\n"))?;
@@ -306,5 +663,155 @@ mod tests {
         assert!(!valid_password("a\nb"));
         assert!(!valid_password("a\rb"));
         assert!(!valid_password("a\0b"));
+    }
+
+    #[test]
+    fn persona_plan_renames_and_chowns_home() {
+        let plan = persona_apply_plan("laura", 1000, 1001, "web-02");
+        assert_eq!(
+            plan[0],
+            Action::MergeDir {
+                from: PathBuf::from("home/__user__"),
+                to: PathBuf::from("home/laura"),
+            }
+        );
+        assert!(plan.contains(&Action::Chown {
+            path: PathBuf::from("home/laura"),
+            uid: 1000,
+            gid: 1001,
+            recursive: true,
+        }));
+        assert!(plan.contains(&Action::Subst {
+            dir: PathBuf::from("var/log"),
+            user: "laura".into(),
+            hostname: "web-02".into(),
+        }));
+        assert!(plan.contains(&Action::PatchUtmp {
+            path: PathBuf::from("var/log/wtmp"),
+            user: "laura".into(),
+        }));
+        // The rename comes before the chown that targets the new name.
+        let rename = plan
+            .iter()
+            .position(|a| matches!(a, Action::MergeDir { .. }))
+            .unwrap();
+        let chown = plan
+            .iter()
+            .position(|a| matches!(a, Action::Chown { .. }))
+            .unwrap();
+        assert!(rename < chown);
+        assert!(
+            !format!("{:?}", &plan[1..]).contains("__user__"),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn filler_scales_and_is_capped() {
+        let big: u64 = filler_plan(16 << 30).iter().map(|f| f.bytes).sum();
+        assert!((3 << 30..=4 << 30).contains(&big), "{big}");
+        let small: u64 = filler_plan(2 << 30).iter().map(|f| f.bytes).sum();
+        assert!(small <= 1 << 30, "{small}");
+        assert!(filler_plan(0).is_empty());
+        for f in filler_plan(8 << 30) {
+            assert_eq!(f.bytes % (1 << 20), 0);
+            assert!(f.path.is_relative() && f.age_days > 0);
+        }
+    }
+
+    #[test]
+    fn tar_listing_validation() {
+        assert_eq!(
+            validate_tar_listing("home/__user__/.bash_history\nvar/log/messages\n"),
+            Ok(())
+        );
+        assert!(validate_tar_listing("/etc/passwd\n").is_err());
+        assert!(validate_tar_listing("home/../etc/shadow\n").is_err());
+        assert!(validate_tar_listing("etc/shadow\n").is_err());
+        assert!(validate_tar_listing("").is_err());
+    }
+
+    #[test]
+    fn utmp_user_is_patched_in_place() {
+        let mut data = vec![0u8; UTMP_SIZE * 3];
+        for (i, who) in ["__user__", "", "other"].iter().enumerate() {
+            let at = i * UTMP_SIZE + UTMP_USER.start;
+            data[at..at + who.len()].copy_from_slice(who.as_bytes());
+        }
+        let before = data.len();
+        patch_utmp_user(&mut data, "laura");
+        assert_eq!(data.len(), before);
+        let user = |i: usize| {
+            let f = &data[i * UTMP_SIZE + UTMP_USER.start..i * UTMP_SIZE + UTMP_USER.end];
+            String::from_utf8_lossy(f)
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        assert_eq!(user(0), "laura");
+        assert_eq!(user(1), "");
+        assert_eq!(user(2), "other");
+    }
+
+    #[test]
+    fn ids_from_passwd() {
+        let p = "root:x:0:0::/root:/bin/bash\nlaura:x:1000:1001::/home/laura:/bin/bash\n";
+        assert_eq!(lookup_ids(p, "laura"), Some((1000, 1001)));
+        assert_eq!(lookup_ids(p, "lau"), None);
+    }
+
+    #[test]
+    fn merge_and_subst_on_disk() {
+        let d = std::env::temp_dir().join(format!("fuuin-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("home/__user__/docs")).unwrap();
+        fs::create_dir_all(d.join("home/laura/docs")).unwrap();
+        fs::write(d.join("home/__user__/.bash_history"), "ls\n").unwrap();
+        fs::write(d.join("home/__user__/docs/a.txt"), "a").unwrap();
+        fs::write(d.join("home/laura/.bash_history"), "old").unwrap();
+        fs::write(d.join("home/laura/.profile"), "keep").unwrap();
+        merge_dir(&d.join("home/__user__"), &d.join("home/laura")).unwrap();
+        assert!(!d.join("home/__user__").exists());
+        assert_eq!(
+            fs::read_to_string(d.join("home/laura/.bash_history")).unwrap(),
+            "ls\n"
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("home/laura/.profile")).unwrap(),
+            "keep"
+        );
+        assert!(d.join("home/laura/docs/a.txt").exists());
+
+        fs::create_dir_all(d.join("var/log")).unwrap();
+        let log = d.join("var/log/messages");
+        fs::write(&log, "Mar  2 09:14:22 __host__ cron: x\nbin\0__host__\n").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86400 * 90);
+        fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        fs::write(d.join("var/log/wtmp"), b"__user__ keep").unwrap();
+        fs::write(&log, "Mar  2 __host__ sshd: for __user__\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        subst_in_tree(
+            &d.join("var/log"),
+            &[(PERSONA_HOST_TOKEN, "web-02"), (PERSONA_USER_DIR, "laura")],
+        )
+        .unwrap();
+        let got = fs::read(&log).unwrap();
+        assert_eq!(got, b"Mar  2 web-02 sshd: for laura\n");
+        assert_eq!(fs::read(d.join("var/log/wtmp")).unwrap(), b"__user__ keep");
+        let diff = old.duration_since(fs::metadata(&log).unwrap().modified().unwrap());
+        assert!(
+            diff.map(|x| x.as_secs() < 2).unwrap_or(true),
+            "mtime changed"
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 }

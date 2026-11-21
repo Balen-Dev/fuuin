@@ -35,7 +35,10 @@ static AARCH64: Manifest = Manifest {
         name: "rootfs-aarch64.ext4",
         sha256: "2dec7a2f985a652057118402cb408ec7f4f105d2f2eef84ac72e305b1ae055d6",
     },
-    persona: None,
+    persona: Some(ArtifactSpec {
+        name: "persona-aarch64.tar",
+        sha256: "7b81c35177f4ffd32675537ca85cad0691cf9479e5922fa62b3e46d891f12984",
+    }),
 };
 
 /// Returns the embedded manifest for `arch`, if artifacts are published for it.
@@ -340,9 +343,55 @@ mod tests {
     fn persona_required_but_unavailable_is_error() {
         let d = tmp();
         let f = fake(false);
-        let err = ensure_assets("aarch64", true, &d, &f).unwrap_err();
+        let mut m = manifest();
+        m.persona = None;
+        let err = ensure_assets_with(&m, true, &d, &f).unwrap_err();
         assert!(err.to_string().contains("persona"));
         assert_eq!(f.calls.get(), 0);
+    }
+
+    #[test]
+    fn aarch64_manifest_has_a_persona_entry() {
+        let m = manifest_for("aarch64").unwrap();
+        let p = m.persona.as_ref().expect("persona pinned");
+        assert_eq!(p.name, "persona-aarch64.tar");
+        assert_eq!(p.sha256.len(), 64);
+        assert!(p.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn persona_is_fetched_only_when_requested() {
+        let d = tmp();
+        let mut m = manifest();
+        m.persona = Some(ArtifactSpec {
+            name: "p",
+            sha256: hex(b"persona"),
+        });
+        struct F(Cell<Vec<String>>);
+        impl Downloader for F {
+            fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+                let mut v = self.0.take();
+                v.push(name.to_string());
+                self.0.set(v);
+                fs::write(
+                    dest,
+                    if name == "p" {
+                        &b"persona"[..]
+                    } else if name == "k" {
+                        b"kernel"
+                    } else {
+                        b"rootfs"
+                    },
+                )
+            }
+        }
+        let f = F(Cell::new(vec![]));
+        let a = ensure_assets_with(&m, false, &d, &f).unwrap();
+        assert!(a.persona.is_none());
+        assert!(!f.0.take().contains(&"p".to_string()));
+        let a = ensure_assets_with(&m, true, &d, &f).unwrap();
+        assert_eq!(a.persona, Some(d.join("p")));
+        assert_eq!(f.0.take(), vec!["p".to_string()]);
     }
 
     #[test]

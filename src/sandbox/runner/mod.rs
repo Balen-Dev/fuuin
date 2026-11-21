@@ -401,9 +401,6 @@ fn session_main(
         rootfs::valid_hostname,
         "hostname",
     )?;
-    if opts.lived_in {
-        note("--lived-in is accepted but the persona pack is not applied yet");
-    }
     if !opts.sample.is_file() {
         error_panel(
             format!("sample {} is not a readable file", opts.sample.display()),
@@ -428,7 +425,7 @@ fn session_main(
         || {
             assets::ensure_assets(
                 std::env::consts::ARCH,
-                false,
+                opts.lived_in,
                 &assets::default_cache_dir(),
                 dl.as_ref(),
             )

@@ -1052,3 +1052,136 @@ fn overlapping_sessions_restore_ip_forward() {
     assert_clean("after overlap");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Boots one session and runs `script` in the guest; returns the guest's
+/// answer (from the typed command onwards).
+fn lived_session(lived_in: bool, disk_gib: u32, script: &str) -> String {
+    assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
+    assert!(std::env::var_os("FUUIN_ROOT_PASSWORD").is_some());
+    assert!(session_mounts().is_empty(), "stale session mounts present");
+    let dir = std::env::temp_dir().join(format!("sbx-lived-{}-{lived_in}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("hello-elf");
+    std::fs::write(&sample, tiny_elf()).unwrap();
+
+    let serial = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stdin_slot = Arc::new(Mutex::new(None));
+    let (s2, i2) = (serial.clone(), stdin_slot.clone());
+    let console = Console::Piped(Box::new(move |stdin, mut stdout| {
+        *i2.lock().unwrap() = Some(stdin);
+        std::thread::spawn(move || {
+            let mut b = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut b) {
+                if n == 0 {
+                    break;
+                }
+                s2.lock().unwrap().extend_from_slice(&b[..n]);
+            }
+        });
+    }));
+    static STOP: AtomicBool = AtomicBool::new(false);
+    STOP.store(false, Ordering::SeqCst);
+    let opts = RunOpts {
+        lived_in,
+        disk_gib,
+        ..sandbox_opts(&sample, None)
+    };
+    let runner = std::thread::spawn(move || run_with(opts, console, &STOP));
+    let booted = wait_for(
+        &serial,
+        "(automatic login)",
+        Duration::from_secs(120),
+        &runner,
+    );
+    let mut done = false;
+    if booted {
+        std::thread::sleep(Duration::from_secs(2));
+        if let Some(stdin) = stdin_slot.lock().unwrap().as_mut() {
+            stdin
+                .write_all(format!("{script}; echo END-$((1+1))-LIVED\n").as_bytes())
+                .unwrap();
+        }
+        done = wait_for(&serial, "END-2-LIVED", Duration::from_secs(60), &runner);
+        // What the session tmpfs holds (rootfs copy, filler included).
+        if let Some(mnt) = session_mounts().split_whitespace().nth(1) {
+            println!(
+                "session tmpfs (lived_in={lived_in}): {}",
+                host_cmd(&["df", "-k", mnt]).replace('\n', " | ")
+            );
+        }
+    }
+    STOP.store(true, Ordering::SeqCst);
+    let code = runner.join().expect("runner thread panicked");
+    let log = String::from_utf8_lossy(&serial.lock().unwrap()).into_owned();
+    assert!(booted, "guest never reached the autologin console");
+    assert!(done, "guest script did not finish:\n{log}");
+    assert_eq!(
+        format!("{code:?}"),
+        format!("{:?}", std::process::ExitCode::SUCCESS)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    // Skip the echoed command line, which contains every key we look for.
+    let marker = "END-$((1+1))-LIVED";
+    let i = log.rfind(marker).map_or(0, |i| i + marker.len());
+    log[i..].replace('\r', "")
+}
+
+const LIVED_SCRIPT: &str = "echo WHO=$(id -un); echo HOMEOWNER=$(stat -c %U:%G ~); \
+    ls -la ~ ~/Documents ~/Downloads; echo HISTLINES=$(wc -l < ~/.bash_history); \
+    echo HISTOWNER=$(stat -c %U ~/.bash_history); ls -l /var/log; \
+    echo OLDLOGS=$(find /var/log -type f -mtime +90 | wc -l); \
+    echo PLACEHOLDERS=$(grep -rl -e __host__ -e __user__ /var/log /home | wc -l); \
+    echo HOSTINLOG=$(grep -c $(cat /etc/hostname) /var/log/messages); \
+    echo LOGINUSER=$(awk '/Accepted/{print $(NF-5); exit}' /var/log/auth.log); \
+    echo HOMEAGE_DAYS=$(( ($(date +%s) - $(stat -c %Y ~/.ssh/known_hosts 2>/dev/null || date +%s)) / 86400 )); \
+    df -k / | tail -1; echo USEDKB=$(df -k / | tail -1 | awk '{print $3}')";
+
+fn num(out: &str, key: &str) -> u64 {
+    value_after(out, key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no {key} in guest output:\n{out}"))
+}
+
+#[test]
+#[ignore = "boots two MicroVMs; run as root inside the Lima VM"]
+fn lived_in_persona() {
+    assert!(session_mounts().is_empty(), "stale session mounts present");
+    // Normal run: a near-empty disk, no persona files, persona never fetched
+    // (FUUIN_ASSET_DIR alone would not prove that; the cache listing does).
+    let plain = lived_session(false, 8, LIVED_SCRIPT);
+    println!("----- normal run -----\n{plain}\n----- end -----");
+    let plain_used_mib = num(&plain, "USEDKB=") / 1024;
+    assert!(
+        plain_used_mib < 400,
+        "normal run uses {plain_used_mib} MiB, expected a near-empty disk"
+    );
+    assert!(
+        !plain.contains("HISTLINES=2") && num(&plain, "OLDLOGS=") == 0,
+        "persona content in a normal run"
+    );
+    assert_clean("after normal run");
+
+    let lived = lived_session(true, 8, LIVED_SCRIPT);
+    println!("----- --lived-in run -----\n{lived}\n----- end -----");
+    let who = value_after(&lived, "WHO=").expect("WHO");
+    assert_eq!(
+        value_after(&lived, "HOMEOWNER=").unwrap(),
+        format!("{who}:{who}"),
+        "home must belong to the session user"
+    );
+    assert_eq!(value_after(&lived, "HISTOWNER=").unwrap(), who);
+    assert!(num(&lived, "HISTLINES=") >= 100, "history too short");
+    assert!(lived.contains(" .ssh"));
+    assert!(
+        num(&lived, "OLDLOGS=") >= 3,
+        "aged /var/log entries missing"
+    );
+    assert_eq!(num(&lived, "PLACEHOLDERS="), 0, "placeholders left behind");
+    assert!(num(&lived, "HOSTINLOG=") > 100, "hostname not in the logs");
+    assert_eq!(value_after(&lived, "LOGINUSER=").unwrap(), who);
+    assert!(num(&lived, "HOMEAGE_DAYS=") > 30, "home files are not aged");
+    let used_mib = num(&lived, "USEDKB=") / 1024;
+    assert!(used_mib >= 3 * 1024, "df shows only {used_mib} MiB used");
+    println!("df used: normal {plain_used_mib} MiB, --lived-in {used_mib} MiB");
+    assert_clean("after --lived-in run");
+}

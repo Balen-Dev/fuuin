@@ -31,6 +31,7 @@ object was downloaded (2026-11-21); there is no upstream signature check.
 
 - `rootfs-aarch64.ext4` sha256 `2dec7a2f985a652057118402cb408ec7f4f105d2f2eef84ac72e305b1ae055d6`, 268435456 bytes apparent (256 MiB, sparse), ~101 MiB content, no journal
 - `vmlinux-aarch64`: as above
+- `persona-aarch64.tar` sha256 `7b81c35177f4ffd32675537ca85cad0691cf9479e5922fa62b3e46d891f12984`, 552960 bytes, uncompressed GNU tar (numeric owners, all 0:0, mtimes backdated 2 to 330 days). The opt-in `--lived-in` pack, built by `guest/persona/build-persona.sh` (GNU tar + python3; on macOS it runs inside the Lima VM). Non-reproducible like the rootfs: file mtimes follow the build date (content is seeded). Benign filler only. Home contents sit under `home/__user__/`; `__user__` and `__host__` in `/var/log` text and `__user__` in wtmp are filled in by the runner. The `fallocate` disk filler is not in the tar; the runner adds it.
 
 ## Init contract (for the runner)
 
