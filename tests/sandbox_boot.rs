@@ -1185,3 +1185,21 @@ fn lived_in_persona() {
     println!("df used: normal {plain_used_mib} MiB, --lived-in {used_mib} MiB");
     assert_clean("after --lived-in run");
 }
+
+#[test]
+#[ignore = "boots a MicroVM on a 1 GiB disk; run as root inside the Lima VM"]
+fn lived_in_on_a_small_disk_still_boots() {
+    assert!(session_mounts().is_empty(), "stale session mounts present");
+    let out = lived_session(true, 1, LIVED_SCRIPT);
+    println!("----- --lived-in, 1 GiB disk -----\n{out}\n----- end -----");
+    let who = value_after(&out, "WHO=").expect("WHO");
+    assert_eq!(
+        value_after(&out, "HOMEOWNER=").unwrap(),
+        format!("{who}:{who}")
+    );
+    assert!(num(&out, "HISTLINES=") >= 100, "persona not applied");
+    let used_mib = num(&out, "USEDKB=") / 1024;
+    assert!(used_mib < 1024, "{used_mib} MiB used on a 1 GiB disk");
+    println!("small disk: {used_mib} MiB used of about 1024");
+    assert_clean("after small-disk --lived-in run");
+}

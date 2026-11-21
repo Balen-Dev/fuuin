@@ -7,6 +7,7 @@
 
 use super::session::run_quiet;
 use crate::persona::random_hex;
+use crate::ui::note;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -184,6 +185,8 @@ pub enum Action {
     },
     /// Replace the user placeholder in each wtmp record's `ut_user` field.
     PatchUtmp { path: PathBuf, user: String },
+    /// Move the pack's lastlog record (written for uid 1000) to `uid`.
+    Lastlog { path: PathBuf, uid: u32 },
 }
 
 /// What must happen after the persona tar is extracted: rename the home
@@ -216,6 +219,10 @@ pub fn persona_apply_plan(user: &str, uid: u32, gid: u32, hostname: &str) -> Vec
             path: PathBuf::from("var/log/wtmp"),
             user: user.to_string(),
         },
+        Action::Lastlog {
+            path: PathBuf::from("var/log/lastlog"),
+            uid,
+        },
     ]
 }
 
@@ -227,11 +234,18 @@ pub struct Filler {
     pub age_days: u32,
 }
 
+/// Free space the filler always leaves untouched for the guest itself.
+const FILLER_RESERVE_BYTES: u64 = 256 << 20;
+
 /// Filler files that bring used space to a believable level: 4 GiB, or half
-/// of the filesystem when that is smaller. Sizes are whole MiB.
-pub fn filler_plan(fs_total_bytes: u64) -> Vec<Filler> {
+/// of the filesystem when that is smaller, and never more than the free
+/// space minus a reserve. A small or full disk gets a smaller (or empty)
+/// plan, not an error. Sizes are whole MiB.
+pub fn filler_plan(fs_total_bytes: u64, fs_free_bytes: u64) -> Vec<Filler> {
     const MIB: u64 = 1 << 20;
-    let target = FILLER_MAX_BYTES.min(fs_total_bytes / 2);
+    let target = FILLER_MAX_BYTES
+        .min(fs_total_bytes / 2)
+        .min(fs_free_bytes.saturating_sub(FILLER_RESERVE_BYTES));
     let parts: [(&str, u64, u32); 4] = [
         ("var/backups/site-weekly.tar.gz", 35, 41),
         ("var/backups/db-dump.sql.gz", 25, 12),
@@ -249,16 +263,46 @@ pub fn filler_plan(fs_total_bytes: u64) -> Vec<Filler> {
         .collect()
 }
 
-/// Rejects a tar listing (one member per line) that is absolute, climbs out
-/// with `..`, or reaches outside the expected top-level directories.
-pub fn validate_tar_listing(listing: &str) -> Result<(), String> {
-    const ALLOWED: [&str; 4] = ["home", "var", "srv", "root"];
-    let mut n = 0;
+/// Parses a GNU `tar -tvf` listing into member names. Only regular files and
+/// directories are accepted: any symlink, hardlink, device, fifo or other
+/// entry rejects the whole archive.
+pub fn parse_tar_listing(listing: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
     for line in listing.lines().filter(|l| !l.is_empty()) {
-        n += 1;
-        let path = Path::new(line);
+        let kind = line.chars().next().unwrap_or('?');
+        if kind != '-' && kind != 'd' {
+            return Err(format!(
+                "persona pack has a non-file entry ({line:?}); only regular files and directories are allowed"
+            ));
+        }
+        // perms, owner/group, size, date, time, then the name.
+        let mut rest = line;
+        for _ in 0..5 {
+            rest = rest
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r)
+                .ok_or_else(|| format!("unparseable persona pack entry {line:?}"))?;
+        }
+        let name = rest.trim_start();
+        if name.is_empty() {
+            return Err(format!("unparseable persona pack entry {line:?}"));
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+/// Rejects a verbose tar listing whose entries are not plain files or
+/// directories, or whose names are absolute, climb out with `..`, or reach
+/// outside the expected top-level directories. Returns the member names.
+pub fn validate_tar_listing(listing: &str) -> Result<Vec<String>, String> {
+    const ALLOWED: [&str; 4] = ["home", "var", "srv", "root"];
+    let names = parse_tar_listing(listing)?;
+    for name in &names {
+        let path = Path::new(name);
         if path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
-            return Err(format!("persona pack member {line:?} escapes the root"));
+            return Err(format!("persona pack member {name:?} escapes the root"));
         }
         let top = path
             .components()
@@ -267,14 +311,29 @@ pub fn validate_tar_listing(listing: &str) -> Result<(), String> {
             .unwrap_or_default();
         if !ALLOWED.contains(&top.as_str()) {
             return Err(format!(
-                "persona pack member {line:?} is outside {ALLOWED:?}"
+                "persona pack member {name:?} is outside {ALLOWED:?}"
             ));
         }
     }
-    if n == 0 {
+    if names.is_empty() {
         return Err("persona pack is empty".into());
     }
-    Ok(())
+    Ok(names)
+}
+
+/// First member whose path, or any parent below `root`, is already a symlink
+/// in the destination; extracting through it could write outside the image.
+pub fn first_symlink_in_dest(root: &Path, names: &[String]) -> Option<PathBuf> {
+    for name in names {
+        let mut p = root.to_path_buf();
+        for c in Path::new(name).components() {
+            p.push(c);
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// uid and gid of `user` in `/etc/passwd` text.
@@ -375,6 +434,41 @@ pub fn patch_utmp_user(data: &mut [u8], user: &str) {
     }
 }
 
+/// Size of one `struct lastlog` record, and the uid the pack writes it for.
+const LASTLOG_SIZE: usize = 292;
+const LASTLOG_PACK_UID: u32 = 1000;
+const LASTLOG_MAX_UID: u32 = 1 << 20;
+
+/// Copies the record the pack wrote for uid 1000 to `uid`'s slot (growing
+/// the file, sparsely, when needed) and clears the old slot.
+pub fn relocate_lastlog(data: &mut Vec<u8>, uid: u32) {
+    if uid == LASTLOG_PACK_UID || uid == 0 || uid > LASTLOG_MAX_UID {
+        return;
+    }
+    let from = LASTLOG_PACK_UID as usize * LASTLOG_SIZE;
+    if data.len() < from + LASTLOG_SIZE {
+        return;
+    }
+    let rec = data[from..from + LASTLOG_SIZE].to_vec();
+    data[from..from + LASTLOG_SIZE].fill(0);
+    let to = uid as usize * LASTLOG_SIZE;
+    if data.len() < to + LASTLOG_SIZE {
+        data.resize(to + LASTLOG_SIZE, 0);
+    }
+    data[to..to + LASTLOG_SIZE].copy_from_slice(&rec);
+}
+
+fn patch_lastlog_file(path: &Path, uid: u32) -> io::Result<()> {
+    let mut data = fs::read(path)?;
+    relocate_lastlog(&mut data, uid);
+    let mtime = fs::metadata(path)?.modified()?;
+    fs::write(path, data)?;
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(mtime)
+}
+
 fn patch_utmp_file(path: &Path, user: &str) -> io::Result<()> {
     let mut data = fs::read(path)?;
     patch_utmp_user(&mut data, user);
@@ -416,6 +510,7 @@ fn run_action(root: &Path, a: &Action) -> io::Result<()> {
             ],
         ),
         Action::PatchUtmp { path, user } => patch_utmp_file(&root.join(path), user),
+        Action::Lastlog { path, uid } => patch_lastlog_file(&root.join(path), *uid),
     }
 }
 
@@ -430,8 +525,8 @@ fn touch_aged(path: &Path, days_ago: u32) -> io::Result<()> {
     )
 }
 
-/// Total size of the filesystem mounted at `dir`, in bytes.
-fn fs_total_bytes(dir: &Path) -> io::Result<u64> {
+/// Total and available size of the filesystem mounted at `dir`, in bytes.
+fn fs_space(dir: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| io::Error::other("mount path has a NUL"))?;
@@ -441,7 +536,10 @@ fn fs_total_bytes(dir: &Path) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     #[allow(clippy::unnecessary_cast)]
-    Ok(st.f_blocks as u64 * st.f_frsize as u64)
+    Ok((
+        st.f_blocks as u64 * st.f_frsize as u64,
+        st.f_bavail as u64 * st.f_frsize as u64,
+    ))
 }
 
 /// Lays the persona pack over the mounted root at `root`: extracts the tar
@@ -454,7 +552,7 @@ fn apply_persona(root: &Path, tar: &Path, user: &str, hostname: &str) -> io::Res
         )));
     }
     let list = Command::new("tar")
-        .arg("-tf")
+        .arg("-tvf")
         .arg(tar)
         .env_remove(super::ROOT_PASSWORD_ENV)
         .output()?;
@@ -464,14 +562,21 @@ fn apply_persona(root: &Path, tar: &Path, user: &str, hostname: &str) -> io::Res
             String::from_utf8_lossy(&list.stderr).trim()
         )));
     }
-    validate_tar_listing(&String::from_utf8_lossy(&list.stdout)).map_err(io::Error::other)?;
+    let names =
+        validate_tar_listing(&String::from_utf8_lossy(&list.stdout)).map_err(io::Error::other)?;
+    if let Some(p) = first_symlink_in_dest(root, &names) {
+        return Err(io::Error::other(format!(
+            "refusing to extract the persona pack through the symlink {}",
+            p.display()
+        )));
+    }
     run_quiet(
         Command::new("tar")
             .args(["-xpf"])
             .arg(tar)
             .arg("-C")
             .arg(root)
-            .args(["--same-owner", "--numeric-owner"]),
+            .args(["--same-owner", "--numeric-owner", "--no-overwrite-dir"]),
         "extract persona pack",
     )?;
     let passwd = fs::read_to_string(root.join("etc/passwd"))?;
@@ -480,19 +585,44 @@ fn apply_persona(root: &Path, tar: &Path, user: &str, hostname: &str) -> io::Res
     for a in persona_apply_plan(user, uid, gid, hostname) {
         run_action(root, &a)?;
     }
-    for f in filler_plan(fs_total_bytes(root)?) {
-        let path = root.join(&f.path);
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+    // The filler is cosmetic: anything that goes wrong here is a note, and
+    // the session carries on with less inflation.
+    let (total, free) = match fs_space(root) {
+        Ok(v) => v,
+        Err(e) => {
+            note(format!("persona disk filler skipped: {e}"));
+            return Ok(());
         }
-        run_quiet(
-            Command::new("fallocate")
-                .arg("-l")
-                .arg(f.bytes.to_string())
-                .arg(&path),
-            "allocate persona filler",
-        )?;
-        touch_aged(&path, f.age_days)?;
+    };
+    let plan = filler_plan(total, free);
+    if plan.is_empty() {
+        note("persona disk filler skipped: not enough free space on the guest disk");
+    }
+    for f in plan {
+        let path = root.join(&f.path);
+        let res = (|| -> io::Result<()> {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            run_quiet(
+                Command::new("fallocate")
+                    .arg("-l")
+                    .arg(f.bytes.to_string())
+                    .arg(&path),
+                "allocate persona filler",
+            )?;
+            touch_aged(&path, f.age_days)
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&path);
+            note(format!("persona filler {} skipped: {e}", f.path.display()));
+        }
+    }
+    // Writing files bumped the parent directories' mtimes; age them back.
+    for (dir, days) in [("var/backups", 12), ("srv/archive", 118)] {
+        if let Err(e) = touch_aged(&root.join(dir), days) {
+            note(format!("could not age {dir}: {e}"));
+        }
     }
     Ok(())
 }
@@ -686,6 +816,10 @@ mod tests {
             user: "laura".into(),
             hostname: "web-02".into(),
         }));
+        assert!(plan.contains(&Action::Lastlog {
+            path: PathBuf::from("var/log/lastlog"),
+            uid: 1000,
+        }));
         assert!(plan.contains(&Action::PatchUtmp {
             path: PathBuf::from("var/log/wtmp"),
             user: "laura".into(),
@@ -708,27 +842,113 @@ mod tests {
 
     #[test]
     fn filler_scales_and_is_capped() {
-        let big: u64 = filler_plan(16 << 30).iter().map(|f| f.bytes).sum();
+        let big: u64 = filler_plan(16 << 30, 15 << 30)
+            .iter()
+            .map(|f| f.bytes)
+            .sum();
         assert!((3 << 30..=4 << 30).contains(&big), "{big}");
-        let small: u64 = filler_plan(2 << 30).iter().map(|f| f.bytes).sum();
+        let small: u64 = filler_plan(2 << 30, 1 << 30).iter().map(|f| f.bytes).sum();
         assert!(small <= 1 << 30, "{small}");
-        assert!(filler_plan(0).is_empty());
-        for f in filler_plan(8 << 30) {
+        assert!(filler_plan(0, 0).is_empty());
+        for f in filler_plan(8 << 30, 7 << 30) {
             assert_eq!(f.bytes % (1 << 20), 0);
             assert!(f.path.is_relative() && f.age_days > 0);
         }
     }
 
     #[test]
+    fn filler_never_exceeds_free_space_and_never_errors() {
+        // Plenty of total size but little free space: smaller plan.
+        let tight: u64 = filler_plan(16 << 30, 1 << 30).iter().map(|f| f.bytes).sum();
+        assert!(tight <= (1 << 30) - FILLER_RESERVE_BYTES, "{tight}");
+        // Free space at or below the reserve: empty plan.
+        assert!(filler_plan(16 << 30, FILLER_RESERVE_BYTES).is_empty());
+        assert!(filler_plan(16 << 30, 0).is_empty());
+        assert!(filler_plan(4 << 30, 100 << 20).is_empty());
+        // Monotone in the free space.
+        let sum = |free: u64| {
+            filler_plan(16 << 30, free)
+                .iter()
+                .map(|f| f.bytes)
+                .sum::<u64>()
+        };
+        assert!(sum(2 << 30) <= sum(3 << 30));
+    }
+
+    const GOOD_LISTING: &str = "\
+drwxrwxr-x 0/0               0 2026-11-21 03:49 home/__user__/
+-rw------- 0/0            3459 2026-11-18 13:20 home/__user__/.bash_history
+-rw-r--r-- 0/0          292292 2026-11-19 03:49 var/log/lastlog
+-rw-r--r-- 0/0              12 2026-11-19 03:49 srv/archive/a file with spaces.txt
+";
+
+    #[test]
     fn tar_listing_validation() {
+        let names = validate_tar_listing(GOOD_LISTING).unwrap();
+        assert_eq!(names.len(), 4);
+        assert_eq!(names[3], "srv/archive/a file with spaces.txt");
+        let e = |l: &str| validate_tar_listing(l).unwrap_err();
+        assert!(e("-rw-r--r-- 0/0 1 2026-11-19 03:49 /etc/passwd\n").contains("escapes"));
+        assert!(e("-rw-r--r-- 0/0 1 2026-11-19 03:49 home/../etc/shadow\n").contains("escapes"));
+        assert!(e("-rw-r--r-- 0/0 1 2026-11-19 03:49 etc/shadow\n").contains("outside"));
+        assert!(e("").contains("empty"));
+    }
+
+    #[test]
+    fn tar_listing_rejects_non_file_entries() {
+        let cases = [
+            // symlink with an absolute target
+            "lrwxrwxrwx 0/0 0 2026-11-19 03:49 var/log/messages -> /etc/shadow",
+            // symlink with a .. target
+            "lrwxrwxrwx 0/0 0 2026-11-19 03:49 home/__user__/x -> ../../etc/passwd",
+            // hardlink
+            "hrw-r--r-- 0/0 0 2026-11-19 03:49 var/log/wtmp link to etc/shadow",
+            // character and block devices, fifo
+            "crw-rw-rw- 0/0 1,3 2026-11-19 03:49 var/log/null",
+            "brw-rw---- 0/0 8,0 2026-11-19 03:49 var/log/sda",
+            "prw-r--r-- 0/0 0 2026-11-19 03:49 var/log/pipe",
+        ];
+        for bad in cases {
+            let listing = format!("{GOOD_LISTING}{bad}\n");
+            let err = validate_tar_listing(&listing).unwrap_err();
+            assert!(err.contains("non-file entry"), "{bad}: {err}");
+        }
+        assert!(validate_tar_listing(GOOD_LISTING).is_ok());
+    }
+
+    #[test]
+    fn destination_symlinks_are_detected() {
+        let d = std::env::temp_dir().join(format!("fuuin-symdest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("var")).unwrap();
+        fs::create_dir_all(d.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("../elsewhere", d.join("var/log")).unwrap();
+        let names = vec!["var/log/messages".to_string()];
+        assert_eq!(first_symlink_in_dest(&d, &names), Some(d.join("var/log")));
+        fs::remove_file(d.join("var/log")).unwrap();
+        fs::create_dir(d.join("var/log")).unwrap();
+        assert_eq!(first_symlink_in_dest(&d, &names), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lastlog_record_moves_to_the_session_uid() {
+        let mut data = vec![0u8; 1001 * LASTLOG_SIZE];
+        data[1000 * LASTLOG_SIZE..1000 * LASTLOG_SIZE + 4].copy_from_slice(&[7, 7, 7, 7]);
+        let mut same = data.clone();
+        relocate_lastlog(&mut same, 1000);
+        assert_eq!(same, data);
+        relocate_lastlog(&mut data, 1002);
+        assert_eq!(data.len(), 1003 * LASTLOG_SIZE);
         assert_eq!(
-            validate_tar_listing("home/__user__/.bash_history\nvar/log/messages\n"),
-            Ok(())
+            &data[1002 * LASTLOG_SIZE..1002 * LASTLOG_SIZE + 4],
+            &[7, 7, 7, 7]
         );
-        assert!(validate_tar_listing("/etc/passwd\n").is_err());
-        assert!(validate_tar_listing("home/../etc/shadow\n").is_err());
-        assert!(validate_tar_listing("etc/shadow\n").is_err());
-        assert!(validate_tar_listing("").is_err());
+        assert!(
+            data[1000 * LASTLOG_SIZE..1001 * LASTLOG_SIZE]
+                .iter()
+                .all(|b| *b == 0)
+        );
     }
 
     #[test]
