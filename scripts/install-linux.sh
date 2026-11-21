@@ -42,6 +42,13 @@ fc_sha256() {
 # Release asset name of the prebuilt fuuin for an arch.
 release_asset() { echo "fuuin-linux-$1"; }
 
+# One cleanup list and one EXIT trap for all temp dirs. make_tmp sets $TMP
+# (no subshell, so the list is really extended).
+TMP_DIRS=()
+cleanup() { [ "${#TMP_DIRS[@]}" -eq 0 ] || rm -rf "${TMP_DIRS[@]}"; }
+trap cleanup EXIT
+make_tmp() { TMP="$(mktemp -d)"; TMP_DIRS+=("$TMP"); }
+
 # Prints "$@" prefixed with sudo unless already root.
 as_root() {
   if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
@@ -56,17 +63,16 @@ check_kvm() {
 
 install_firecracker() {
   local arch="$1" sha tgz tmp
-  local want="${FC_VERSION#v}"
-  if "$BIN_DIR/firecracker" --version 2>/dev/null | grep -q "$want" \
-    && "$BIN_DIR/jailer" --version 2>/dev/null | grep -q "$want"; then
+  local want="${FC_VERSION}"
+  if "$BIN_DIR/firecracker" --version 2>/dev/null | grep -qE "(^|[^0-9.])${want//./\.}([^0-9.]|$)" \
+    && "$BIN_DIR/jailer" --version 2>/dev/null | grep -qE "(^|[^0-9.])${want//./\.}([^0-9.]|$)"; then
     say "Firecracker and jailer $FC_VERSION already installed"
     return
   fi
   sha="$(fc_sha256 "$arch")"
   tgz="firecracker-${FC_VERSION}-${arch}.tgz"
-  tmp="$(mktemp -d)"
-  # shellcheck disable=SC2064  # expand $tmp now
-  trap "rm -rf '$tmp'" EXIT
+  make_tmp
+  tmp="$TMP"
   say "Downloading Firecracker $FC_VERSION ($arch)"
   curl -fsSL -o "$tmp/$tgz" "${FC_BASE}/${tgz}"
   echo "${sha}  $tmp/$tgz" | sha256sum -c - >/dev/null || die "checksum mismatch for $tgz; refusing to install"
@@ -88,9 +94,8 @@ install_fuuin_release() {
   local arch="$1" version="$2" asset tmp
   command -v gh >/dev/null || die "the gh CLI is required for --release (the release is on a private repository); run gh auth login first."
   asset="$(release_asset "$arch")"
-  tmp="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp'" EXIT
+  make_tmp
+  tmp="$TMP"
   say "Downloading fuuin v$version ($arch) from the GitHub release"
   gh release download "v$version" --repo "$RELEASE_REPO" --pattern "$asset" --pattern SHA256SUMS --dir "$tmp"
   (cd "$tmp" && grep -F "  $asset" SHA256SUMS | sha256sum -c - >/dev/null) || die "checksum mismatch or missing entry for $asset in SHA256SUMS"

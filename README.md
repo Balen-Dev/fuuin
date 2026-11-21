@@ -10,8 +10,8 @@ It has two modes:
 ## Privacy model
 
 - **Hash mode sends only a hash.** The file is read locally and hashed; only the SHA-256 goes to VirusTotal. The file is never uploaded. A `--check` run never contacts anything else.
-- **Nothing about a sample or a session is written to physical disk.** Each sandbox session lives in a RAM-backed tmpfs (`/run/fuuin/<session>/`): the sample, the guest's writable root, and everything the guest writes or downloads. When the session ends the guest is destroyed and the tmpfs is unmounted. The sample is staged, and the guest root password is handed over, through files in `/dev/shm` (tmpfs) that are removed as soon as they are read. The password is never on a command line, in `sudo`'s environment, or on the kernel command line.
-- **The one on-disk cache is Fuuin's own guest artifacts.** The guest kernel, base root filesystem and (if you use `--lived-in`) the persona pack are downloaded once into `$XDG_CACHE_HOME/fuuin` (or `~/.cache/fuuin`). They contain nothing about you or your samples, and each is used only if its SHA-256 matches the checksum embedded in the `fuuin` binary.
+- **Nothing about a sample or a session is deliberately written to physical disk.** Each sandbox session lives in a RAM-backed tmpfs (`/run/fuuin/<session>/`): the sample, the guest's writable root, and everything the guest writes or downloads. When the session ends the guest is destroyed and the tmpfs is unmounted. The sample is staged, and the guest root password is handed over, through files in `/dev/shm` (tmpfs) that are removed as soon as they are read. The password is never on a command line, in `sudo`'s environment, or on the kernel command line. **Swap caveat:** tmpfs, `/dev/shm` and `/run` pages can be swapped out to disk under memory pressure unless swap is disabled or encrypted. For the strongest guarantee, disable swap (`sudo swapoff -a`) or use encrypted swap.
+- **The one on-disk cache is Fuuin's own guest artifacts.** The guest kernel, base root filesystem and (if you use `--lived-in`) the persona pack are downloaded once into `$XDG_CACHE_HOME/fuuin` (or `~/.cache/fuuin`). The runner does the download, and on native Linux it runs under `sudo`, so the cache resolves as root (for example `/root/.cache/fuuin`), not your own `~/.cache/fuuin`. Set `FUUIN_ASSET_DIR` (a directory holding the artifacts) or `XDG_CACHE_HOME` to pin the location explicitly. They contain nothing about you or your samples, and each is used only if its SHA-256 matches the checksum embedded in the `fuuin` binary.
 - Fuuin does not store your VirusTotal key, hashes, reports or session history.
 
 ## Usage
@@ -46,11 +46,11 @@ Sandbox flags:
 
 Inside the console, detach (ending the session) with `Ctrl-]` pressed three times within two seconds. Analysis tools (`strace`, `ltrace`, `tcpdump`, ...) are kept off the normal PATH; run `devtools` in the guest shell to enable them.
 
-**Memory.** The session tmpfs is sized as host RAM minus the MicroVM's RAM minus headroom (1 GiB inside the Lima VM on macOS, 2 GiB on native Linux). If the guest writes more than that, it sees a full disk; the host never runs out of memory. Sandbox mode wants about 16 GiB of RAM on a Mac; hash mode has no such requirement.
+**Memory.** The session tmpfs is sized as host RAM minus the MicroVM's RAM minus headroom (1 GiB inside the Lima VM on macOS, 2 GiB on native Linux). If the guest writes more than that, it sees a full disk; the session is sized so that it should not exhaust host memory. Sandbox mode wants about 16 GiB of RAM on a Mac; hash mode has no such requirement.
 
 ## Scope: what the sandbox can run
 
-The guest is Linux and its CPU architecture matches the host: **arm64 on Apple Silicon**, x86-64 on an x86 Linux host. The sandbox therefore executes **Linux ELF binaries of the host architecture** (plus shell scripts and whatever else the guest's interpreters can run). **Windows malware (PE files) never runs.** An x86-64 Linux sample will not run on an Apple Silicon Mac. Hash mode works for any file type.
+The guest is Linux and its CPU architecture matches the host, so the general rule is **Linux ELF binaries of the host architecture**. Today that means **arm64 on Apple Silicon** only: x86-64 sandboxing is **not shipped yet** (the guest artifacts are aarch64-only). The sandbox executes **Linux ELF binaries of the host architecture** (plus shell scripts and whatever else the guest's interpreters can run). **Windows malware (PE files) never runs.** An x86-64 Linux sample will not run on an Apple Silicon Mac. Hash mode works for any file type.
 
 ## Install
 
@@ -83,6 +83,8 @@ scripts/install-linux.sh --dry-run   # show the plan, change nothing
 This installs pinned Firecracker and jailer v1.18.0 into `/usr/local/bin` (SHA-256 verified), installs `fuuin` there, and runs `fuuin --doctor`. On Linux there is no Lima layer: `fuuin --sandbox` runs the runner under `sudo` on the same machine, which the jailer needs.
 
 **Architecture note.** The guest artifacts are published for **aarch64 only** at present. On an x86-64 Linux host the installer works and hash mode works, but `--sandbox` stops with a clear message that x86-64 guest artifacts are not available yet.
+
+**Known limitations.** While the GitHub repository is private, the runner's guest-artifact download uses the `gh` CLI and runs as root (under `sudo`), so it needs `gh` authenticated for root, or `FUUIN_ASSET_DIR` pre-seeded with the kernel, rootfs and persona files, or the repository made public. Otherwise the first `--sandbox` will fail at the download step.
 
 **Status of the native Linux path.** It is implemented and its platform selection, argument building, staging and password handoff are unit-tested, but it has not yet been run end to end on a Linux/KVM host. The macOS path has been exercised against a live Lima VM.
 
