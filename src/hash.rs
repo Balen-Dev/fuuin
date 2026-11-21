@@ -11,7 +11,11 @@ const CHUNK_SIZE: usize = 64 * 1024;
 /// The file is streamed in fixed 64 KiB chunks, so memory use is constant
 /// regardless of file size.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    sha256_reader(File::open(path)?)
+}
+
+/// [`sha256_file`] over any reader, such as an already-open file.
+pub fn sha256_reader(mut file: impl Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
     loop {

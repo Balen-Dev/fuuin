@@ -1,0 +1,224 @@
+//! `meta.json`: the per-session summary written into the evidence folder.
+
+use super::transcript::is_shutdown_command;
+use crate::sandbox::runner::console::ExitReason;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::ExitStatus;
+
+/// Every file in the folder is observed by the host, never the guest.
+pub const HOST_OBSERVED: &str = "host-observed";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleMeta {
+    pub name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsMeta {
+    /// `"on"` or `"off"`.
+    pub net: String,
+    pub user: String,
+    pub hostname: String,
+    pub lived_in: bool,
+    pub cpus: u32,
+    pub mem_mib: u32,
+    pub disk_gib: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndMeta {
+    pub reason: String,
+    pub unexpected: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMeta {
+    pub bytes: u64,
+    pub source: String,
+    pub format: String,
+    pub accuracy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Meta {
+    pub fuuin_version: String,
+    pub session_id: String,
+    pub name: String,
+    pub sample: SampleMeta,
+    pub started: String,
+    pub ended: Option<String>,
+    pub settings: SettingsMeta,
+    pub end: Option<EndMeta>,
+    pub files: BTreeMap<String, FileMeta>,
+    pub notes: Vec<String>,
+}
+
+/// The `format` of a file in the folder, from its extension.
+pub fn format_of(file_name: &str) -> &'static str {
+    let ext = file_name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "log" => "text",
+        "jsonl" => "jsonl",
+        "json" => "json",
+        e if e.starts_with("pcap") => "pcap",
+        _ => "text",
+    }
+}
+
+/// Process exit code of a session that ended unexpectedly.
+pub const UNEXPECTED_END_EXIT: u8 = 3;
+
+/// The `end` block for a session that ended for `reason`, with
+/// Firecracker's exit status (if it had exited) and the analyst's last
+/// logged command. A guest that shut down is expected only after a
+/// shutdown command and with Firecracker exiting cleanly.
+pub fn classify_end(
+    reason: ExitReason,
+    fc_status: Option<ExitStatus>,
+    last_command: Option<&str>,
+) -> EndMeta {
+    let end = |reason: &str, unexpected: bool, detail: String| EndMeta {
+        reason: reason.to_string(),
+        unexpected,
+        detail,
+    };
+    match reason {
+        ExitReason::Detached => end("detached", false, String::new()),
+        ExitReason::Signal => end("signal", false, String::new()),
+        ExitReason::GuestExited => match (fc_status, last_command) {
+            (Some(st), _) if !st.success() => {
+                end("error", true, format!("Firecracker exited: {st}"))
+            }
+            (_, Some(cmd)) if is_shutdown_command(cmd) => end(
+                "guest_exited",
+                false,
+                format!("the guest shut down after {cmd}"),
+            ),
+            _ => end(
+                "guest_exited",
+                true,
+                "the guest shut down without a detach".to_string(),
+            ),
+        },
+    }
+}
+
+/// The `end` block of `<session_dir>/meta.json`, if the file reads and parses.
+pub fn read_end(session_dir: &Path) -> Option<EndMeta> {
+    let bytes = std::fs::read(session_dir.join("meta.json")).ok()?;
+    serde_json::from_slice::<Meta>(&bytes).ok()?.end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn sample_meta(end: Option<EndMeta>) -> Meta {
+        Meta {
+            fuuin_version: "0.0.0".into(),
+            session_id: "abc123".into(),
+            name: "fuuin_x_2026-11-21_10-00-00".into(),
+            sample: SampleMeta {
+                name: "x".into(),
+                sha256: "00".repeat(32),
+                size: 3,
+            },
+            started: "2026-11-21T10:00:00Z".into(),
+            ended: None,
+            settings: SettingsMeta {
+                net: "off".into(),
+                user: "alice".into(),
+                hostname: "web-02".into(),
+                lived_in: false,
+                cpus: 2,
+                mem_mib: 1024,
+                disk_gib: 4,
+            },
+            end,
+            files: BTreeMap::new(),
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn meta_round_trips_and_read_end() {
+        let dir = std::env::temp_dir().join(format!("fuuin-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let end = EndMeta {
+            reason: "detached".into(),
+            unexpected: false,
+            detail: String::new(),
+        };
+        let m = sample_meta(Some(end.clone()));
+        let json = serde_json::to_vec_pretty(&m).unwrap();
+        assert_eq!(serde_json::from_slice::<Meta>(&json).unwrap(), m);
+        std::fs::write(dir.join("meta.json"), json).unwrap();
+        assert_eq!(read_end(&dir), Some(end));
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(read_end(&empty), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn end(reason: &str, unexpected: bool, detail: &str) -> EndMeta {
+        EndMeta {
+            reason: reason.into(),
+            unexpected,
+            detail: detail.into(),
+        }
+    }
+
+    #[test]
+    fn classify_end_rules() {
+        use std::os::unix::process::ExitStatusExt;
+        let ok = Some(ExitStatus::from_raw(0));
+        let code1 = ExitStatus::from_raw(1 << 8);
+        assert_eq!(
+            classify_end(ExitReason::Detached, None, Some("ls")),
+            end("detached", false, "")
+        );
+        assert_eq!(
+            classify_end(ExitReason::Signal, None, None),
+            end("signal", false, "")
+        );
+        assert_eq!(
+            classify_end(ExitReason::GuestExited, ok, Some("poweroff")),
+            end("guest_exited", false, "the guest shut down after poweroff")
+        );
+        assert_eq!(
+            classify_end(ExitReason::GuestExited, None, Some("sudo poweroff")),
+            end(
+                "guest_exited",
+                false,
+                "the guest shut down after sudo poweroff"
+            )
+        );
+        assert_eq!(
+            classify_end(ExitReason::GuestExited, ok, Some("ls")),
+            end("guest_exited", true, "the guest shut down without a detach")
+        );
+        assert_eq!(
+            classify_end(ExitReason::GuestExited, None, None),
+            end("guest_exited", true, "the guest shut down without a detach")
+        );
+        assert_eq!(
+            classify_end(ExitReason::GuestExited, Some(code1), Some("poweroff")),
+            end("error", true, &format!("Firecracker exited: {code1}"))
+        );
+        assert_eq!(UNEXPECTED_END_EXIT, 3);
+    }
+
+    #[test]
+    fn formats_from_extension() {
+        assert_eq!(format_of("console.log"), "text");
+        assert_eq!(format_of("commands.jsonl"), "jsonl");
+        assert_eq!(format_of("dns.json"), "json");
+        assert_eq!(format_of("capture.pcap"), "pcap");
+        assert_eq!(format_of("capture.pcap12"), "pcap");
+    }
+}

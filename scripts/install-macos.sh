@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fuuin macOS installer: creates/starts the "fuuin" Lima VM (Firecracker host),
-# builds the Linux runner inside it, builds the macOS CLI, and runs --doctor.
+# builds the Linux runner inside it, installs the runner's packages there
+# (tcpdump for existing VMs), builds the macOS CLI, and runs --doctor.
 # Idempotent: re-running on a running instance only rebuilds and reinstalls.
 set -euo pipefail
 
@@ -48,6 +49,12 @@ limactl shell "$INSTANCE" -- mkdir -p fuuin-src
 echo "Building the runner inside the VM..."
 limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && CARGO_TARGET_DIR=$HOME/fuuin-target cargo build --release'
 limactl shell "$INSTANCE" -- sudo install -m 0755 fuuin-target/release/fuuin /usr/local/bin/fuuin
+# VMs created before session evidence lack tcpdump (packet capture); new ones
+# get it from lima/fuuin.yaml. apt-get keeps an installed package as is.
+echo "Installing the runner's packages in the VM..."
+# The package lists may be stale (or absent) in an old VM: refresh them first.
+limactl shell "$INSTANCE" -- sudo env DEBIAN_FRONTEND=noninteractive apt-get update
+limactl shell "$INSTANCE" -- sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tcpdump
 
 # 6. Host binary
 echo "Building the macOS binary..."

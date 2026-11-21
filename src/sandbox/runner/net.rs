@@ -12,7 +12,7 @@ use crate::cli::NetChoice;
 use crate::persona::random_u64;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Guest-side network parameters, handed to the guest's init on the kernel
@@ -153,7 +153,7 @@ pub(crate) fn guest_net(octet: u8, choice: NetChoice, host_dns: Option<&str>) ->
     }
 }
 
-fn argv(words: &[&str]) -> Vec<String> {
+pub(crate) fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
 
@@ -276,7 +276,7 @@ pub(crate) fn rules_cleanup_for(
 const IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
 /// Shared record of `ip_forward`'s value before any session changed it.
 /// Root-only (`/run/fuuin` is 0700), mode 0600.
-const FORWARD_MARKER: &str = "/run/fuuin/ip_forward.orig";
+pub(crate) const FORWARD_MARKER: &str = "/run/fuuin/ip_forward.orig";
 
 /// What a session does to `ip_forward` at setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,7 +334,7 @@ pub(crate) fn forward_teardown_action(
 }
 
 /// Runs a host networking command with an empty environment.
-fn host(argv: &[String]) -> io::Result<()> {
+pub(crate) fn host(argv: &[String]) -> io::Result<()> {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .env_clear()
@@ -342,7 +342,7 @@ fn host(argv: &[String]) -> io::Result<()> {
     run_quiet(&mut cmd, &argv.join(" "))
 }
 
-fn host_out(argv: &[&str]) -> io::Result<String> {
+pub(crate) fn host_out(argv: &[&str]) -> io::Result<String> {
     let out = Command::new(argv[0])
         .args(&argv[1..])
         .env_clear()
@@ -414,7 +414,7 @@ fn write_forward_marker() -> io::Result<()> {
     }
 }
 
-fn restore_forward_from_marker() -> io::Result<()> {
+pub(crate) fn restore_forward_from_marker() -> io::Result<()> {
     let v = fs::read_to_string(FORWARD_MARKER)?;
     let v = match v.trim() {
         "0" => "0",
@@ -427,6 +427,47 @@ fn restore_forward_from_marker() -> io::Result<()> {
     };
     fs::write(IP_FORWARD, format!("{v}\n"))?;
     fs::remove_file(FORWARD_MARKER)
+}
+
+/// `/run/fuuin/<id>.net`: what a startup sweep needs to clean up after this
+/// session if it crashes and its tap has lost its address.
+pub(crate) fn net_note_path(session_id: &str) -> PathBuf {
+    Path::new(super::session::SESSION_ROOT).join(format!("{session_id}.net"))
+}
+
+/// The note's text: `tap=`, `subnet=`, `iface=` lines (`iface` is empty
+/// for `--no-net`).
+pub(crate) fn net_note(tap: &str, subnet: &str, iface: &str) -> String {
+    format!("tap={tap}\nsubnet={subnet}\niface={iface}\n")
+}
+
+/// `(tap, subnet, iface)` from a note; `None` without a tap or subnet.
+pub fn parse_net_note(text: &str) -> Option<(String, String, String)> {
+    let (mut tap, mut subnet, mut iface) = (None, None, None);
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("tap", v)) => tap = Some(v.to_string()),
+            Some(("subnet", v)) => subnet = Some(v.to_string()),
+            Some(("iface", v)) => iface = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    let tap = tap.filter(|t| !t.is_empty())?;
+    let subnet = subnet.filter(|t| !t.is_empty())?;
+    Some((tap, subnet, iface.unwrap_or_default()))
+}
+
+fn write_net_note(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    f.write_all(text.as_bytes())
 }
 
 /// A session's tap device and firewall rules. Removed by
@@ -442,6 +483,10 @@ pub struct NetHandle {
     cleanup: Vec<Vec<String>>,
     /// This session turned `ip_forward` on (from 0).
     changed_forward: bool,
+    /// The `.net` note, while it exists.
+    note: Option<PathBuf>,
+    /// Rules were kept or failed to go: the note stays for the sweep.
+    left_behind: bool,
 }
 
 impl NetHandle {
@@ -489,6 +534,7 @@ impl NetHandle {
                         left.push(rule);
                     }
                 }
+                self.left_behind |= !left.is_empty();
                 self.cleanup = left;
             } else {
                 let why = if vm_stopped {
@@ -508,6 +554,7 @@ impl NetHandle {
                     msg.push_str("\n  ");
                     msg.push_str(&rule.join(" "));
                 }
+                self.left_behind = true;
                 problems.push(msg);
             }
         }
@@ -523,6 +570,17 @@ impl NetHandle {
             match done {
                 Ok(()) => self.changed_forward = false,
                 Err(e) => problems.push(format!("ip_forward not restored: {e}")),
+            }
+        }
+        if !self.tap_created
+            && self.cleanup.is_empty()
+            && !self.left_behind
+            && let Some(note) = &self.note
+        {
+            match fs::remove_file(note) {
+                Ok(()) => self.note = None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => self.note = None,
+                Err(e) => problems.push(format!("{} not removed: {e}", note.display())),
             }
         }
         if problems.is_empty() {
@@ -592,12 +650,18 @@ pub fn setup_net(session_id: &str, choice: NetChoice) -> io::Result<NetHandle> {
         tap_created: false,
         cleanup: Vec::new(),
         changed_forward: false,
+        note: None,
+        left_behind: false,
     };
+    let subnet = format!("172.16.{octet}.0/30");
     let (uid, gid) = (JAIL_UID.to_string(), JAIL_GID.to_string());
     host(&argv(&[
         "ip", "tuntap", "add", "dev", &tap, "mode", "tap", "user", &uid, "group", &gid,
     ]))?;
     h.tap_created = true;
+    let note = net_note_path(session_id);
+    h.note = Some(note.clone());
+    write_net_note(&note, &net_note(&tap, &subnet, &iface))?;
     // IPv4 only: no link-local IPv6 path between guest and host.
     fs::write(format!("/proc/sys/net/ipv6/conf/{tap}/disable_ipv6"), "1\n").or_else(|e| {
         if Path::new("/proc/sys/net/ipv6").exists() {
@@ -606,7 +670,6 @@ pub fn setup_net(session_id: &str, choice: NetChoice) -> io::Result<NetHandle> {
             Ok(())
         }
     })?;
-    let subnet = format!("172.16.{octet}.0/30");
     // Rules before the link comes up, so no packet passes unfiltered.
     h.add_rules(choice, &subnet, &iface)?;
     let marker = Path::new(FORWARD_MARKER).exists();
@@ -670,6 +733,25 @@ mod tests {
             lows.insert([b[3], b[4], b[5]]);
         }
         assert!(lows.len() > 150, "lower bytes not random enough");
+    }
+
+    #[test]
+    fn net_note_round_trip() {
+        let text = net_note("fc-a1b2c3", "172.16.33.0/30", "eth0");
+        assert_eq!(text, "tap=fc-a1b2c3\nsubnet=172.16.33.0/30\niface=eth0\n");
+        assert_eq!(
+            parse_net_note(&text),
+            Some((
+                "fc-a1b2c3".to_string(),
+                "172.16.33.0/30".to_string(),
+                "eth0".to_string()
+            ))
+        );
+        // Off sessions name no outbound interface.
+        let off = net_note("fc-a1b2c3", "172.16.33.0/30", "");
+        assert_eq!(parse_net_note(&off).map(|t| t.2), Some(String::new()));
+        assert_eq!(parse_net_note("tap=fc-a1b2c3\n"), None);
+        assert_eq!(parse_net_note(""), None);
     }
 
     #[test]

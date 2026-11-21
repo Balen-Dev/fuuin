@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 
 /// Name of the Lima instance Fuuin owns.
 pub const INSTANCE: &str = "fuuin";
@@ -164,6 +164,16 @@ pub fn shell_with_stdin(name: &str, argv: &[&str], input: &[u8]) -> io::Result<O
         .and_then(|mut s| s.write_all(input));
     let out = child.wait_with_output()?;
     written.map(|()| out)
+}
+
+/// Run `argv` inside the VM with its stdout and stderr piped to the caller
+/// and stdin closed, for output too large to buffer.
+pub fn shell_stream(name: &str, argv: &[&str]) -> io::Result<Child> {
+    shell_cmd(name, argv)?
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
 }
 
 /// Run `argv` inside the VM attached to this terminal.

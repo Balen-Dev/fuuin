@@ -5,6 +5,7 @@ pub mod file_input;
 pub mod menus;
 pub mod prompt;
 pub mod settings;
+pub mod shell;
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -54,6 +55,8 @@ pub trait Actions {
     fn check(&mut self, file: &Path, key: &str, cancel: &AtomicBool) -> CheckResult;
     fn sandbox(&mut self, req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> SandboxOutcome;
     fn doctor(&mut self) -> ExitCode;
+    /// Opens the analyst's shell inside `dir` and waits for it to exit.
+    fn open_shell(&mut self, dir: &Path) -> std::io::Result<()>;
 }
 
 /// The real actions. `stop` is the process stop flag set by SIGINT/SIGTERM/
@@ -90,11 +93,16 @@ impl Actions for RealActions {
     fn doctor(&mut self) -> ExitCode {
         crate::doctor::run_doctor()
     }
+    fn open_shell(&mut self, dir: &Path) -> std::io::Result<()> {
+        shell::open_in(dir).map(|_| ())
+    }
 }
 
 const ASK_ACTION: &str = "What do you want to do?";
 const ASK_FILE: &str = "Which file?";
 const ASK_NEXT: &str = "What next?";
+const ASK_SESSION: &str = "Past sessions";
+const NO_SESSIONS: &str = "No sessions yet. Run a sandbox first.";
 const ASK_KEY: &str = "VirusTotal API key";
 const KEEP_KEY: &str = "To keep it, add to your shell profile: export FUUIN_VT_API_KEY=…";
 const NO_KEY: &str = "No VirusTotal key, so only the hash was computed. Get a free key at \
@@ -111,8 +119,18 @@ enum State {
         file: PathBuf,
         items: Vec<(Next, Item)>,
     },
-    AfterSandbox(SandboxRequest),
+    AfterSandbox {
+        req: SandboxRequest,
+        /// The run's session folder, if evidence was saved.
+        evidence: Option<PathBuf>,
+    },
     AfterDoctor,
+    /// The saved session folders in `dir`.
+    Sessions {
+        dir: PathBuf,
+    },
+    /// Leave Fuuin for the analyst's shell inside this folder.
+    OpenShell(PathBuf),
 }
 
 /// Wraps the prompter to remember whether the user left at a question.
@@ -156,7 +174,7 @@ impl Prompter for Tracking<'_> {
         let r = self.inner.confirm(prompt, default);
         self.track(r)
     }
-    fn list(&mut self, prompt: &str, rows: &[(String, String)]) -> Result<(), Cancel> {
+    fn list(&mut self, prompt: &str, rows: &[(String, String)]) -> Result<usize, Cancel> {
         let r = self.inner.list(prompt, rows);
         self.track(r)
     }
@@ -211,6 +229,11 @@ struct Session<'a> {
     checked: HashSet<PathBuf>,
     last_report: Option<Report>,
     last_code: Option<ExitCode>,
+    /// Where saved session folders live.
+    sessions_dir: PathBuf,
+    /// Set when the loop ended by handing over to a shell: the exit code,
+    /// with the closing line already written.
+    finished: Option<ExitCode>,
 }
 
 impl Session<'_> {
@@ -235,6 +258,9 @@ impl Session<'_> {
                 match items.get(i).map(|(a, _)| *a).unwrap_or(Action::Quit) {
                     Action::Check => Ok(State::AskFile(Action::Check)),
                     Action::Sandbox => Ok(State::AskFile(Action::Sandbox)),
+                    Action::Sessions => Ok(State::Sessions {
+                        dir: self.sessions_dir.clone(),
+                    }),
                     Action::Doctor => Ok(State::Doctor),
                     Action::Quit => Err(Cancel),
                 }
@@ -269,9 +295,14 @@ impl Session<'_> {
                 Next::CheckAnother => Ok(State::AskFile(Action::Check)),
                 _ => Err(Cancel),
             },
-            State::AfterSandbox(req) => {
-                let items = menus::next_after_sandbox(self.checked.contains(&req.file));
+            State::AfterSandbox { req, evidence } => {
+                let items =
+                    menus::next_after_sandbox(self.checked.contains(&req.file), evidence.is_some());
                 match self.pick(ASK_NEXT, &items)? {
+                    Next::GoToFolder => match evidence {
+                        Some(dir) => Ok(State::OpenShell(dir)),
+                        None => Err(Cancel),
+                    },
                     Next::SandboxAgain => Ok(State::Sandbox(req)),
                     Next::CheckThis => Ok(State::Check(req.file)),
                     Next::CheckAnother => Ok(State::AskFile(Action::Check)),
@@ -282,6 +313,56 @@ impl Session<'_> {
                 Next::Menu => Ok(State::Menu),
                 _ => Err(Cancel),
             },
+            State::Sessions { dir } => self.sessions(&dir),
+            State::OpenShell(dir) => {
+                let name = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dir.display().to_string());
+                self.put(&rail::outro_with(&format!("opening {}", sanitize(&name))));
+                let code = match self.a.open_shell(&dir) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        let msg = format!("could not open a shell: {e}");
+                        self.put(&rail::error(&sanitize(&msg), ""));
+                        ExitCode::from(1)
+                    }
+                };
+                self.finished = Some(code);
+                Err(Cancel)
+            }
+        }
+    }
+
+    /// The past-sessions list: a pick opens a shell there; Esc, an empty
+    /// list or an unreadable folder go back to the menu.
+    fn sessions(&mut self, dir: &Path) -> Result<State, Cancel> {
+        let entries = match crate::home::list_sessions(dir) {
+            Ok(e) => e,
+            Err(e) => {
+                let msg = format!("could not read {}: {e}", dir.display());
+                self.put(&rail::error(&sanitize(&msg), ""));
+                self.put(&"│".dimmed().to_string());
+                return Ok(State::Menu);
+            }
+        };
+        if entries.is_empty() {
+            self.put(&rail::note(NO_SESSIONS));
+            self.put(&"│".dimmed().to_string());
+            return Ok(State::Menu);
+        }
+        let rows: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| (sanitize(&e.name), String::new()))
+            .collect();
+        match self.p.list(ASK_SESSION, &rows) {
+            Ok(i) => Ok(entries
+                .into_iter()
+                .nth(i)
+                .map_or(State::Menu, |e| State::OpenShell(e.path))),
+            // A broken terminal leaves; Esc goes back to the menu.
+            Err(Cancel) if self.p.failed() => Err(Cancel),
+            Err(Cancel) => Ok(State::Menu),
         }
     }
 
@@ -389,20 +470,26 @@ impl Session<'_> {
         }
         self.last_code = Some(outcome.code);
         self.put(&"│".dimmed().to_string());
-        Ok(State::AfterSandbox(req))
+        Ok(State::AfterSandbox {
+            req,
+            evidence: outcome.evidence,
+        })
     }
 }
 
 /// The guided loop: intro, the prefilled steps, actions and "What next?",
-/// until the user quits or leaves at a question. Returns 1 if a prompt
-/// failed (a terminal error, not Esc), else `SUCCESS` if no action ran,
-/// else the last action's exit code.
+/// until the user quits, leaves at a question, or opens a session folder.
+/// Returns 1 if a prompt failed (a terminal error, not Esc); after opening a
+/// session folder, 0 (or 1 if the shell could not start); else `SUCCESS` if
+/// no action ran, else the last action's exit code. Past sessions are
+/// listed from `sessions_dir`.
 pub fn run_with(
     start: Start,
     p: &mut dyn Prompter,
     a: &mut dyn Actions,
     out: &mut dyn Write,
     env_key: Option<String>,
+    sessions_dir: PathBuf,
 ) -> ExitCode {
     let mut s = Session {
         p,
@@ -412,6 +499,8 @@ pub fn run_with(
         checked: HashSet::new(),
         last_report: None,
         last_code: None,
+        sessions_dir,
+        finished: None,
     };
     s.put(&rail::intro(env!("CARGO_PKG_VERSION")));
     s.put(&"│".dimmed().to_string());
@@ -444,6 +533,9 @@ pub fn run_with(
     while let Ok(next) = s.step(state) {
         state = next;
     }
+    if let Some(code) = s.finished {
+        return code;
+    }
     s.put(&rail::outro());
     if s.p.failed() {
         return ExitCode::from(1);
@@ -463,7 +555,11 @@ pub fn run(start: Start) -> ExitCode {
     let mut p = ClackPrompter::new();
     let mut a = RealActions { stop };
     let mut out = std::io::stdout();
-    run_with(start, &mut p, &mut a, &mut out, env_key)
+    // Without a home folder there are no sessions to list: an empty path
+    // reads as missing, so the screen says "No sessions yet" instead of
+    // failing the whole menu.
+    let sessions_dir = crate::home::sessions_dir().unwrap_or_default();
+    run_with(start, &mut p, &mut a, &mut out, env_key, sessions_dir)
 }
 
 #[cfg(test)]
@@ -486,6 +582,12 @@ mod tests {
         /// (request after settings, net, password) per sandbox run.
         sandboxes: Vec<(SandboxRequest, NetChoice, String)>,
         doctors: usize,
+        /// Folders passed to `open_shell`.
+        opened: Vec<PathBuf>,
+        /// `open_shell` fails when set.
+        open_fails: bool,
+        /// The evidence folder a sandbox run reports.
+        evidence: Option<PathBuf>,
     }
 
     impl Actions for FakeActions {
@@ -505,6 +607,7 @@ mod tests {
                 code: ExitCode::FAILURE,
                 elapsed: Duration::ZERO,
                 clean: false,
+                evidence: None,
             };
             let mut r = req.clone();
             let defaults = Resources {
@@ -524,11 +627,19 @@ mod tests {
                 code: ExitCode::SUCCESS,
                 elapsed: Duration::from_secs(5),
                 clean: true,
+                evidence: self.evidence.clone(),
             }
         }
         fn doctor(&mut self) -> ExitCode {
             self.doctors += 1;
             ExitCode::SUCCESS
+        }
+        fn open_shell(&mut self, dir: &Path) -> std::io::Result<()> {
+            self.opened.push(dir.to_path_buf());
+            if self.open_fails {
+                return Err(std::io::Error::other("no shell"));
+            }
+            Ok(())
         }
     }
 
@@ -547,15 +658,37 @@ mod tests {
         }
     }
 
+    /// A sessions folder that never exists, for tests that do not list it.
+    fn no_sessions() -> PathBuf {
+        PathBuf::from("/nonexistent/fuuin-test/sessions")
+    }
+
     fn drive(
         start: Start,
         answers: Vec<Answer>,
         a: &mut FakeActions,
         env_key: Option<&str>,
     ) -> (ExitCode, Vec<String>, String) {
+        drive_in(start, answers, a, env_key, no_sessions())
+    }
+
+    fn drive_in(
+        start: Start,
+        answers: Vec<Answer>,
+        a: &mut FakeActions,
+        env_key: Option<&str>,
+        sessions_dir: PathBuf,
+    ) -> (ExitCode, Vec<String>, String) {
         let mut p = Scripted::new(answers);
         let mut out = Vec::new();
-        let code = run_with(start, &mut p, a, &mut out, env_key.map(String::from));
+        let code = run_with(
+            start,
+            &mut p,
+            a,
+            &mut out,
+            env_key.map(String::from),
+            sessions_dir,
+        );
         assert!(p.answers.is_empty(), "unused answers: {:?}", p.answers);
         let text = strip(&String::from_utf8(out).unwrap()).to_string();
         (code, p.asked, text)
@@ -628,7 +761,7 @@ mod tests {
         };
         let mut p = Scripted::new(vec![Answer::Pick(2)]);
         let mut out = Vec::new();
-        let _ = run_with(start, &mut p, &mut a, &mut out, None);
+        let _ = run_with(start, &mut p, &mut a, &mut out, None, no_sessions());
         let raw = String::from_utf8(out).unwrap();
         assert!(!raw.contains("\x1b[31mEVIL"), "{raw:?}");
         assert!(!raw.contains('\u{202e}'), "{raw:?}");
@@ -647,7 +780,14 @@ mod tests {
         r.verbose = true;
         let mut p = Scripted::new(answers);
         let mut out = Vec::new();
-        let _ = run_with(Start::Sandbox(r), &mut p, &mut a, &mut out, None);
+        let _ = run_with(
+            Start::Sandbox(r),
+            &mut p,
+            &mut a,
+            &mut out,
+            None,
+            no_sessions(),
+        );
         let raw = String::from_utf8(out).unwrap();
         assert!(!raw.contains("\x1b[31mEVIL"), "{raw:?}");
         assert!(!raw.contains('\u{202e}'), "{raw:?}");
@@ -996,7 +1136,7 @@ mod tests {
         let mut a = FakeActions::default();
         let answers = vec![
             Answer::Pick(0), // Back to the menu
-            Answer::Pick(3), // Quit
+            Answer::Pick(4), // Quit
         ];
         let (code, asked, out) = drive(Start::Doctor, answers, &mut a, None);
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1004,6 +1144,131 @@ mod tests {
         assert_eq!(asked, vec!["What next?", "What do you want to do?"]);
         assert!(
             out.contains("◇  What do you want to do?\n│  Health check"),
+            "{out}"
+        );
+    }
+
+    /// A scratch `FUUIN_HOME` with a `sessions` folder holding `names`,
+    /// oldest first (each one an hour newer than the one before).
+    fn scratch_sessions(tag: &str, names: &[&str]) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("fuuin-guided-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = std::time::SystemTime::now() - Duration::from_secs(36_000);
+        for (i, n) in names.iter().enumerate() {
+            std::fs::create_dir(dir.join(n)).unwrap();
+            std::fs::File::open(dir.join(n))
+                .unwrap()
+                .set_modified(base + Duration::from_secs(3600 * i as u64))
+                .unwrap();
+        }
+        dir
+    }
+
+    const OLD: &str = "fuuin_old.bin_2026-11-20_10-00-00";
+    const NEW: &str = "fuuin_new.bin_2026-11-21_10-00-00";
+
+    #[test]
+    fn sessions_screen_lists_and_opens() {
+        let dir = scratch_sessions("open", &[OLD, NEW]);
+        let mut a = FakeActions::default();
+        // Menu → Past sessions (index 2) → the second row (newest first: OLD).
+        let answers = vec![Answer::Pick(2), Answer::Pick(1)];
+        let (code, asked, out) = drive_in(Start::Menu, answers, &mut a, None, dir.clone());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(asked, vec!["What do you want to do?", "Past sessions"]);
+        assert_eq!(a.opened, vec![dir.join(OLD)]);
+        assert!(
+            out.trim_end().ends_with(&format!("└  opening {OLD}")),
+            "{out}"
+        );
+        assert!(!out.contains("└  done"), "{out}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn sessions_open_failure_exits_one() {
+        let dir = scratch_sessions("openfail", &[NEW]);
+        let mut a = FakeActions {
+            open_fails: true,
+            ..FakeActions::default()
+        };
+        let answers = vec![Answer::Pick(2), Answer::Pick(0)];
+        let (code, _, out) = drive_in(Start::Menu, answers, &mut a, None, dir.clone());
+        assert_eq!(code, ExitCode::from(1));
+        assert!(out.contains("■  could not open a shell: no shell"), "{out}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn empty_sessions_returns_to_menu() {
+        let dir = scratch_sessions("empty", &[]);
+        std::fs::create_dir(dir.join("junk")).unwrap();
+        let mut a = FakeActions::default();
+        let answers = vec![Answer::Pick(2), Answer::Pick(4)];
+        let (code, asked, out) = drive_in(Start::Menu, answers, &mut a, None, dir.clone());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            asked,
+            vec!["What do you want to do?", "What do you want to do?"]
+        );
+        assert!(
+            out.contains("│  No sessions yet. Run a sandbox first."),
+            "{out}"
+        );
+        assert!(a.opened.is_empty());
+        // A missing folder is empty too.
+        let mut a = FakeActions::default();
+        let answers = vec![Answer::Pick(2), Answer::Pick(4)];
+        let (_, _, out) = drive(Start::Menu, answers, &mut a, None);
+        assert!(out.contains("No sessions yet."), "{out}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn esc_in_sessions_returns_to_menu() {
+        let dir = scratch_sessions("esc", &[NEW]);
+        let mut a = FakeActions::default();
+        let answers = vec![Answer::Pick(2), Answer::Cancel, Answer::Pick(4)];
+        let (code, asked, _) = drive_in(Start::Menu, answers, &mut a, None, dir.clone());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            asked,
+            vec![
+                "What do you want to do?",
+                "Past sessions",
+                "What do you want to do?"
+            ]
+        );
+        assert!(a.opened.is_empty());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn go_to_session_folder_after_sandbox() {
+        let folder = PathBuf::from("/tmp/fuuin_x_2026-11-21_10-00-00");
+        let mut a = FakeActions {
+            evidence: Some(folder.clone()),
+            ..FakeActions::default()
+        };
+        let mut r = sreq("/tmp/x");
+        r.net = Some(NetChoice::Off);
+        r.user = Some("u".into());
+        r.hostname = Some("h".into());
+        r.cpus = Some(2);
+        r.mem = Some("2G".into());
+        r.disk = Some("16G".into());
+        r.lived_in = true;
+        r.verbose = true;
+        // [GoToFolder, SandboxAgain, CheckThis, CheckAnother, Quit].
+        let answers = vec![Answer::Text("pw".into()), Answer::Pick(0)];
+        let (code, _, out) = drive(Start::Sandbox(r), answers, &mut a, None);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(a.opened, vec![folder]);
+        assert!(
+            out.trim_end()
+                .ends_with("└  opening fuuin_x_2026-11-21_10-00-00"),
             "{out}"
         );
     }

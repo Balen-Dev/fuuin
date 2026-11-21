@@ -66,16 +66,41 @@ pub fn check_existing_user(passwd: &str, user: &str) -> Result<(), String> {
     }
 }
 
-/// Sparse-copies `base` to `dest`, grows it to `disk_gib` GiB, and resizes
-/// the ext4 filesystem to fill it.
-pub fn copy_rootfs(base: &Path, dest: &Path, disk_gib: u32) -> io::Result<()> {
-    run_quiet(
-        Command::new("cp")
-            .arg("--sparse=always")
-            .arg(base)
-            .arg(dest),
-        "copy base rootfs",
-    )?;
+/// Sparse-copies the open base image `src` into a new file `dest` (never
+/// following or replacing anything there): all-zero 64 KiB blocks become
+/// holes. Reading from the already-open file means the cache path is not
+/// looked up again. The copy is verified before [`grow`].
+pub fn copy_sparse(mut src: fs::File, dest: &Path) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(dest)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut len: u64 = 0;
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf[..n].iter().all(|b| *b == 0) {
+            out.seek(SeekFrom::Current(n as i64))?;
+        } else {
+            out.write_all(&buf[..n])?;
+        }
+        len += n as u64;
+    }
+    out.set_len(len)
+}
+
+/// Grows the image at `dest` to `disk_gib` GiB and resizes the ext4
+/// filesystem to fill it.
+pub fn grow(dest: &Path, disk_gib: u32) -> io::Result<()> {
     run_quiet(
         Command::new("truncate")
             .arg("-s")
@@ -822,6 +847,27 @@ fn set_root_password(root: &Path, pw: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_sparse_keeps_bytes_and_holes() {
+        let d = std::env::temp_dir().join(format!("fuuin-sparse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let src = d.join("src");
+        let mut bytes = vec![0u8; 300 * 1024];
+        bytes[..5].copy_from_slice(b"start");
+        bytes[200 * 1024..200 * 1024 + 3].copy_from_slice(b"mid");
+        fs::write(&src, &bytes).unwrap();
+        copy_sparse(fs::File::open(&src).unwrap(), &d.join("dst")).unwrap();
+        assert_eq!(fs::read(d.join("dst")).unwrap(), bytes);
+        // Trailing zeros still count towards the length.
+        let tail = d.join("tail");
+        fs::write(&tail, [1u8, 0, 0, 0]).unwrap();
+        copy_sparse(fs::File::open(&tail).unwrap(), &d.join("tail2")).unwrap();
+        assert_eq!(fs::read(d.join("tail2")).unwrap(), [1u8, 0, 0, 0]);
+        assert!(copy_sparse(fs::File::open(&src).unwrap(), &d.join("dst")).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn usernames() {

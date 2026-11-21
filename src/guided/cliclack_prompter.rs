@@ -139,9 +139,9 @@ impl Prompter for ClackPrompter {
         self.done(cliclack::confirm(prompt).initial_value(default).interact())
     }
 
-    fn list(&mut self, prompt: &str, rows: &[(String, String)]) -> Result<(), Cancel> {
+    fn list(&mut self, prompt: &str, rows: &[(String, String)]) -> Result<usize, Cancel> {
         if rows.is_empty() {
-            return Ok(());
+            return Err(Cancel);
         }
         let items: Vec<(usize, &str, &str)> = rows
             .iter()
@@ -155,7 +155,6 @@ impl Prompter for ClackPrompter {
                 .max_rows(12)
                 .interact(),
         )
-        .map(|_| ())
     }
 }
 

@@ -12,23 +12,27 @@
 pub mod assets;
 pub mod console;
 pub mod disk;
+pub mod evidence;
 pub mod firecracker;
 pub mod net;
 pub mod rootfs;
 pub mod session;
+pub mod sweep;
 
 use crate::cli::NetChoice;
 use crate::persona;
 use crate::ui::{Phase, error_panel, note};
 use clap::Parser;
 use console::ExitReason;
+pub use evidence::meta::UNEXPECTED_END_EXIT;
+use evidence::meta::{EndMeta, classify_end};
 use firecracker::{ConsoleIo, Firecracker, JailSpec, VmConfig};
 use session::Session;
 use std::fs;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, ExitCode};
+use std::process::{ChildStdin, ChildStdout, ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -51,6 +55,10 @@ pub struct RunOpts {
     pub disk_gib: u32,
     /// Full kernel boot log on the console instead of a spinner.
     pub verbose: bool,
+    /// Where to write the session's evidence folder; `None` writes none.
+    pub evidence: Option<evidence::EvidenceSpec>,
+    /// Guest-image cache; `None` uses [`assets::default_cache_dir`].
+    pub cache_dir: Option<PathBuf>,
 }
 
 /// Arguments of the hidden `fuuin __run-sandbox` command: what the front
@@ -69,12 +77,35 @@ pub struct RunnerArgs {
     pub disk_gib: u32,
     pub verbose: bool,
     pub rail: bool,
+    pub evidence_dir: Option<PathBuf>,
+    pub session_name: Option<String>,
+    pub owner: Option<(u32, u32)>,
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl RunnerArgs {
     /// Parses the arguments that follow `__run-sandbox`.
     pub fn parse(args: &[String]) -> Result<RunnerArgs, clap::Error> {
         let r = RawRunnerArgs::try_parse_from(args)?;
+        let bad = |msg: &str| clap::Error::raw(clap::error::ErrorKind::ValueValidation, msg);
+        if let Some(n) = &r.session_name
+            && !crate::home::is_session_name(n)
+        {
+            return Err(bad(&format!(
+                "--session-name {n:?} is not a session name\n"
+            )));
+        }
+        if r.cache_dir.as_ref().is_some_and(|d| !d.is_absolute()) {
+            return Err(bad("--cache-dir must be an absolute path\n"));
+        }
+        if r.evidence_dir.is_some() && r.session_name.is_none() {
+            return Err(bad("--evidence-dir needs --session-name\n"));
+        }
+        // A named cache is the user's own folder, only ever touched as the
+        // user; without an owner it would be touched as root.
+        if r.cache_dir.is_some() && r.owner.is_none() {
+            return Err(bad("--cache-dir needs --owner\n"));
+        }
         Ok(RunnerArgs {
             sample: r.sample,
             net: r.net,
@@ -87,6 +118,10 @@ impl RunnerArgs {
             disk_gib: r.disk,
             verbose: r.verbose,
             rail: r.rail,
+            evidence_dir: r.evidence_dir,
+            session_name: r.session_name,
+            owner: r.owner,
+            cache_dir: r.cache_dir,
         })
     }
 
@@ -127,6 +162,21 @@ impl RunnerArgs {
         if self.rail {
             a.push("--rail".to_string());
         }
+        if let Some(d) = &self.evidence_dir {
+            a.extend([
+                "--evidence-dir".to_string(),
+                d.to_string_lossy().into_owned(),
+            ]);
+        }
+        if let Some(n) = &self.session_name {
+            a.extend(["--session-name".to_string(), n.clone()]);
+        }
+        if let Some((uid, gid)) = self.owner {
+            a.extend(["--owner".to_string(), format!("{uid}:{gid}")]);
+        }
+        if let Some(d) = &self.cache_dir {
+            a.extend(["--cache-dir".to_string(), d.to_string_lossy().into_owned()]);
+        }
         a
     }
 
@@ -142,6 +192,15 @@ impl RunnerArgs {
             mem_mib: self.mem_mib,
             disk_gib: self.disk_gib,
             verbose: self.verbose,
+            evidence: match (&self.evidence_dir, &self.session_name) {
+                (Some(dir), Some(name)) => Some(evidence::EvidenceSpec {
+                    dir: dir.clone(),
+                    name: name.clone(),
+                    owner: self.owner,
+                }),
+                _ => None,
+            },
+            cache_dir: self.cache_dir.clone(),
         }
     }
 }
@@ -171,6 +230,22 @@ struct RawRunnerArgs {
     verbose: bool,
     #[arg(long)]
     rail: bool,
+    #[arg(long, value_name = "PATH")]
+    evidence_dir: Option<PathBuf>,
+    #[arg(long, value_name = "NAME")]
+    session_name: Option<String>,
+    #[arg(long, value_name = "UID:GID", value_parser = parse_owner)]
+    owner: Option<(u32, u32)>,
+    #[arg(long, value_name = "PATH")]
+    cache_dir: Option<PathBuf>,
+}
+
+fn parse_owner(s: &str) -> Result<(u32, u32), String> {
+    let (u, g) = s.split_once(':').ok_or("expected uid:gid")?;
+    Ok((
+        u.parse().map_err(|_| "uid is not a number")?,
+        g.parse().map_err(|_| "gid is not a number")?,
+    ))
 }
 
 /// Where the front puts the password file, and its name prefix.
@@ -277,7 +352,21 @@ pub fn run_cli(args: &[String]) -> ExitCode {
         crate::ui::set_look(crate::ui::Look::Rail);
     }
     let stop = install_stop_handlers();
-    match session_main(parsed.opts(), Some(password), Console::Inherit, stop) {
+    let front_alerts = parsed.evidence_dir.is_some();
+    exit_code(&session_main(
+        parsed.opts(),
+        Some(password),
+        Console::Inherit,
+        stop,
+        front_alerts,
+    ))
+}
+
+/// Failure for a failed step, [`UNEXPECTED_END_EXIT`] for an unexpected
+/// end, success otherwise.
+fn exit_code(r: &Result<(ExitReason, Option<EndMeta>), ()>) -> ExitCode {
+    match r {
+        Ok((_, Some(end))) if end.unexpected => ExitCode::from(UNEXPECTED_END_EXIT),
         Ok(_) => ExitCode::SUCCESS,
         Err(()) => ExitCode::FAILURE,
     }
@@ -334,17 +423,25 @@ pub fn run(opts: RunOpts) -> ExitCode {
 
 /// [`run`] with an injectable console and stop flag (used by tests).
 pub fn run_with(opts: RunOpts, console: Console, stop: &AtomicBool) -> ExitCode {
-    match run_session(opts, console, stop) {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(()) => ExitCode::FAILURE,
-    }
+    exit_code(&run_session_meta(opts, console, stop))
 }
 
 /// [`run_with`], reporting why the console session ended. `Err` means a
 /// step failed (already reported to the user); teardown has run either way.
 #[allow(clippy::result_unit_err)]
 pub fn run_session(opts: RunOpts, console: Console, stop: &AtomicBool) -> Result<ExitReason, ()> {
-    session_main(opts, None, console, stop)
+    run_session_meta(opts, console, stop).map(|(reason, _)| reason)
+}
+
+/// [`run_session`], also returning the `end` block written to `meta.json`
+/// (`None` without an evidence folder).
+#[allow(clippy::result_unit_err)]
+pub fn run_session_meta(
+    opts: RunOpts,
+    console: Console,
+    stop: &AtomicBool,
+) -> Result<(ExitReason, Option<EndMeta>), ()> {
+    session_main(opts, None, console, stop, false)
 }
 
 /// Runs `f` inside a progress phase; on error shows `what_to_do`.
@@ -390,12 +487,20 @@ fn pick_name(
 
 /// `password` is the one read from `--password-file`; `None` falls back to
 /// `FUUIN_ROOT_PASSWORD` (the library and test entry points).
+/// `front_alerts`: the front shows the unexpected-end alert, not the runner.
 fn session_main(
     mut opts: RunOpts,
     password: Option<String>,
     console: Console,
     stop: &AtomicBool,
-) -> Result<ExitReason, ()> {
+    front_alerts: bool,
+) -> Result<(ExitReason, Option<EndMeta>), ()> {
+    // Leftovers of crashed sessions first; only ids proven dead (no held
+    // lock, no process) are touched, so a session running in another
+    // terminal is never swept.
+    for n in sweep::sweep(&session::is_live) {
+        note(crate::ui::report::sanitize(&n));
+    }
     let password = match password.or_else(|| std::env::var(ROOT_PASSWORD_ENV).ok()) {
         Some(p) if rootfs::valid_password(&p) => p,
         _ => {
@@ -437,8 +542,39 @@ fn session_main(
             firecracker::require_binary(Path::new(FIRECRACKER_BIN))
         },
     )?;
+    // The capture is part of the evidence; without an evidence folder there
+    // is nothing to capture into.
+    if opts.evidence.is_some() {
+        step(
+            "Checking tcpdump",
+            "Install tcpdump (rerun scripts/install-macos.sh or scripts/install-linux.sh).",
+            || {
+                if evidence::pcap::tcpdump_available() {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "tcpdump not found on PATH",
+                    ))
+                }
+            },
+        )?;
+    }
 
-    let dl = assets::downloader_from_env();
+    let cache_dir = opts
+        .cache_dir
+        .clone()
+        .unwrap_or_else(assets::default_cache_dir);
+    // A cache the front named (the user's own, on Linux) is read and written
+    // only as the invoking user (`assets::AsOwner`), so nothing in it can
+    // steer root; the VM's cache stays root's.
+    let cache_owner = opts
+        .cache_dir
+        .as_ref()
+        .and(opts.evidence.as_ref())
+        .and_then(|e| e.owner);
+    let dl = assets::downloader_from_env(cache_owner);
+    let legacy = Path::new(assets::SYSTEM_CACHE_DIR);
     let assets = step(
         "Preparing guest image",
         "Check network access to the release, or set FUUIN_ASSET_DIR.",
@@ -446,11 +582,16 @@ fn session_main(
             assets::ensure_assets(
                 std::env::consts::ARCH,
                 opts.lived_in,
-                &assets::default_cache_dir(),
+                &cache_dir,
+                Some(legacy).filter(|l| *l != cache_dir),
+                cache_owner,
                 dl.as_ref(),
             )
         },
     )?;
+    for n in &assets.notes {
+        note(crate::ui::report::sanitize(n));
+    }
 
     let budget = step(
         "Sizing session memory",
@@ -497,8 +638,70 @@ fn session_main(
         }
     }
 
+    let evidence = match &opts.evidence {
+        None => None,
+        Some(spec) => {
+            let made = step(
+                "Opening evidence folder",
+                "Check that the sessions folder exists and is writable by root.",
+                || {
+                    let ev = evidence::Evidence::create(spec)?;
+                    let size = fs::metadata(&opts.sample)?.len();
+                    let sha256 = crate::hash::sha256_file(&opts.sample)?;
+                    let m = evidence::meta::Meta {
+                        fuuin_version: crate::fuuin_version().to_string(),
+                        session_id: sess.id().to_string(),
+                        name: spec.name.clone(),
+                        sample: evidence::meta::SampleMeta {
+                            name: disk::sample_file_name(&opts.sample)?,
+                            sha256,
+                            size,
+                        },
+                        started: crate::clock::rfc3339_utc(crate::clock::now_secs()),
+                        ended: None,
+                        settings: evidence::meta::SettingsMeta {
+                            net: match opts.net {
+                                NetChoice::On => "on",
+                                NetChoice::Off => "off",
+                            }
+                            .to_string(),
+                            user: user.clone(),
+                            hostname: hostname.clone(),
+                            lived_in: opts.lived_in,
+                            cpus: opts.cpus,
+                            mem_mib: opts.mem_mib,
+                            disk_gib: opts.disk_gib,
+                        },
+                        end: None,
+                        files: Default::default(),
+                        notes: Vec::new(),
+                    };
+                    ev.write_meta(&m)?;
+                    Ok((ev, m))
+                },
+            );
+            match made {
+                Ok(v) => Some(v),
+                Err(()) => {
+                    let _ = sess.teardown();
+                    return Err(());
+                }
+            }
+        }
+    };
+
+    let mut notes = Vec::new();
     let result = boot_and_attach(
-        &opts, &sess, &assets, &password, &user, &hostname, console, stop,
+        &opts,
+        &sess,
+        &assets,
+        &password,
+        &user,
+        &hostname,
+        console,
+        stop,
+        evidence.as_ref().map(|(ev, _)| ev),
+        &mut notes,
     );
     drop(password);
 
@@ -507,7 +710,58 @@ fn session_main(
         "Check `mount | grep /run/fuuin` and unmount leftovers by hand.",
         || sess.teardown(),
     );
-    torn.and(result)
+    // Only a session with evidence has a transcript to tell an expected
+    // guest shutdown (after a shutdown command) from an unexpected one.
+    let end = match (&result, &evidence) {
+        (Ok((reason, fc_status, last)), Some(_)) => {
+            Some(classify_end(*reason, *fc_status, last.as_deref()))
+        }
+        _ => None,
+    };
+    if let Some((ev, mut m)) = evidence {
+        m.ended = Some(crate::clock::rfc3339_utc(crate::clock::now_secs()));
+        m.notes.extend(notes);
+        m.files = ev
+            .file_sizes()
+            .into_iter()
+            .filter(|(n, _)| n != "meta.json" && n != "meta.json.tmp")
+            .map(|(n, bytes)| {
+                let format = evidence::meta::format_of(&n).to_string();
+                let accuracy = (n == evidence::fsdiff::FILE_NAME)
+                    .then(|| evidence::fsdiff::ACCURACY.to_string());
+                (
+                    n,
+                    evidence::meta::FileMeta {
+                        bytes,
+                        source: evidence::meta::HOST_OBSERVED.to_string(),
+                        format,
+                        accuracy,
+                    },
+                )
+            })
+            .collect();
+        m.end = Some(end.clone().unwrap_or_else(|| EndMeta {
+            reason: "error".to_string(),
+            unexpected: false,
+            detail: String::new(),
+        }));
+        if let Err(e) = ev.write_meta(&m) {
+            note(format!("could not finish meta.json: {e}"));
+        }
+    }
+    // Started by the front with an evidence folder, the front shows the
+    // alert itself after saving the folder; only direct (library) use
+    // shows it here.
+    if let Some(e) = end.as_ref().filter(|e| e.unexpected && !front_alerts) {
+        error_panel(
+            format!(
+                "Session ended unexpectedly: {}",
+                crate::ui::report::sanitize(&e.detail)
+            ),
+            "Evidence was saved; treat this sample as hostile.",
+        );
+    }
+    torn.and(result.map(|(reason, _, _)| (reason, end)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -520,19 +774,42 @@ fn boot_and_attach(
     hostname: &str,
     console: Console,
     stop: &AtomicBool,
-) -> Result<ExitReason, ()> {
+    evidence: Option<&evidence::Evidence>,
+    notes: &mut Vec<String>,
+) -> Result<(ExitReason, Option<ExitStatus>, Option<String>), ()> {
     let work = sess.dir().join("work");
     let kernel = work.join("vmlinux");
     let rootfs_img = work.join("rootfs.ext4");
+    let persona_tar = work.join("persona.tar");
     let data_img = work.join("data.ext4");
 
-    step(
+    // The cache may be the user's own folder, so each artifact is verified
+    // again after it is copied into the root-owned session: what boots is
+    // exactly what the manifest pins, whatever happened in the cache since.
+    let persona = step(
         "Copying guest root filesystem",
-        "Check free RAM in the Linux VM and e2fsprogs being installed.",
+        "Check free RAM in the Linux VM and e2fsprogs being installed; \
+         a checksum mismatch means the cache changed, so run again.",
         || {
             fs::create_dir(&work)?;
-            fs::copy(&assets.kernel, &kernel)?;
-            rootfs::copy_rootfs(&assets.rootfs, &rootfs_img, opts.disk_gib)
+            // Cache files are opened as the owner, without following
+            // symlinks, and copied from the open file as root.
+            assets::copy_out(&assets.kernel, &kernel, assets.owner)?;
+            assets::verify_file(&kernel, assets.kernel_sha256)?;
+            rootfs::copy_sparse(
+                assets::open_cached(&assets.rootfs, assets.owner)?,
+                &rootfs_img,
+            )?;
+            assets::verify_file(&rootfs_img, assets.rootfs_sha256)?;
+            rootfs::grow(&rootfs_img, opts.disk_gib)?;
+            match (&assets.persona, assets.persona_sha256) {
+                (Some(src), Some(sha256)) => {
+                    assets::copy_out(src, &persona_tar, assets.owner)?;
+                    assets::verify_file(&persona_tar, sha256)?;
+                    Ok(Some(persona_tar.clone()))
+                }
+                _ => Ok(None),
+            }
         },
     )?;
     step(
@@ -546,10 +823,18 @@ fn boot_and_attach(
                 user,
                 hostname,
                 opts.lived_in,
-                assets.persona.as_deref(),
+                persona.as_deref(),
             )
         },
     )?;
+    // The disk baseline is evidence; without an evidence folder it is
+    // skipped. A failure is a note and the session goes on.
+    let baseline = evidence.and_then(|_| {
+        disk_step("Recording disk baseline", notes, |n| {
+            evidence::fsdiff::manifest(&rootfs_img, n)
+        })
+    });
+    let rootfs_path = rootfs_img.clone();
     step(
         "Building sample disk",
         "Check that e2fsprogs (mkfs.ext4) is installed on the Linux host.",
@@ -565,6 +850,18 @@ fn boot_and_attach(
         "Check that iproute2 and iptables are installed and the runner is root.",
         || net::setup_net(sess.id(), opts.net),
     )?;
+    // Declared after the network, so on an early return it is dropped
+    // (killed) before the tap goes. A capture that cannot start is a note,
+    // never the end of the session.
+    let mut capture = evidence.and_then(|ev| match start_capture(ev, netdev.tap()) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            let n = format!("packet capture unavailable: {e}");
+            note(&n);
+            notes.push(n);
+            None
+        }
+    });
 
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -605,6 +902,15 @@ fn boot_and_attach(
         },
     )?;
 
+    // A transcript that cannot be opened is noted, not fatal: the rest of
+    // the evidence is still worth having.
+    let mut transcript = evidence.and_then(|ev| match evidence::transcript::Transcript::open(ev) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            note(format!("could not open the console transcript: {e}"));
+            None
+        }
+    });
     let attached = match console {
         Console::Piped(hand) => {
             let c = fc.child_mut();
@@ -619,16 +925,53 @@ fn boot_and_attach(
             io::stdout().as_fd(),
             stop,
             opts.verbose,
+            transcript
+                .as_mut()
+                .map(|t| t as &mut dyn console::ConsoleSink),
         ),
-        Console::Bridged { input, output } => {
-            attach(&mut fc, input.as_fd(), output.as_fd(), stop, opts.verbose)
-        }
+        Console::Bridged { input, output } => attach(
+            &mut fc,
+            input.as_fd(),
+            output.as_fd(),
+            stop,
+            opts.verbose,
+            transcript
+                .as_mut()
+                .map(|t| t as &mut dyn console::ConsoleSink),
+        ),
     };
+    // Lines whose echo came without a trailing newline (a `poweroff` the
+    // guest acted on at once) are settled now, before the last command is
+    // read.
+    if let Some(t) = transcript.as_mut() {
+        t.finish();
+    }
+    if let Some(e) = transcript.as_mut().and_then(|t| t.take_error()) {
+        note(format!("the console transcript is incomplete: {e}"));
+    }
+    if let Some(n) = transcript.as_ref().and_then(|t| t.cap_note()) {
+        note(&n);
+        notes.push(n);
+    }
+    let last_command = transcript.as_ref().and_then(|t| t.last_command());
+    // Firecracker's own status if it exited by itself (before `stop`).
+    let fc_status = fc.try_wait().ok().flatten();
     let stopped = step(
         "Stopping MicroVM",
         "Kill the leftover firecracker process by hand.",
         || fc.stop(Duration::from_secs(3)),
     );
+    if let (Some(ev), Some(cap)) = (evidence, capture.take()) {
+        finish_capture(ev, cap, &netdev.guest().addr, notes);
+    }
+    if let (Some(ev), Some(before)) = (evidence, baseline.as_ref()) {
+        disk_step("Comparing guest disk", notes, |n| {
+            if stopped.is_err() {
+                return Err(io::Error::other("the MicroVM may still be running"));
+            }
+            compare_disk(ev, &rootfs_path, before, n)
+        });
+    }
     // Fail closed: if Firecracker may still be running, the tap is removed
     // but its isolation rules stay, and the error lists them.
     let vm_stopped = stopped.is_ok();
@@ -639,7 +982,7 @@ fn boot_and_attach(
     );
     let stopped = stopped.and(unplugged);
     match attached {
-        Ok(reason) => stopped.map(|()| reason),
+        Ok(reason) => stopped.map(|()| (reason, fc_status, last_command)),
         Err(e) => {
             error_panel(
                 format!("console bridge failed: {e}"),
@@ -648,6 +991,123 @@ fn boot_and_attach(
             Err(())
         }
     }
+}
+
+/// Starts tcpdump as the folder's owner (root for the VM's root-owned
+/// folder): it drops to that user before opening any capture file, so the
+/// ring files are born the owner's and a path planted in the folder can
+/// only reach what the owner could. An owner with no user name gets no
+/// capture rather than one running as root.
+fn start_capture(ev: &evidence::Evidence, tap: &str) -> io::Result<evidence::pcap::Capture> {
+    let run_as = match ev.owner() {
+        None => "root".to_string(),
+        Some((uid, _)) => evidence::pcap::user_name(uid).ok_or_else(|| {
+            io::Error::other(format!("uid {uid} has no user name for tcpdump to run as"))
+        })?,
+    };
+    let log = ev.create_file(evidence::pcap::LOG_FILE)?;
+    evidence::pcap::start(
+        tap,
+        &ev.dir().join(evidence::pcap::CAPTURE_FILE),
+        &run_as,
+        log,
+    )
+}
+
+/// Stops the capture and writes `dns.json` and `connections.json` from
+/// every rotated file. Problems become notes; none ends the session.
+fn finish_capture(
+    ev: &evidence::Evidence,
+    mut cap: evidence::pcap::Capture,
+    guest_addr: &str,
+    notes: &mut Vec<String>,
+) {
+    let mut add = |n: String| {
+        note(&n);
+        notes.push(n);
+    };
+    match cap.try_wait() {
+        Ok(Some(status)) => add(format!("packet capture stopped early: {status}")),
+        Ok(None) => {}
+        Err(e) => add(format!("packet capture stopped early: {e}")),
+    }
+    if let Err(e) = cap.stop() {
+        add(format!("could not stop the packet capture: {e}"));
+    }
+    let guest = guest_addr.split('/').next().unwrap_or(guest_addr);
+    let mut parser = evidence::dns::PcapParser::new(guest);
+    let files = evidence::pcap::rotated_files(ev.dir());
+    if let Some(n) = evidence::pcap::rollover_note(&files) {
+        add(n);
+    }
+    for f in files {
+        if let Err(e) = ev.adopt(&f) {
+            add(format!("could not make {} private: {e}", f.display()));
+        }
+        match ev.read(&f) {
+            Ok(bytes) => parser.feed(&bytes),
+            Err(e) => add(format!("could not read {}: {e}", f.display())),
+        }
+    }
+    let summary = parser.finish();
+    for (name, body) in [
+        ("dns.json", evidence::dns::dns_json(&summary)),
+        (
+            "connections.json",
+            evidence::dns::connections_json(&summary),
+        ),
+    ] {
+        let written = ev
+            .create_file(name)
+            .and_then(|mut f| io::Write::write_all(&mut f, body.as_bytes()));
+        if let Err(e) = written {
+            add(format!("could not write {name}: {e}"));
+        }
+    }
+}
+
+/// A disk-evidence step: a failure is shown, becomes a note in
+/// `meta.json`, and never ends the session.
+fn disk_step<T>(
+    label: &str,
+    notes: &mut Vec<String>,
+    f: impl FnOnce(&mut Vec<String>) -> io::Result<T>,
+) -> Option<T> {
+    let p = Phase::start(label);
+    match f(notes) {
+        Ok(v) => {
+            p.ok();
+            Some(v)
+        }
+        Err(e) => {
+            let msg = crate::ui::report::sanitize(&e.to_string());
+            p.fail(
+                &msg,
+                "The session goes on; filesystem.json is left out of the evidence.",
+            );
+            notes.push(format!("disk comparison unavailable: {msg}"));
+            None
+        }
+    }
+}
+
+/// Repairs the stopped guest's disk copy, compares it with `before`, and
+/// writes `filesystem.json`.
+fn compare_disk(
+    ev: &evidence::Evidence,
+    image: &Path,
+    before: &evidence::fsdiff::Manifest,
+    notes: &mut Vec<String>,
+) -> io::Result<()> {
+    use evidence::fsdiff;
+    fsdiff::repair(image)?;
+    let after = fsdiff::manifest(image, notes)?;
+    let mut diff = fsdiff::diff(before, &after);
+    let mut hashes = std::collections::BTreeMap::new();
+    fsdiff::hash_added(image, &mut diff, &mut hashes);
+    let body = fsdiff::render_json(&diff, &hashes, fsdiff::ACCURACY);
+    let mut f = ev.create_file(fsdiff::FILE_NAME)?;
+    io::Write::write_all(&mut f, body.as_bytes())
 }
 
 const ATTACH_HINT: &str = "Attached to the guest console. Press Ctrl-] three times within two \
@@ -661,6 +1121,7 @@ fn attach(
     output: std::os::fd::BorrowedFd<'_>,
     stop: &AtomicBool,
     verbose: bool,
+    sink: Option<&mut dyn console::ConsoleSink>,
 ) -> io::Result<ExitReason> {
     let boot = if verbose {
         note(ATTACH_HINT);
@@ -673,7 +1134,7 @@ fn attach(
             std::time::Instant::now(),
         ))
     };
-    let reason = console::bridge(fc, input, output, stop, boot);
+    let reason = console::bridge(fc, input, output, stop, boot, sink);
     // The terminal is back in cooked mode; start on a clean line.
     println!();
     if let Ok(r) = &reason {
@@ -716,7 +1177,49 @@ mod tests {
             disk_gib: 16,
             verbose: true,
             rail: true,
+            evidence_dir: Some(PathBuf::from("/var/lib/fuuin/sessions")),
+            session_name: Some("fuuin_hello_2026-11-21_10-00-00".into()),
+            owner: Some((501, 20)),
+            cache_dir: Some(PathBuf::from("/home/u/.config/fuuin/cache")),
         }
+    }
+
+    #[test]
+    fn runner_args_round_trip_evidence() {
+        let a = full();
+        let args = a.to_args();
+        assert!(args.windows(2).any(|w| w == ["--owner", "501:20"]));
+        assert_eq!(RunnerArgs::parse(&args).unwrap(), a);
+        let o = a.opts().evidence.unwrap();
+        assert_eq!(o.owner, Some((501, 20)));
+        assert_eq!(o.name, "fuuin_hello_2026-11-21_10-00-00");
+        let bad = RunnerArgs {
+            session_name: Some("../evil".into()),
+            ..full()
+        };
+        assert!(RunnerArgs::parse(&bad.to_args()).is_err());
+        let no_name = RunnerArgs {
+            session_name: None,
+            ..full()
+        };
+        assert!(RunnerArgs::parse(&no_name.to_args()).is_err());
+    }
+
+    #[test]
+    fn cache_dir_needs_an_owner() {
+        let no_owner = RunnerArgs {
+            owner: None,
+            ..full()
+        };
+        let e = RunnerArgs::parse(&no_owner.to_args()).unwrap_err();
+        assert!(e.to_string().contains("--cache-dir needs --owner"), "{e}");
+        // The macOS front passes neither.
+        let neither = RunnerArgs {
+            owner: None,
+            cache_dir: None,
+            ..full()
+        };
+        assert_eq!(RunnerArgs::parse(&neither.to_args()).unwrap(), neither);
     }
 
     fn strs(v: &[&str]) -> Vec<String> {
@@ -914,6 +1417,29 @@ mod tests {
         let d = shm("missing");
         assert!(take_password_file_in(&d, &d.join("fuuin-pw-none")).is_err());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn exit_code_for_unexpected_end_is_3() {
+        let dbg = |c: ExitCode| format!("{c:?}");
+        let end = |unexpected| EndMeta {
+            reason: "guest_exited".into(),
+            unexpected,
+            detail: String::new(),
+        };
+        assert_eq!(
+            dbg(exit_code(&Ok((ExitReason::GuestExited, Some(end(true)))))),
+            dbg(ExitCode::from(3))
+        );
+        assert_eq!(
+            dbg(exit_code(&Ok((ExitReason::GuestExited, Some(end(false)))))),
+            dbg(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            dbg(exit_code(&Ok((ExitReason::Detached, None)))),
+            dbg(ExitCode::SUCCESS)
+        );
+        assert_eq!(dbg(exit_code(&Err(()))), dbg(ExitCode::FAILURE));
     }
 
     #[test]

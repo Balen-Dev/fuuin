@@ -136,7 +136,12 @@ pub fn success(title: &str, lines: &[String]) -> String {
 }
 
 pub fn outro() -> String {
-    format!("{}  {}", "└".dimmed(), "done".dimmed())
+    outro_with("done")
+}
+
+/// The closing line with a custom message: `└  <msg>`, dim.
+pub fn outro_with(msg: &str) -> String {
+    format!("{}  {}", "└".dimmed(), msg.dimmed())
 }
 
 #[cfg(test)]
@@ -192,6 +197,7 @@ mod tests {
         );
         assert_eq!(s(&header("Verdict", Tone::Good)), "◇  Verdict");
         assert_eq!(s(&outro()), "└  done");
+        assert_eq!(s(&outro_with("opening x")), "└  opening x");
         assert!(
             s(&intro("0.1.0")).starts_with("┌  fuuin  privacy-first malware analysis · v0.1.0")
         );

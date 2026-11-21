@@ -4,10 +4,13 @@
 //! used when their SHA-256 matches the manifest embedded in this binary. A
 //! mismatch is always an error; it is never tolerated or silently retried.
 
-use crate::hash::sha256_file;
+use crate::hash::{sha256_file, sha256_reader};
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -50,12 +53,22 @@ pub fn manifest_for(arch: &str) -> Option<&'static Manifest> {
     }
 }
 
-/// Paths of verified assets in the cache.
+/// Paths of verified assets in the cache, with the pinned SHA-256 each copy
+/// taken from the cache is checked against again.
 #[derive(Debug)]
 pub struct Assets {
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
     pub persona: Option<PathBuf>,
+    pub kernel_sha256: &'static str,
+    pub rootfs_sha256: &'static str,
+    pub persona_sha256: Option<&'static str>,
+    /// Identity the cache is read as ([`open_cached`]); `None` reads as the
+    /// runner itself.
+    pub owner: Option<(u32, u32)>,
+    /// What happened to the old cache, for the user: moved artifacts, or why
+    /// they could not be moved.
+    pub notes: Vec<String>,
 }
 
 /// Fetches a named artifact to `dest`. No progress hook for now.
@@ -63,17 +76,173 @@ pub trait Downloader {
     fn fetch(&self, name: &str, dest: &Path) -> io::Result<()>;
 }
 
+/// Runs this thread's file-system access as `owner` until dropped (Linux
+/// `setfsgid` + `setfsuid`; dropping restores the previous ids, 0/0 in the
+/// root runner). With a non-zero fsuid the kernel also drops the
+/// file-system capabilities, so a cache path the user controls (a symlinked
+/// cache folder, an `XDG_CACHE_HOME` of their choosing, a planted `.part`)
+/// can only reach what the user could reach anyway.
+///
+/// fsuid is per-thread: only file operations on the thread holding the
+/// guard are affected. The runner does all cache I/O on its main thread; the
+/// only other thread at that point is the progress spinner's ticker, which
+/// touches no files and keeps root. A no-op for `None`, or when `owner` is
+/// already the effective identity.
+#[must_use]
+pub struct AsOwner {
+    prev: Option<(u32, u32)>,
+}
+
+impl AsOwner {
+    pub fn enter(owner: Option<(u32, u32)>) -> io::Result<AsOwner> {
+        let Some((uid, gid)) = owner else {
+            return Ok(AsOwner { prev: None });
+        };
+        // SAFETY: geteuid/getegid cannot fail and touch no memory.
+        let current = unsafe { (libc::geteuid(), libc::getegid()) };
+        if current == (uid, gid) {
+            return Ok(AsOwner { prev: None });
+        }
+        fsid::switch(uid, gid).map(|prev| AsOwner { prev: Some(prev) })
+    }
+}
+
+impl Drop for AsOwner {
+    fn drop(&mut self) {
+        if let Some((uid, gid)) = self.prev
+            && let Err(e) = fsid::switch(uid, gid)
+        {
+            // Failing to get back can only leave this thread with fewer
+            // rights than root; later steps then fail on their own.
+            eprintln!("fuuin: could not restore the file-system identity: {e}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod fsid {
+    use std::io;
+
+    /// Sets fsgid then fsuid, checking each took effect (the calls return
+    /// the previous id, so a second call reads back the current one).
+    /// Returns the previous `(uid, gid)`.
+    pub fn switch(uid: u32, gid: u32) -> io::Result<(u32, u32)> {
+        // SAFETY: setfsgid/setfsuid only change this thread's credentials.
+        unsafe {
+            let prev_gid = libc::setfsgid(gid) as u32;
+            if libc::setfsgid(gid) as u32 != gid {
+                libc::setfsgid(prev_gid);
+                return Err(io::Error::other(format!("setfsgid({gid}) was refused")));
+            }
+            let prev_uid = libc::setfsuid(uid) as u32;
+            if libc::setfsuid(uid) as u32 != uid {
+                libc::setfsuid(prev_uid);
+                libc::setfsgid(prev_gid);
+                return Err(io::Error::other(format!("setfsuid({uid}) was refused")));
+            }
+            Ok((prev_uid, prev_gid))
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod fsid {
+    use std::io;
+
+    pub fn switch(_uid: u32, _gid: u32) -> io::Result<(u32, u32)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "acting as another user is only supported on Linux",
+        ))
+    }
+}
+
+/// Opens `path` for reading without following a final symlink or blocking
+/// on a FIFO, and only if it is a regular file.
+fn open_regular(path: &Path) -> io::Result<File> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                io::Error::other(format!(
+                    "{} is a symbolic link; refusing to use it (remove it and run again)",
+                    path.display()
+                ))
+            } else {
+                e
+            }
+        })?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file; refusing to use it (remove it and run again)",
+            path.display()
+        )));
+    }
+    Ok(f)
+}
+
+/// Opens a cached artifact as `owner` (see [`AsOwner`]) with the checks of
+/// [`open_regular`]. The open file stays usable after the guard is gone.
+pub fn open_cached(path: &Path, owner: Option<(u32, u32)>) -> io::Result<File> {
+    let _as = AsOwner::enter(owner)?;
+    open_regular(path)
+}
+
+/// Copies the cached file at `src` (opened as `owner`) into a new file `dst`
+/// written as the runner; `dst` must not exist yet.
+pub fn copy_out(src: &Path, dst: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
+    let mut from = open_cached(src, owner)?;
+    let mut to = create_new_file(dst)?;
+    io::copy(&mut from, &mut to)?;
+    Ok(())
+}
+
+/// Creates `path` as a new file, never following or replacing anything.
+fn create_new_file(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o644)
+        .open(path)
+}
+
+/// Clears a stale regular `.part` and creates it afresh; anything else at
+/// that path (a symlink, a folder) is refused, not removed.
+fn fresh_part(part: &Path) -> io::Result<File> {
+    match fs::symlink_metadata(part) {
+        Ok(m) if m.file_type().is_file() => fs::remove_file(part)?,
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file; refusing to use it (remove it and run again)",
+                part.display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    create_new_file(part)
+}
+
 /// Ensures all required assets for `arch` are cached and verified.
+///
+/// `legacy` is an older cache directory to migrate verified artifacts from
+/// (see [`migrate_cache`]); `owner` is the identity every cache read and
+/// write runs as (see [`AsOwner`]), so the files are theirs.
 pub fn ensure_assets(
     arch: &str,
     need_persona: bool,
     cache_dir: &Path,
+    legacy: Option<&Path>,
+    owner: Option<(u32, u32)>,
     dl: &dyn Downloader,
 ) -> io::Result<Assets> {
     let manifest = manifest_for(arch).ok_or_else(|| {
         io::Error::other(format!("no guest artifacts are published for {arch} yet"))
     })?;
-    ensure_assets_with(manifest, need_persona, cache_dir, dl)
+    ensure_assets_with(manifest, need_persona, cache_dir, legacy, owner, dl)
 }
 
 /// Core of [`ensure_assets`] with an injectable manifest.
@@ -81,6 +250,8 @@ pub fn ensure_assets_with(
     manifest: &Manifest,
     need_persona: bool,
     cache_dir: &Path,
+    legacy: Option<&Path>,
+    owner: Option<(u32, u32)>,
     dl: &dyn Downloader,
 ) -> io::Result<Assets> {
     let persona_spec = if need_persona {
@@ -93,7 +264,28 @@ pub fn ensure_assets_with(
     } else {
         None
     };
-    fs::create_dir_all(cache_dir)?;
+    let lacks = {
+        let _as = AsOwner::enter(owner)?;
+        fs::create_dir_all(cache_dir)?;
+        artifacts(manifest).any(|a| fs::symlink_metadata(cache_dir.join(a.name)).is_err())
+    };
+    let mut notes = Vec::new();
+    if lacks && let Some(old) = legacy.filter(|o| *o != cache_dir && o.is_dir()) {
+        match migrate_cache(old, cache_dir, manifest, owner) {
+            Ok(moved) => notes.extend(moved.into_iter().map(|name| {
+                format!(
+                    "moved {name} from {} to {}",
+                    old.display(),
+                    cache_dir.display()
+                )
+            })),
+            Err(e) => notes.push(format!(
+                "could not move the old guest-image cache {}: {e}; downloading instead",
+                old.display()
+            )),
+        }
+    }
+    let _as = AsOwner::enter(owner)?;
     let kernel = ensure_one(&manifest.kernel, cache_dir, dl)?;
     let rootfs = ensure_one(&manifest.rootfs, cache_dir, dl)?;
     let persona = match persona_spec {
@@ -104,7 +296,96 @@ pub fn ensure_assets_with(
         kernel,
         rootfs,
         persona,
+        kernel_sha256: manifest.kernel.sha256,
+        rootfs_sha256: manifest.rootfs.sha256,
+        persona_sha256: persona_spec.map(|s| s.sha256),
+        owner,
+        notes,
     })
+}
+
+fn artifacts(manifest: &Manifest) -> impl Iterator<Item = &ArtifactSpec> {
+    [&manifest.kernel, &manifest.rootfs]
+        .into_iter()
+        .chain(manifest.persona.as_ref())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.contains("..")
+}
+
+/// Moves each manifest artifact in `old` that is a regular file (opened
+/// without following symlinks, by the runner) whose SHA-256 matches into
+/// `new`: the new file is created as `owner` (`<name>.part`, `create_new`,
+/// then renamed), the bytes are copied and hashed again on the way, and only
+/// then is the old file removed. Returns the names moved. Artifacts that are
+/// missing, not regular files, do not match, or already exist in `new` are
+/// left where they are.
+pub fn migrate_cache(
+    old: &Path,
+    new: &Path,
+    manifest: &Manifest,
+    owner: Option<(u32, u32)>,
+) -> io::Result<Vec<String>> {
+    let mut moved = Vec::new();
+    for spec in artifacts(manifest) {
+        if !valid_name(spec.name) {
+            continue;
+        }
+        let src = old.join(spec.name);
+        let mut from = match open_regular(&src) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // A symlink or non-file in the old cache is left alone.
+            Err(_) if fs::symlink_metadata(&src).is_ok() => continue,
+            Err(e) => return Err(e),
+        };
+        if sha256_reader(&mut from)? != spec.sha256 {
+            continue;
+        }
+        from.rewind()?;
+        {
+            let _as = AsOwner::enter(owner)?;
+            let dst = new.join(spec.name);
+            if fs::symlink_metadata(&dst).is_ok() {
+                continue;
+            }
+            let part = new.join(format!("{}.part", spec.name));
+            let mut to = fresh_part(&part)?;
+            let copied = copy_hashing(&mut from, &mut to).and_then(|actual| {
+                if actual == spec.sha256 {
+                    fs::rename(&part, &dst)
+                } else {
+                    Err(mismatch(&dst, spec.sha256, &actual))
+                }
+            });
+            if let Err(e) = copied {
+                let _ = fs::remove_file(&part);
+                return Err(e);
+            }
+        }
+        fs::remove_file(&src)?;
+        moved.push(spec.name.to_string());
+    }
+    Ok(moved)
+}
+
+/// Copies `from` into `to`, returning the hex SHA-256 of what was copied.
+fn copy_hashing(from: &mut File, to: &mut File) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        to.write_all(&buf[..n])?;
+    }
+    to.sync_all()?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn mismatch(path: &Path, expected: &str, actual: &str) -> io::Error {
@@ -114,34 +395,50 @@ fn mismatch(path: &Path, expected: &str, actual: &str) -> io::Error {
     ))
 }
 
+/// Ok when `path` hashes to `sha256`; otherwise the checksum-mismatch error.
+/// Used on the copies inside the session, after they leave the cache.
+pub fn verify_file(path: &Path, sha256: &str) -> io::Result<()> {
+    let actual = sha256_file(path)?;
+    if actual == sha256 {
+        Ok(())
+    } else {
+        Err(mismatch(path, sha256, &actual))
+    }
+}
+
+/// One artifact into the cache. Runs under the caller's [`AsOwner`] guard.
 fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io::Result<PathBuf> {
-    if spec.name.is_empty() || spec.name.contains('/') || spec.name.contains("..") {
+    if !valid_name(spec.name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid artifact name {:?}", spec.name),
         ));
     }
     let final_path = cache_dir.join(spec.name);
-    if final_path.exists() {
-        let actual = sha256_file(&final_path)?;
-        if actual == spec.sha256 {
-            return Ok(final_path);
+    match fs::symlink_metadata(&final_path) {
+        Ok(_) => {
+            let actual = sha256_reader(open_regular(&final_path)?)?;
+            if actual == spec.sha256 {
+                return Ok(final_path);
+            }
+            fs::remove_file(&final_path)?;
+            return Err(io::Error::other(format!(
+                "cached file {} was removed: expected sha256 {}, got {}; run again to download a fresh copy",
+                final_path.display(),
+                spec.sha256,
+                actual
+            )));
         }
-        fs::remove_file(&final_path)?;
-        return Err(io::Error::other(format!(
-            "cached file {} was removed: expected sha256 {}, got {}; run again to download a fresh copy",
-            final_path.display(),
-            spec.sha256,
-            actual
-        )));
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let part = cache_dir.join(format!("{}.part", spec.name));
-    let _ = fs::remove_file(&part);
+    drop(fresh_part(&part)?);
     if let Err(e) = dl.fetch(spec.name, &part) {
         let _ = fs::remove_file(&part);
         return Err(e);
     }
-    let actual = match sha256_file(&part) {
+    let actual = match open_regular(&part).and_then(sha256_reader) {
         Ok(h) => h,
         Err(e) => {
             let _ = fs::remove_file(&part);
@@ -159,26 +456,56 @@ fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io:
     Ok(final_path)
 }
 
-/// Default cache directory. Root uses `$XDG_CACHE_HOME/fuuin` when that is an
-/// absolute path, else `/var/cache/fuuin`; others use the user cache.
+/// The cache the Lima VM's root runner (and a root runner without a known
+/// home) has always used; on Linux it is migrated into the user's cache.
+pub const SYSTEM_CACHE_DIR: &str = "/var/cache/fuuin";
+
+/// Default cache directory when the front passes none (the Lima VM on
+/// macOS, tests). Root only gets a Fuuin home from an absolute
+/// `FUUIN_HOME`, which `sudo` does not preserve, so the VM keeps
+/// [`SYSTEM_CACHE_DIR`]; other users get `<FUUIN_HOME or ~/.config/fuuin>/cache`.
 pub fn default_cache_dir() -> PathBuf {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let is_root = unsafe { libc::geteuid() } == 0;
     let xdg = std::env::var("XDG_CACHE_HOME").ok();
     let home = std::env::var("HOME").ok();
-    cache_dir_for(is_root, xdg.as_deref(), home.as_deref())
+    let fuuin_env = std::env::var("FUUIN_HOME").ok();
+    let fuuin_home = if is_root {
+        crate::home::home_dir_from(fuuin_env.as_deref(), None)
+    } else {
+        crate::home::home_dir_from(fuuin_env.as_deref(), home.as_deref())
+    };
+    cache_dir_for(
+        is_root,
+        xdg.as_deref(),
+        home.as_deref(),
+        fuuin_home.as_deref(),
+    )
 }
 
-fn cache_dir_for(is_root: bool, xdg: Option<&str>, home: Option<&str>) -> PathBuf {
+/// Cache rules: `$XDG_CACHE_HOME/fuuin` when set (absolute, for root);
+/// otherwise `<fuuin_home>/cache` when the Fuuin home is known; otherwise
+/// [`SYSTEM_CACHE_DIR`] for root and `~/.cache/fuuin` for others.
+pub fn cache_dir_for(
+    is_root: bool,
+    xdg: Option<&str>,
+    home: Option<&str>,
+    fuuin_home: Option<&Path>,
+) -> PathBuf {
     let xdg = xdg.filter(|v| !v.is_empty());
-    if is_root {
-        return match xdg.filter(|v| Path::new(v).is_absolute()) {
-            Some(x) => PathBuf::from(x).join("fuuin"),
-            None => PathBuf::from("/var/cache/fuuin"),
-        };
-    }
+    let xdg = if is_root {
+        xdg.filter(|v| Path::new(v).is_absolute())
+    } else {
+        xdg
+    };
     if let Some(x) = xdg {
         return PathBuf::from(x).join("fuuin");
+    }
+    if let Some(f) = fuuin_home {
+        return f.join("cache");
+    }
+    if is_root {
+        return PathBuf::from(SYSTEM_CACHE_DIR);
     }
     PathBuf::from(home.unwrap_or_default())
         .join(".cache")
@@ -226,15 +553,46 @@ fn curl_args(url: &str, dest: &Path) -> Vec<OsString> {
     args
 }
 
-/// Downloads from the public GitHub release over HTTPS with `curl`. No login
-/// is needed; every file is still checked against the embedded SHA-256.
-pub struct ReleaseDownloader;
+/// How the release downloader runs curl: its arguments, and the identity it
+/// runs as (the cache owner, so `--output` only reaches what they could).
+#[derive(Debug, PartialEq, Eq)]
+pub struct CurlInvocation {
+    pub args: Vec<OsString>,
+    pub ids: Option<(u32, u32)>,
+}
+
+impl CurlInvocation {
+    fn command(&self) -> Command {
+        let mut c = Command::new("curl");
+        c.args(&self.args);
+        if let Some((uid, gid)) = self.ids {
+            // std also drops root's supplementary groups when it sets uid.
+            c.uid(uid).gid(gid);
+        }
+        c
+    }
+}
+
+fn curl_invocation(url: &str, dest: &Path, owner: Option<(u32, u32)>) -> CurlInvocation {
+    CurlInvocation {
+        args: curl_args(url, dest),
+        ids: owner,
+    }
+}
+
+/// Downloads from the public GitHub release over HTTPS with `curl`, run as
+/// `owner` when set. No login is needed; every file is still checked
+/// against the embedded SHA-256. curl writes into the `.part` path that
+/// [`ensure_assets_with`] created first (`create_new`, `O_NOFOLLOW`).
+pub struct ReleaseDownloader {
+    pub owner: Option<(u32, u32)>,
+}
 
 impl Downloader for ReleaseDownloader {
     fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
         let url = guest_artifact_url(name);
-        let out = Command::new("curl")
-            .args(curl_args(&url, dest))
+        let out = curl_invocation(&url, dest, self.owner)
+            .command()
             .output()
             .map_err(|e| match e.kind() {
                 io::ErrorKind::NotFound => io::Error::new(
@@ -253,7 +611,8 @@ impl Downloader for ReleaseDownloader {
     }
 }
 
-/// Development downloader: copies artifacts from a local directory.
+/// Development downloader: copies artifacts from a local directory. It runs
+/// under the caller's [`AsOwner`] guard, so it reads and writes as the owner.
 pub struct LocalDirDownloader(pub PathBuf);
 
 impl Downloader for LocalDirDownloader {
@@ -262,39 +621,209 @@ impl Downloader for LocalDirDownloader {
     }
 }
 
-/// `FUUIN_ASSET_DIR` selects the local downloader; otherwise the release one.
-pub fn downloader_from_env() -> Box<dyn Downloader> {
+/// `FUUIN_ASSET_DIR` selects the local downloader; otherwise the release
+/// one, running curl as `owner` when set.
+pub fn downloader_from_env(owner: Option<(u32, u32)>) -> Box<dyn Downloader> {
     match std::env::var_os("FUUIN_ASSET_DIR") {
         Some(dir) => Box::new(LocalDirDownloader(PathBuf::from(dir))),
-        None => Box::new(ReleaseDownloader),
+        None => Box::new(ReleaseDownloader { owner }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn cache_dir_root_and_user_resolution() {
+    fn cache_dir_rules() {
         use super::cache_dir_for;
-        use std::path::PathBuf;
-        assert_eq!(
-            cache_dir_for(true, Some("/srv/c"), Some("/root")),
-            PathBuf::from("/srv/c/fuuin")
+        use std::path::{Path, PathBuf};
+        let fh = Some(Path::new("/home/u/.config/fuuin"));
+        // (is_root, xdg, home, fuuin_home) -> expected
+        type Row<'a> = (
+            bool,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a Path>,
+            &'a str,
         );
-        assert_eq!(
-            cache_dir_for(true, None, Some("/root")),
-            PathBuf::from("/var/cache/fuuin")
+        let table: &[Row] = &[
+            // XDG_CACHE_HOME still wins when set.
+            (true, Some("/srv/c"), Some("/root"), fh, "/srv/c/fuuin"),
+            (false, Some("/x"), Some("/home/u"), fh, "/x/fuuin"),
+            // Otherwise <fuuin_home>/cache for everyone when known.
+            (true, None, Some("/root"), fh, "/home/u/.config/fuuin/cache"),
+            (
+                false,
+                None,
+                Some("/home/u"),
+                fh,
+                "/home/u/.config/fuuin/cache",
+            ),
+            (true, Some("rel"), None, fh, "/home/u/.config/fuuin/cache"),
+            // Root without a known home keeps the system cache.
+            (true, None, Some("/root"), None, "/var/cache/fuuin"),
+            (true, Some("rel"), None, None, "/var/cache/fuuin"),
+            (true, Some(""), None, None, "/var/cache/fuuin"),
+            // A user without a known Fuuin home keeps the user cache.
+            (false, None, Some("/home/u"), None, "/home/u/.cache/fuuin"),
+        ];
+        for (root, xdg, home, fuuin, want) in table {
+            assert_eq!(
+                cache_dir_for(*root, *xdg, *home, *fuuin),
+                PathBuf::from(want),
+                "root={root} xdg={xdg:?} home={home:?} fuuin_home={fuuin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_moves_only_verified() {
+        let old = tmp();
+        let new = tmp();
+        fs::write(old.join("k"), b"kernel").unwrap();
+        fs::write(old.join("r"), b"corrupt").unwrap();
+        let moved = migrate_cache(&old, &new, &manifest(), None).unwrap();
+        assert_eq!(moved, vec!["k".to_string()]);
+        assert_eq!(fs::read(new.join("k")).unwrap(), b"kernel");
+        assert!(!old.join("k").exists());
+        assert!(old.join("r").exists(), "corrupt artifact is left behind");
+        assert!(!new.join("r").exists());
+    }
+
+    #[test]
+    fn ensure_assets_migrates_from_the_old_cache_first() {
+        let old = tmp();
+        let new = tmp().join("cache");
+        fs::write(old.join("k"), b"kernel").unwrap();
+        fs::write(old.join("r"), b"rootfs").unwrap();
+        let f = fake(false);
+        let a = ensure_assets_with(&manifest(), false, &new, Some(&old), None, &f).unwrap();
+        assert_eq!(f.calls.get(), 0);
+        assert_eq!(a.kernel, new.join("k"));
+        assert!(!old.join("k").exists() && !old.join("r").exists());
+    }
+
+    fn me() -> Option<(u32, u32)> {
+        // SAFETY: geteuid/getegid cannot fail and touch no memory.
+        Some(unsafe { (libc::geteuid(), libc::getegid()) })
+    }
+
+    #[test]
+    fn guard_is_a_no_op_for_none_and_the_current_identity() {
+        drop(AsOwner::enter(None).unwrap());
+        drop(AsOwner::enter(me()).unwrap());
+    }
+
+    #[test]
+    fn planted_part_symlink_is_refused() {
+        let d = tmp();
+        let victim = tmp().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, d.join("k.part")).unwrap();
+        let f = fake(false);
+        let err = ensure_assets_with(&manifest(), false, &d, None, me(), &f).unwrap_err();
+        assert!(err.to_string().contains("k.part"), "{err}");
+        assert_eq!(f.calls.get(), 0);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(
+            fs::symlink_metadata(d.join("k.part"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
-        assert_eq!(
-            cache_dir_for(true, Some("rel"), None),
-            PathBuf::from("/var/cache/fuuin")
-        );
-        assert_eq!(
-            cache_dir_for(false, Some("/x"), Some("/home/u")),
-            PathBuf::from("/x/fuuin")
-        );
-        assert_eq!(
-            cache_dir_for(false, None, Some("/home/u")),
-            PathBuf::from("/home/u/.cache/fuuin")
+    }
+
+    #[test]
+    fn symlinked_final_file_is_refused() {
+        let d = tmp();
+        let target = tmp().join("kernel");
+        // Even with the right bytes, a symlink in the cache is not followed.
+        fs::write(&target, b"kernel").unwrap();
+        std::os::unix::fs::symlink(&target, d.join("k")).unwrap();
+        let f = fake(false);
+        let err = ensure_assets_with(&manifest(), false, &d, None, me(), &f).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert_eq!(f.calls.get(), 0);
+        assert_eq!(fs::read(&target).unwrap(), b"kernel");
+    }
+
+    #[test]
+    fn open_cached_refuses_links_dirs_and_fifos() {
+        let d = tmp();
+        fs::write(d.join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(d.join("file"), d.join("link")).unwrap();
+        fs::create_dir(d.join("dir")).unwrap();
+        let fifo = std::ffi::CString::new(d.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(open_cached(&d.join("file"), me()).is_ok());
+        for bad in ["link", "dir", "fifo"] {
+            assert!(open_cached(&d.join(bad), me()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn copy_out_copies_a_regular_file_into_a_new_path() {
+        let d = tmp();
+        fs::write(d.join("src"), b"kernel").unwrap();
+        copy_out(&d.join("src"), &d.join("dst"), me()).unwrap();
+        verify_file(&d.join("dst"), hex(b"kernel")).unwrap();
+        // The destination is never overwritten or followed.
+        assert!(copy_out(&d.join("src"), &d.join("dst"), me()).is_err());
+    }
+
+    #[test]
+    fn download_runs_curl_as_the_owner() {
+        let dest = Path::new("/c/k.part");
+        let inv = curl_invocation("https://example.invalid/k", dest, Some((1000, 1001)));
+        assert_eq!(inv.ids, Some((1000, 1001)));
+        assert_eq!(inv.args, curl_args("https://example.invalid/k", dest));
+        assert_eq!(curl_invocation("https://e/k", dest, None).ids, None);
+    }
+
+    #[test]
+    fn migration_failure_is_a_note_and_download_proceeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let old = tmp();
+        let new = tmp();
+        fs::write(old.join("k"), b"kernel").unwrap();
+        // A read-only old cache: the copy works, removing the old file fails.
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o555)).unwrap();
+        let f = fake(false);
+        let r = ensure_assets_with(&manifest(), false, &new, Some(&old), None, &f);
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+        let a = r.unwrap();
+        assert_eq!(a.notes.len(), 1, "{:?}", a.notes);
+        assert!(a.notes[0].contains("could not move"), "{:?}", a.notes);
+        assert_eq!(f.calls.get(), 1, "the rest is downloaded as usual");
+        assert!(old.join("k").exists(), "old copy kept when the move failed");
+        verify_file(&a.kernel, hex(b"kernel")).unwrap();
+    }
+
+    #[test]
+    fn migration_reports_moved_names_as_notes() {
+        let old = tmp();
+        let new = tmp();
+        fs::write(old.join("k"), b"kernel").unwrap();
+        let f = fake(false);
+        let a = ensure_assets_with(&manifest(), false, &new, Some(&old), None, &f).unwrap();
+        assert_eq!(f.calls.get(), 1, "only the rootfs is downloaded");
+        assert_eq!(a.notes.len(), 1);
+        assert!(a.notes[0].contains('k'), "{:?}", a.notes);
+    }
+
+    #[test]
+    fn verify_file_detects_swap() {
+        let d = tmp();
+        let p = d.join("copy");
+        fs::write(&p, b"kernel").unwrap();
+        verify_file(&p, hex(b"kernel")).unwrap();
+        fs::write(&p, b"kernex").unwrap();
+        let msg = verify_file(&p, hex(b"kernel")).unwrap_err().to_string();
+        assert!(msg.contains("checksum mismatch"), "{msg}");
+        assert!(msg.contains(&p.display().to_string()), "{msg}");
+        assert!(
+            msg.contains(hex(b"kernel")) && msg.contains(hex(b"kernex")),
+            "{msg}"
         );
     }
 
@@ -367,7 +896,7 @@ mod tests {
         fs::write(d.join("k"), b"kernel").unwrap();
         fs::write(d.join("r"), b"rootfs").unwrap();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &d, &f).unwrap();
+        let a = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap();
         assert_eq!(a.kernel, d.join("k"));
         assert!(a.persona.is_none());
         assert_eq!(f.calls.get(), 0);
@@ -378,7 +907,7 @@ mod tests {
         let d = tmp();
         fs::write(d.join("k"), b"corrupt").unwrap();
         let f = fake(false);
-        let err = ensure_assets_with(&manifest(), false, &d, &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap_err();
         let msg = err.to_string();
         let path = d.join("k");
         assert!(msg.contains(&path.display().to_string()), "{msg}");
@@ -393,7 +922,7 @@ mod tests {
     fn missing_file_is_downloaded_verified_and_no_part_left() {
         let d = tmp();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &d, &f).unwrap();
+        let a = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap();
         assert_eq!(f.calls.get(), 2);
         assert_eq!(sha256_file(&a.kernel).unwrap(), hex(b"kernel"));
         assert!(!d.join("k.part").exists());
@@ -404,7 +933,7 @@ mod tests {
     fn download_with_wrong_bytes_is_rejected_cleanly() {
         let d = tmp();
         let f = fake(true);
-        let err = ensure_assets_with(&manifest(), false, &d, &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"));
         assert!(!d.join("k.part").exists());
         assert!(!d.join("k").exists());
@@ -417,7 +946,7 @@ mod tests {
         let f = fake(false);
         let mut m = manifest();
         m.persona = None;
-        let err = ensure_assets_with(&m, true, &d, &f).unwrap_err();
+        let err = ensure_assets_with(&m, true, &d, None, None, &f).unwrap_err();
         assert!(err.to_string().contains("persona"));
         assert_eq!(f.calls.get(), 0);
     }
@@ -458,10 +987,10 @@ mod tests {
             }
         }
         let f = F(Cell::new(vec![]));
-        let a = ensure_assets_with(&m, false, &d, &f).unwrap();
+        let a = ensure_assets_with(&m, false, &d, None, None, &f).unwrap();
         assert!(a.persona.is_none());
         assert!(!f.0.take().contains(&"p".to_string()));
-        let a = ensure_assets_with(&m, true, &d, &f).unwrap();
+        let a = ensure_assets_with(&m, true, &d, None, None, &f).unwrap();
         assert_eq!(a.persona, Some(d.join("p")));
         assert_eq!(f.0.take(), vec!["p".to_string()]);
     }
@@ -471,7 +1000,7 @@ mod tests {
         let d = tmp();
         let mut m = manifest();
         m.kernel.name = "../k";
-        let err = ensure_assets_with(&m, false, &d, &fake(false)).unwrap_err();
+        let err = ensure_assets_with(&m, false, &d, None, None, &fake(false)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -479,7 +1008,7 @@ mod tests {
     fn unpublished_arch_is_error() {
         let d = tmp();
         let f = fake(false);
-        let err = ensure_assets("x86_64", false, &d, &f).unwrap_err();
+        let err = ensure_assets("x86_64", false, &d, None, None, &f).unwrap_err();
         assert!(err.to_string().contains("x86_64"));
     }
 

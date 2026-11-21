@@ -1,9 +1,18 @@
 //! End to end on the Mac: `fuuin --sandbox` drives Lima, boots a MicroVM,
-//! bridges the console, detaches, and leaves nothing behind. `#[ignore]`d.
+//! bridges the console, ends the session, saves its evidence folder on the
+//! Mac, and leaves nothing behind in the VM. `#[ignore]`d.
+//!
+//! Runs: plain and guided sessions that detach (expected end, exit 0); one
+//! where the analyst powers the guest off (expected, exit 0); one where
+//! Firecracker is killed from inside the VM (unexpected, exit 3). Each run
+//! sets `FUUIN_HOME` to a fresh temporary folder, removed afterwards, so
+//! `~/.config/fuuin` is never touched. The tests take a lock and run one at
+//! a time: they share the VM, and one of them kills Firecracker there.
 //!
 //! Needs the `fuuin` Lima VM set up by `scripts/install-macos.sh` (running or
-//! stopped), with the runner installed from this same source and the guest
-//! assets in the runner's cache dir (`/var/cache/fuuin`). Run:
+//! stopped), with the runner and `tcpdump` installed from this same source and
+//! the guest assets in the VM's cache dir (`/var/cache/fuuin` inside the VM;
+//! on macOS the guest images never leave the VM). Run:
 //!   cargo test --test sandbox_e2e -- --ignored --nocapture
 //!
 //! The front runs under a pseudo-terminal (`forkpty`) so the session sees a
@@ -13,9 +22,13 @@
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use serde_json::Value;
 
 /// A 166-byte static aarch64 ELF: write(1, "sample-ran-ok\n", 14); exit(0).
 fn tiny_elf() -> Vec<u8> {
@@ -255,41 +268,201 @@ fn in_vm(script: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn scratch() -> PathBuf {
-    let d = std::env::temp_dir().join(format!("fuuin-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d
+/// One session in the VM at a time (see the module docs).
+static VM: Mutex<()> = Mutex::new(());
+
+fn vm_lock() -> MutexGuard<'static, ()> {
+    VM.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[test]
-#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
-fn sandbox_end_to_end_no_net() {
-    let dir = scratch();
-    let sample = dir.join("hello-elf");
-    std::fs::write(&sample, tiny_elf()).unwrap();
+/// A temporary folder for one test, removed when dropped (also on failure).
+struct Scratch(PathBuf);
 
-    let mut front = PtyChild::spawn(
-        Path::new(env!("CARGO_BIN_EXE_fuuin")),
+impl Scratch {
+    fn new(label: &str) -> Scratch {
+        let d = std::env::temp_dir().join(format!("fuuin-e2e-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Scratch(d)
+    }
+
+    /// The sample, written into this folder.
+    fn sample(&self) -> PathBuf {
+        let sample = self.0.join("hello-elf");
+        std::fs::write(&sample, tiny_elf()).unwrap();
+        sample
+    }
+
+    /// A fresh, empty `FUUIN_HOME` for one run.
+    fn home(&self, run: &str) -> PathBuf {
+        let h = self.0.join(format!("home-{run}"));
+        std::fs::create_dir_all(&h).unwrap();
+        h
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fuuin() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_fuuin"))
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+/// A plain-mode sandbox run of `sample` with `home` as `FUUIN_HOME`.
+fn spawn_plain(sample: &Path, home: &Path) -> PtyChild {
+    PtyChild::spawn(
+        fuuin(),
         &[
             "--sandbox",
-            sample.to_str().unwrap(),
+            s(sample),
             "--no-net",
             "--root-password",
             "e2e-root-pw",
             "--hostname",
             "web-07",
         ],
-        &[("FUUIN_PLAIN", "1")],
+        &[("FUUIN_PLAIN", "1"), ("FUUIN_HOME", s(home))],
         &[],
+    )
+}
+
+fn read_json(path: &Path) -> Value {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn read_text(path: &Path) -> String {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The commands logged in `commands.jsonl`; every line must be JSON.
+fn logged_commands(session: &Path) -> Vec<String> {
+    read_text(&session.join("commands.jsonl"))
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l)
+                .unwrap_or_else(|e| panic!("commands.jsonl line {l:?}: {e}"))
+        })
+        .filter_map(|v| v["cmd"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The one session folder a run left under `<home>/sessions`, checked for
+/// what every session must hold. Returns the folder and its `meta.json`.
+fn the_session(home: &Path) -> (PathBuf, Value) {
+    let root = home.join("sessions");
+    let mut names: Vec<String> = std::fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("{}: {e}", root.display()))
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 1, "exactly one session folder: {names:?}");
+    let name = &names[0];
+    assert!(name.starts_with("fuuin_hello-elf_"), "folder name {name}");
+    assert!(!name.ends_with(".partial"), "export not finished: {name}");
+    let dir = root.join(name);
+    println!("----- session folder: {} -----", dir.display());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700, "session folder mode");
+
+    let sample = tiny_elf();
+    let mut files: Vec<String> = Vec::new();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let e = e.unwrap();
+        let f = e.file_name().to_string_lossy().into_owned();
+        assert!(e.file_type().unwrap().is_file(), "{f} is not a plain file");
+        assert_eq!(mode(&e.path()), 0o600, "{f} mode");
+        assert_ne!(
+            std::fs::read(e.path()).unwrap(),
+            sample,
+            "{f} is the sample"
+        );
+        files.push(f);
+    }
+    files.sort();
+    println!("files: {files:?}");
+    for f in [
+        "console.log",
+        "commands.jsonl",
+        "capture.pcap0",
+        "dns.json",
+        "connections.json",
+        "filesystem.json",
+        "meta.json",
+    ] {
+        assert!(files.iter().any(|x| x == f), "{f} missing: {files:?}");
+    }
+    assert!(!files.iter().any(|f| f.ends_with(".lock")), "lock exported");
+
+    logged_commands(&dir);
+    let pcap = std::fs::read(dir.join("capture.pcap0")).unwrap();
+    assert!(pcap.len() >= 24, "pcap header: {} bytes", pcap.len());
+    let magic = u32::from_le_bytes(pcap[..4].try_into().unwrap());
+    assert!(
+        [0xa1b2_c3d4, 0xd4c3_b2a1, 0xa1b2_3c4d, 0x4d3c_b2a1].contains(&magic),
+        "pcap magic {magic:#x}"
+    );
+    assert!(
+        read_json(&dir.join("dns.json"))["queries"].is_array(),
+        "dns.json queries"
+    );
+    assert!(
+        read_json(&dir.join("connections.json"))["connections"].is_array(),
+        "connections.json connections"
+    );
+    assert!(
+        read_json(&dir.join("filesystem.json"))["summary"].is_object(),
+        "filesystem.json summary"
     );
 
+    let meta = read_json(&dir.join("meta.json"));
+    let listed = meta["files"].as_object().expect("meta.json files");
+    assert!(!listed.is_empty(), "meta.json lists no files");
+    for (f, info) in listed {
+        assert_eq!(info["source"], "host-observed", "{f} source");
+        assert!(
+            ["text", "jsonl", "json", "pcap"].contains(&info["format"].as_str().unwrap_or("")),
+            "{f} format {}",
+            info["format"]
+        );
+        assert!(dir.join(f).is_file(), "{f} listed but not exported");
+    }
+    (dir, meta)
+}
+
+/// `meta.json`'s `end.reason` and `end.unexpected`.
+fn end_of(meta: &Value) -> (&str, bool) {
+    let end = &meta["end"];
+    (
+        end["reason"].as_str().expect("end.reason"),
+        end["unexpected"].as_bool().expect("end.unexpected"),
+    )
+}
+
+#[test]
+#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+fn sandbox_end_to_end_no_net() {
+    let _vm = vm_lock();
+    let scratch = Scratch::new("detach");
+    let sample = scratch.sample();
+    let home = scratch.home("plain");
+
+    let mut front = spawn_plain(&sample, &home);
     let at = front.wait_for("Ctrl-]", 0, Duration::from_secs(240));
     let at = front.wait_for("web-07:~$ ", at, Duration::from_secs(120));
     front.send(b"/sample/hello-elf; echo E2E-$((6*7))\r");
     let at = front.wait_for("sample-ran-ok", at, Duration::from_secs(30));
     let at = front.wait_for("E2E-42", at, Duration::from_secs(30));
     front.send(b"\x1d\x1d\x1d");
-    let code = front.wait_exit(Duration::from_secs(60));
+    let code = front.wait_exit(Duration::from_secs(120));
     let transcript = strip_ansi(&front.text());
     println!("----- transcript -----\n{transcript}\n----- end -----");
     let _ = at;
@@ -308,21 +481,64 @@ fn sandbox_end_to_end_no_net() {
     assert!(transcript.contains("Detached from the guest console."));
     assert!(transcript.contains("Session ended"), "teardown panel");
     assert!(transcript.contains("never uploaded"));
+    assert!(
+        transcript.contains("Evidence from the session was saved to"),
+        "saved-folder line"
+    );
     assert!(transcript.contains("limactl stop fuuin"), "stop hint");
     assert!(!transcript.contains("e2e-root-pw"), "password echoed");
     assert_no_leftovers();
 
+    let (session, meta) = the_session(&home);
+    assert!(
+        read_text(&session.join("console.log")).contains("sample-ran-ok"),
+        "console.log has the sample's output"
+    );
+    let cmds = logged_commands(&session);
+    assert!(
+        cmds.iter().any(|c| c.contains("/sample/hello-elf")),
+        "commands.jsonl has the sample's command: {cmds:?}"
+    );
+    assert_eq!(end_of(&meta), ("detached", false), "meta.json end");
+    for f in ["console.log", "commands.jsonl", "meta.json"] {
+        assert!(
+            !read_text(&session.join(f)).contains("e2e-root-pw"),
+            "password in {f}"
+        );
+    }
+
+    // The flags find the same folder through FUUIN_HOME.
+    let out = Command::new(fuuin())
+        .arg("--sessions")
+        .env("FUUIN_HOME", &home)
+        .output()
+        .expect("fuuin --sessions");
+    assert!(out.status.success(), "--sessions: {out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [s(&session)],
+        "--sessions output"
+    );
+    let out = Command::new(fuuin())
+        .arg("--session-dir")
+        .env("FUUIN_HOME", &home)
+        .output()
+        .expect("fuuin --session-dir");
+    assert!(out.status.success(), "--session-dir: {out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        s(&home.join("sessions")),
+        "--session-dir output"
+    );
+
     // The same run in guided mode: FUUIN_PLAIN unset, so the rail is drawn.
+    let home = scratch.home("guided");
     let mut front = PtyChild::spawn(
-        Path::new(env!("CARGO_BIN_EXE_fuuin")),
-        &[
-            "--sandbox",
-            sample.to_str().unwrap(),
-            "--no-net",
-            "--root-password",
-            "x",
-        ],
-        &[("TERM", "xterm-256color")],
+        fuuin(),
+        &["--sandbox", s(&sample), "--no-net", "--root-password", "x"],
+        &[("TERM", "xterm-256color"), ("FUUIN_HOME", s(&home))],
         &["FUUIN_PLAIN", "NO_COLOR"],
     );
     let at = front.wait_for("Settings", 0, Duration::from_secs(60));
@@ -330,9 +546,10 @@ fn sandbox_end_to_end_no_net() {
     let at = front.wait_for("Booting guest", at, Duration::from_secs(240));
     let at = front.wait_for(":~$ ", at, Duration::from_secs(120));
     front.send(b"\x1d\x1d\x1d");
-    let at = front.wait_for("What next?", at, Duration::from_secs(60));
+    let at = front.wait_for("What next?", at, Duration::from_secs(120));
     // Let the prompt finish drawing before Esc, so it is not read as part
-    // of an escape sequence.
+    // of an escape sequence. Esc, not Enter: the first item, "Go to the
+    // session folder", would start a shell.
     for _ in 0..5 {
         front.pump(Duration::from_millis(100));
     }
@@ -346,29 +563,133 @@ fn sandbox_end_to_end_no_net() {
     assert!(transcript.contains("◇  Which file?"), "prefilled file step");
     assert!(transcript.contains("✓ Booting guest"), "boot phase line");
     assert!(transcript.contains("Sandbox session ended"), "end header");
+    assert!(
+        transcript.contains("Evidence from the session was saved to"),
+        "saved-folder note"
+    );
+    assert!(
+        transcript.contains("Go to the session folder"),
+        "What next? offers the session folder"
+    );
     assert!(transcript.contains("└  done"), "outro");
     assert!(
         !transcript.contains("Booting Linux"),
         "kernel log shown without --verbose"
     );
     assert_no_leftovers();
-    let _ = std::fs::remove_dir_all(&dir);
+    let (_, meta) = the_session(&home);
+    assert_eq!(end_of(&meta), ("detached", false), "guided meta.json end");
+}
+
+/// A shutdown the analyst typed is an expected end: exit 0, not 3.
+#[test]
+#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+fn sandbox_end_to_end_poweroff_is_expected() {
+    let _vm = vm_lock();
+    let scratch = Scratch::new("poweroff");
+    let sample = scratch.sample();
+    let home = scratch.home("poweroff");
+
+    let mut front = spawn_plain(&sample, &home);
+    let at = front.wait_for("web-07:~$ ", 0, Duration::from_secs(360));
+    front.send(b"/sample/hello-elf\r");
+    let at = front.wait_for("sample-ran-ok", at, Duration::from_secs(30));
+    // The console user is not root and the guest has no sudo: become root
+    // first. The password is typed at a hidden prompt and must not be logged.
+    front.send(b"su -\r");
+    let at = front.wait_for("assword:", at, Duration::from_secs(30));
+    front.send(b"e2e-root-pw\r");
+    let at = front.wait_for(":~# ", at, Duration::from_secs(30));
+    front.send(b"poweroff\r");
+    let code = front.wait_exit(Duration::from_secs(120));
+    let transcript = strip_ansi(&front.text());
+    println!("----- poweroff transcript -----\n{transcript}\n----- end -----");
+    let _ = at;
+
+    assert_eq!(code, 0, "a typed poweroff is an expected end");
+    assert!(
+        !transcript.contains("Session ended unexpectedly"),
+        "no unexpected-end alert"
+    );
+    assert!(
+        transcript.contains("Evidence from the session was saved to"),
+        "saved-folder line"
+    );
+    assert_no_leftovers();
+
+    let (session, meta) = the_session(&home);
+    assert_eq!(end_of(&meta), ("guest_exited", false), "meta.json end");
+    let cmds = logged_commands(&session);
+    assert_eq!(
+        cmds.last().map(String::as_str),
+        Some("poweroff"),
+        "last logged command: {cmds:?}"
+    );
+    for f in ["console.log", "commands.jsonl", "meta.json"] {
+        assert!(
+            !read_text(&session.join(f)).contains("e2e-root-pw"),
+            "hidden-prompt input in {f}"
+        );
+    }
+}
+
+/// Firecracker dying under the session is an unexpected end: exit 3.
+#[test]
+#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+fn sandbox_end_to_end_killed_firecracker_is_unexpected() {
+    let _vm = vm_lock();
+    let scratch = Scratch::new("kill");
+    let sample = scratch.sample();
+    let home = scratch.home("kill");
+
+    let mut front = spawn_plain(&sample, &home);
+    let at = front.wait_for("web-07:~$ ", 0, Duration::from_secs(360));
+    front.send(b"/sample/hello-elf\r");
+    let at = front.wait_for("sample-ran-ok", at, Duration::from_secs(30));
+    // Anchored on the process name, so the pattern does not also match the
+    // `sudo`/`sh -c` command lines that carry it.
+    in_vm("sudo pkill -f '^[^ ]*firecracker --id'");
+    let code = front.wait_exit(Duration::from_secs(120));
+    let transcript = strip_ansi(&front.text());
+    println!("----- kill transcript -----\n{transcript}\n----- end -----");
+    let _ = at;
+
+    assert_eq!(code, 3, "an unexpected end exits 3");
+    assert_eq!(
+        transcript.matches("Session ended unexpectedly").count(),
+        1,
+        "unexpected-end alert, shown once (by the front)"
+    );
+    assert!(
+        transcript.contains("treat this sample as hostile"),
+        "unexpected-end hint"
+    );
+    assert_no_leftovers();
+
+    let (_, meta) = the_session(&home);
+    let (reason, unexpected) = end_of(&meta);
+    assert!(unexpected, "meta.json end.unexpected (reason {reason})");
+    assert!(
+        ["error", "guest_exited"].contains(&reason),
+        "meta.json end.reason {reason}"
+    );
 }
 
 /// Nothing of a session is left in the VM: mounts, session dirs, VMM
-/// processes or shared memory.
+/// processes, shared memory, or an evidence folder that was not exported.
 fn assert_no_leftovers() {
     let left = in_vm(
         "echo mounts:; grep /run/fuuin /proc/mounts || true; \
          echo sessions:; sudo ls -A /run/fuuin 2>/dev/null || true; \
          echo procs:; pgrep -a 'firecracker|jailer' || true; \
          echo shm:; ls -A /dev/shm | grep '^fuuin-' || true; \
+         echo evidence:; sudo ls -A /var/lib/fuuin/sessions 2>/dev/null || true; \
          echo end",
     );
     println!("----- post-run checks -----\n{left}----- end -----");
     assert_eq!(
         left.split_whitespace().collect::<Vec<_>>(),
-        ["mounts:", "sessions:", "procs:", "shm:", "end"],
+        ["mounts:", "sessions:", "procs:", "shm:", "evidence:", "end"],
         "leftovers in the VM"
     );
 }

@@ -42,6 +42,9 @@ pub fn current_platform() -> Platform {
     }
 }
 
+/// The fix for UFW dropping forwarded packets.
+pub const UFW_HINT: &str = "set DEFAULT_FORWARD_POLICY=\"ACCEPT\" in /etc/default/ufw and run sudo ufw reload, or run the sandbox with --no-net";
+
 const INSTALL_MAC: &str = "run scripts/install-macos.sh";
 const INSTALL_LINUX: &str = "run scripts/install-linux.sh";
 
@@ -85,6 +88,16 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
                 check_lima_runner,
                 "rerun scripts/install-macos.sh to rebuild the runner",
             ),
+            check(
+                "Tools in Lima",
+                check_lima_tools,
+                "in the VM run: sudo apt install iproute2 iptables e2fsprogs tcpdump util-linux",
+            ),
+            check(
+                "Unsaved sessions in the VM",
+                check_unsaved_sessions,
+                "they stay in the Linux VM under /var/lib/fuuin/sessions; run fuuin --doctor again to retry",
+            ),
         ],
         Platform::Linux => vec![
             check(
@@ -94,6 +107,17 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
             ),
             check("firecracker on PATH", check_firecracker, INSTALL_LINUX),
             check("jailer on PATH", check_jailer, INSTALL_LINUX),
+            check(
+                "Required tools",
+                check_required_tools,
+                "install the packages listed above with your package manager",
+            ),
+            check("UFW forward policy", check_ufw, UFW_HINT),
+            check(
+                "Leftovers from crashed sessions",
+                check_leftovers,
+                "the next sandbox run removes leftovers of sessions that are no longer running",
+            ),
         ],
         Platform::Unsupported => vec![check(
             "Supported platform",
@@ -218,6 +242,113 @@ fn check_lima_runner() -> CheckResult {
     }
 }
 
+/// Result of looking for the runner's tools; `hint` is the install command.
+fn tools_result(missing: &[crate::distro::Pkg], distro: &crate::distro::Distro) -> CheckResult {
+    if missing.is_empty() {
+        return CheckResult::Pass("all present".into());
+    }
+    let names: Vec<&str> = missing
+        .iter()
+        .map(|p| crate::distro::package_name(distro, *p))
+        .collect();
+    let mut msg = format!("missing packages: {}", names.join(", "));
+    if let Some(cmd) = crate::distro::install_command(distro, missing) {
+        msg.push_str(&format!(" (run: {cmd})"));
+    }
+    CheckResult::Fail(msg)
+}
+
+fn on_path(tool: &str) -> bool {
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.extend(["/usr/sbin", "/sbin"].map(std::path::PathBuf::from));
+    dirs.iter().any(|d| d.join(tool).is_file())
+}
+
+fn check_required_tools() -> CheckResult {
+    let distro = crate::distro::detect().unwrap_or(crate::distro::Distro {
+        id: String::new(),
+        like: Vec::new(),
+    });
+    let missing = crate::distro::missing(crate::distro::RUNNER_TOOLS, &on_path);
+    tools_result(&missing, &distro)
+}
+
+fn check_ufw() -> CheckResult {
+    match crate::distro::ufw_state_on_host() {
+        crate::distro::UfwState::Drop => CheckResult::Fail("DROP".into()),
+        crate::distro::UfwState::Accept => CheckResult::Pass("ACCEPT".into()),
+        crate::distro::UfwState::Inactive | crate::distro::UfwState::Unknown => {
+            CheckResult::Pass("inactive".into())
+        }
+    }
+}
+
+fn check_lima_tools() -> CheckResult {
+    let names: Vec<&str> = crate::distro::RUNNER_TOOLS
+        .iter()
+        .map(|(n, _)| *n)
+        .collect();
+    let script = format!(
+        "for c in {}; do command -v $c >/dev/null || echo $c; done",
+        names.join(" ")
+    );
+    let out = match in_vm(&["sh", "-c", &script]) {
+        Err(r) => return r,
+        Ok(o) => o,
+    };
+    let absent: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+    let ubuntu = crate::distro::Distro {
+        id: "ubuntu".into(),
+        like: vec!["debian".into()],
+    };
+    let missing = crate::distro::missing(crate::distro::RUNNER_TOOLS, &|t| {
+        !absent.iter().any(|a| a == t)
+    });
+    tools_result(&missing, &ubuntu)
+}
+
+/// The result for recovering `total` sessions, given the failures.
+fn recovery_result(total: usize, failures: &[(String, String)]) -> CheckResult {
+    match failures.first() {
+        None if total == 0 => CheckResult::Pass("none".into()),
+        None => CheckResult::Pass(format!("recovered {total}")),
+        Some((name, e)) => CheckResult::Fail(format!(
+            "recovered {} of {total}; {}: {e}",
+            total - failures.len(),
+            crate::ui::report::sanitize(name)
+        )),
+    }
+}
+
+/// Exports session folders left in the VM by runs that ended before their
+/// export.
+fn check_unsaved_sessions() -> CheckResult {
+    match instance() {
+        Ok(LimaState::Running) => {}
+        _ => return CheckResult::Skip("instance not running".into()),
+    }
+    let names = match crate::sandbox::export::list_unsaved() {
+        Ok(n) => n,
+        Err(e) => return CheckResult::Fail(e.to_string()),
+    };
+    let failures: Vec<(String, String)> = names
+        .iter()
+        .filter_map(|n| {
+            crate::sandbox::export::export_session(n)
+                .err()
+                // Another fuuin saving it is not a failure.
+                .filter(|e| !crate::sandbox::export::is_busy(e))
+                .map(|e| (n.clone(), e.to_string()))
+        })
+        .collect();
+    recovery_result(names.len(), &failures)
+}
+
 fn check_dev_kvm() -> CheckResult {
     let p = Path::new("/dev/kvm");
     if !p.exists() {
@@ -244,6 +375,35 @@ fn check_firecracker() -> CheckResult {
 
 fn check_jailer() -> CheckResult {
     host_version("jailer")
+}
+
+/// Reports leftover `fc-*` taps; never asks for sudo and never removes
+/// anything (the runner's startup sweep does, as root, once it has proven
+/// the session dead).
+fn leftover_result(taps: &[String]) -> CheckResult {
+    match taps {
+        [] => CheckResult::Pass("none".into()),
+        [one] => CheckResult::Pass(format!("{one} (the next sandbox run removes it if dead)")),
+        many => CheckResult::Pass(format!(
+            "{} (the next sandbox run removes them if dead)",
+            many.join(", ")
+        )),
+    }
+}
+
+fn check_leftovers() -> CheckResult {
+    let names: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let taps: Vec<String> = crate::sandbox::runner::sweep::tap_ids(&names)
+        .into_iter()
+        .map(|(tap, _)| tap)
+        .collect();
+    leftover_result(&taps)
 }
 
 /// Count (pass, fail, skip) over named results.
@@ -317,7 +477,23 @@ mod tests {
                 "Firecracker in Lima",
                 "jailer in Lima",
                 "fuuin runner in Lima",
+                "Tools in Lima",
+                "Unsaved sessions in the VM",
             ]
+        );
+    }
+
+    #[test]
+    fn recovery_results() {
+        assert_eq!(recovery_result(0, &[]), CheckResult::Pass("none".into()));
+        assert_eq!(
+            recovery_result(2, &[]),
+            CheckResult::Pass("recovered 2".into())
+        );
+        let r = recovery_result(3, &[("fuuin_x_2026-11-21_10-00-00".into(), "boom".into())]);
+        assert_eq!(
+            r,
+            CheckResult::Fail("recovered 2 of 3; fuuin_x_2026-11-21_10-00-00: boom".into())
         );
     }
 
@@ -330,8 +506,34 @@ mod tests {
     }
 
     #[test]
-    fn linux_has_three_checks() {
-        assert_eq!(checks_for(Platform::Linux).len(), 3);
+    fn leftover_results() {
+        assert_eq!(leftover_result(&[]), CheckResult::Pass("none".into()));
+        assert_eq!(
+            leftover_result(&["fc-a1b2c3".to_string()]),
+            CheckResult::Pass("fc-a1b2c3 (the next sandbox run removes it if dead)".into())
+        );
+        assert_eq!(
+            leftover_result(&["fc-a1b2c3".to_string(), "fc-00ff00".to_string()]),
+            CheckResult::Pass(
+                "fc-a1b2c3, fc-00ff00 (the next sandbox run removes them if dead)".into()
+            )
+        );
+    }
+
+    #[test]
+    fn linux_checks_in_order() {
+        let names: Vec<_> = checks_for(Platform::Linux).iter().map(|c| c.name).collect();
+        assert_eq!(
+            names,
+            [
+                "/dev/kvm present and accessible",
+                "firecracker on PATH",
+                "jailer on PATH",
+                "Required tools",
+                "UFW forward policy",
+                "Leftovers from crashed sessions",
+            ]
+        );
         assert_eq!(checks_for(Platform::Unsupported).len(), 1);
     }
 }

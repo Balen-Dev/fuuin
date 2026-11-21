@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use crate::cli::NetChoice;
 use crate::persona::{random_hostname, random_user};
-use crate::sandbox::front::{Resources, SandboxQuestions, SandboxRequest, resolve_resources};
+use crate::sandbox::front::{
+    FORWARD_PROMPT, Resources, SandboxQuestions, SandboxRequest, resolve_resources,
+};
 use crate::sandbox::runner::rootfs::{valid_hostname, valid_password, valid_username};
 use crate::ui::rail;
 
@@ -212,6 +214,10 @@ impl SandboxQuestions for GuidedQuestions<'_> {
         Ok(given.unwrap_or(NetChoice::Off))
     }
 
+    fn allow_forwarding(&mut self) -> Result<bool, ()> {
+        self.p.confirm(FORWARD_PROMPT, false).map_err(|_| ())
+    }
+
     fn password(&mut self, given: Option<&str>) -> Result<String, ()> {
         if let Some(g) = given {
             if valid_password(g) {
@@ -410,5 +416,21 @@ mod tests {
             out: &mut out,
         };
         assert_eq!(q.password(None), Err(()));
+    }
+
+    #[test]
+    fn forwarding_prompt_is_asked_only_when_needed() {
+        let mut p = Scripted::new([Answer::Yes(false), Answer::Yes(true)]);
+        let mut out = Vec::new();
+        let mut q = GuidedQuestions {
+            p: &mut p,
+            out: &mut out,
+        };
+        assert_eq!(q.allow_forwarding(), Ok(false));
+        assert_eq!(q.allow_forwarding(), Ok(true));
+        assert_eq!(
+            p.asked[0],
+            "Allow IPv4 forwarding on this host for this session? It is turned off again when the session ends."
+        );
     }
 }

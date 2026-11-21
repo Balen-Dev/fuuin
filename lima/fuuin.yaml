@@ -34,7 +34,7 @@ provision:
     apt-get update
     apt-get install -y --no-install-recommends \
       build-essential pkg-config libssl-dev curl ca-certificates \
-      e2fsprogs iptables iproute2 util-linux
+      e2fsprogs iptables iproute2 util-linux tcpdump
 
     # Pinned Firecracker release with an embedded digest. The hash was taken
     # from the v1.18.0 release's .sha256.txt on 2026-11-21 (and matches the

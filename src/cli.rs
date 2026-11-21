@@ -33,6 +33,10 @@ pub enum Mode {
         verbose: bool,
     },
     Doctor,
+    /// `--sessions`: print each saved session folder, newest first.
+    Sessions,
+    /// `--session-dir`: print the folder sessions are saved in.
+    SessionDir,
     /// No `--check`, `--sandbox` or `--doctor`: the guided menu when the
     /// TTY gate passes, else today's missing-arguments error.
     Menu,
@@ -48,7 +52,7 @@ pub enum Mode {
     long_about = "Private local malware analysis.\n\n\
         --check looks up a file's SHA-256 on VirusTotal (the file is never uploaded) and works for any file.\n\
         --sandbox opens any file inside a Linux Firecracker MicroVM.",
-    group(ArgGroup::new("mode").required(false).multiple(false).args(["check", "sandbox", "doctor"])),
+    group(ArgGroup::new("mode").required(false).multiple(false).args(["check", "sandbox", "doctor", "sessions", "session_dir"])),
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true
 )]
@@ -65,44 +69,50 @@ struct Cli {
     /// Check that the host can run the sandbox
     #[arg(long)]
     doctor: bool,
+    /// Print each saved session folder, newest first
+    #[arg(long)]
+    sessions: bool,
+    /// Print the folder sessions are saved in
+    #[arg(long)]
+    session_dir: bool,
 
     /// VirusTotal API key (with --check)
-    #[arg(long, value_name = "KEY", conflicts_with_all = ["sandbox", "doctor"])]
+    #[arg(long, value_name = "KEY", conflicts_with_all = ["sandbox", "doctor", "sessions", "session_dir"])]
     vt_key: Option<String>,
     /// Emit JSON output (with --check)
-    #[arg(long, conflicts_with_all = ["sandbox", "doctor"])]
+    #[arg(long, conflicts_with_all = ["sandbox", "doctor", "sessions", "session_dir"])]
     json: bool,
 
     /// Allow guest network access (with --sandbox)
-    #[arg(long, conflicts_with_all = ["check", "doctor", "no_net"])]
+    #[arg(long, conflicts_with_all = ["check", "doctor", "sessions", "session_dir", "no_net"])]
     net: bool,
     /// Deny guest network access (with --sandbox; asked if neither is given)
-    #[arg(long, conflicts_with_all = ["check", "doctor"])]
+    #[arg(long, conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     no_net: bool,
     /// Guest root password (with --sandbox). Visible to other users in `ps`
     /// and kept in shell history; leave it out to be prompted, which is safer
-    #[arg(long, value_name = "PW", conflicts_with_all = ["check", "doctor"])]
+    #[arg(long, value_name = "PW", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     root_password: Option<String>,
     /// Guest user name (with --sandbox)
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "doctor"])]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     user: Option<String>,
     /// Guest hostname (with --sandbox)
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "doctor"])]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     hostname: Option<String>,
     /// Populate the guest with lived-in user artifacts (with --sandbox)
-    #[arg(long, conflicts_with_all = ["check", "doctor"])]
+    #[arg(long, conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     lived_in: bool,
     /// Guest vCPU count (with --sandbox)
-    #[arg(long, value_name = "N", conflicts_with_all = ["check", "doctor"])]
+    #[arg(long, value_name = "N", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     cpus: Option<u32>,
     /// Guest memory size, e.g. 512M (with --sandbox)
-    #[arg(long, value_name = "SIZE", conflicts_with_all = ["check", "doctor"])]
+    #[arg(long, value_name = "SIZE", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     mem: Option<String>,
     /// Guest disk size, e.g. 2G (with --sandbox)
-    #[arg(long, value_name = "SIZE", conflicts_with_all = ["check", "doctor"])]
+    #[arg(long, value_name = "SIZE", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     disk: Option<String>,
     /// Show the guest's full boot log, for debugging (with --sandbox)
-    #[arg(long, conflicts_with_all = ["check", "doctor"])]
+    #[arg(long, conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
     verbose: bool,
 }
 
@@ -151,6 +161,10 @@ impl From<Cli> for Mode {
             }
         } else if c.doctor {
             Mode::Doctor
+        } else if c.sessions {
+            Mode::Sessions
+        } else if c.session_dir {
+            Mode::SessionDir
         } else {
             Mode::Menu
         }
@@ -284,6 +298,22 @@ mod tests {
             p(&["__run-sandbox", "a", "--b"]).unwrap(),
             Mode::RunSandbox(vec!["a".into(), "--b".into()])
         );
+    }
+
+    #[test]
+    fn sessions_flags() {
+        assert_eq!(p(&["--sessions"]).unwrap(), Mode::Sessions);
+        assert_eq!(p(&["--session-dir"]).unwrap(), Mode::SessionDir);
+        for args in [
+            &["--sessions", "--session-dir"][..],
+            &["--sessions", "--doctor"],
+            &["--session-dir", "--check", "f"],
+            &["--sessions", "--sandbox", "f"],
+            &["--sessions", "--json"],
+            &["--session-dir", "--net"],
+        ] {
+            assert!(p(args).is_err(), "{args:?} parsed");
+        }
     }
 
     #[test]

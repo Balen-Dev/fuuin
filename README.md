@@ -10,9 +10,56 @@ It has two modes:
 ## Privacy model
 
 - **Hash mode sends only a hash.** The file is read locally and hashed; only the SHA-256 goes to VirusTotal. The file is never uploaded. A `--check` run never contacts anything else.
-- **Nothing about a sample or a session is deliberately written to physical disk.** Each sandbox session lives in a RAM-backed tmpfs (`/run/fuuin/<session>/`): the sample, the guest's writable root, and everything the guest writes or downloads. When the session ends the guest is destroyed and the tmpfs is unmounted. The sample is staged, and the guest root password is handed over, through files in `/dev/shm` (tmpfs) that are removed as soon as they are read. The password is never on a command line, in `sudo`'s environment, or on the kernel command line. **Swap caveat:** tmpfs, `/dev/shm` and `/run` pages can be swapped out to disk under memory pressure unless swap is disabled or encrypted. For the strongest guarantee, disable swap (`sudo swapoff -a`) or use encrypted swap.
-- **The one on-disk cache is Fuuin's own guest artifacts.** The guest kernel, base root filesystem and (if you use `--lived-in`) the persona pack are downloaded once into a cache directory. The runner does the download, and on native Linux it runs under `sudo`, so the cache resolves as root: `/var/cache/fuuin` by default, or `$XDG_CACHE_HOME/fuuin` when `XDG_CACHE_HOME` is set to an absolute path. It is not your own `~/.cache/fuuin`. On native Linux the front keeps `FUUIN_ASSET_DIR` (a directory holding the artifacts) and `XDG_CACHE_HOME` when it runs the runner through `sudo`, so setting either in your shell pins the location explicitly. The artifacts contain nothing about you or your samples, and each is used only if its SHA-256 matches the checksum embedded in the `fuuin` binary.
-- Fuuin does not store your VirusTotal key, hashes, reports or session history.
+- **The sample is never uploaded or copied out, and the session runs in RAM.** Each sandbox session lives in a RAM-backed tmpfs (`/run/fuuin/<session>/`): the sample, the guest's writable root, and everything the guest writes or downloads. When the session ends the guest is destroyed and the tmpfs is unmounted. The sample is staged, and the guest root password is handed over, through files in `/dev/shm` (tmpfs) that are removed as soon as they are read. The password is never on a command line, in `sudo`'s environment, or on the kernel command line. **Swap caveat:** tmpfs, `/dev/shm` and `/run` pages can be swapped out to disk under memory pressure unless swap is disabled or encrypted. For the strongest guarantee, disable swap (`sudo swapoff -a`) or use encrypted swap.
+- **A session leaves its evidence folder and nothing else.** What the host observed during the run (the console, the packets, the disk changes; see [Session evidence](#session-evidence)) is saved to `~/.config/fuuin/sessions/<name>/`. The sample, or any copy of it, never goes there. Every run ends by saying so: "The sample was never uploaded or copied out. Evidence from the session was saved to `<folder>`. The MicroVM and its RAM-backed session were destroyed; nothing else was kept."
+- **The other thing kept on disk is Fuuin's own guest artifacts.** The guest kernel, base root filesystem and (if you use `--lived-in`) the persona pack are downloaded once into a cache directory: `~/.config/fuuin/cache` on native Linux (or `$XDG_CACHE_HOME/fuuin` when `XDG_CACHE_HOME` is set to an absolute path), and `/var/cache/fuuin` inside the Lima VM on macOS (see [Where Fuuin keeps things](#where-fuuin-keeps-things)). On Linux the cache is owned by you, so the runner checks each file's SHA-256 after copying it into the root-owned session tmpfs, not on the cache file; artifacts already in the old `/var/cache/fuuin` are moved over on first use, so an upgrade does not download them again. The front keeps `FUUIN_ASSET_DIR` (a directory holding the artifacts) and `XDG_CACHE_HOME` when it runs the runner through `sudo`, so setting either in your shell pins the location explicitly. The artifacts contain nothing about you or your samples, and each is used only if its SHA-256 matches the checksum embedded in the `fuuin` binary.
+- Fuuin does not store your VirusTotal key, hashes or reports. Session folders stay until you delete them; Fuuin never deletes them.
+
+## Where Fuuin keeps things
+
+Everything Fuuin keeps on your machine is under one folder, `~/.config/fuuin/`. Set `FUUIN_HOME` to an absolute path to use another one.
+
+```text
+~/.config/fuuin/
+├── sessions/                                   one folder per sandbox run (0700)
+│   └── fuuin_<file>_<YYYY-MM-DD>_<HH-MM-SS>/   files 0600; see Session evidence
+└── cache/                                      guest images, Linux only
+```
+
+A session folder is named after the sample and the local start time, for example `fuuin_hello-elf_2026-11-21_14-02-11`; a second run in the same second gets `-2`. Deleting `~/.config/fuuin` removes everything Fuuin keeps.
+
+**On macOS the guest images stay in the Lima VM**, at `/var/cache/fuuin`. The VM has no host mounts, so it cannot read a cache on the Mac, and copying the images in for every run would cost time for nothing. `limactl delete fuuin` removes the VM together with its cache. Evidence is written inside the VM at `/var/lib/fuuin/sessions/<name>/` while the session runs and copied to the Mac when it ends; the VM copy is deleted only after the copy is verified. If the copy fails, or the Mac side crashes, the next sandbox run (or `fuuin --doctor`) recovers it and says `Recovered 1 unsaved session: <name>`. On native Linux the runner writes straight into the session folder, owned by you.
+
+## Session evidence
+
+Each sandbox run leaves one folder with these files:
+
+| File | Format | What it holds |
+|---|---|---|
+| `console.log` | text | The full console transcript as your terminal showed it (with `--verbose`, the boot log too), up to 256 MiB; `meta.json` notes anything cut. |
+| `commands.jsonl` | JSON Lines | Each command you typed that the guest echoed back, with a UTC timestamp, plus `interrupt` and `detached` events. Input typed at a hidden prompt (a password for `su`) is never written. |
+| `capture.pcap0` … `capture.pcap3` | pcap | Every packet on the guest's network interface, with or without `--net`: with `--no-net` the attempts are the evidence. A ring of four 512 MB files: `capture.pcap0` first, then `capture.pcap1`, ...; once all four are full the oldest is overwritten (and `meta.json` notes it). Open them with Wireshark or `tcpdump -r`. |
+| `tcpdump.log` | text | `tcpdump`'s own messages. |
+| `dns.json` | JSON | DNS queries found in the capture: name, type, status and answers. |
+| `connections.json` | JSON | Every destination the guest tried to reach (protocol, address, port, packets, bytes) and whether it ever answered. |
+| `filesystem.json` | JSON | Files added, modified and deleted on the guest's disk, with a summary; added files carry a SHA-256. |
+| `meta.json` | JSON | What ran (sample name, SHA-256, size), when, with which settings, how the session ended, and a list of the files with their format and source. |
+
+Apart from the two plain-text logs and the packet capture, every file is JSON (one document, or one JSON object per line for `commands.jsonl`) with lowercase field names and RFC 3339 UTC times, so `jq`, scripts and a later HTML report can read it directly.
+
+- **Trust.** Every file is *host-observed*: produced by the host from what crossed the console, the network interface or the disk, never reported by the guest. `meta.json` says so per file (`"source": "host-observed"`). The guest can still print misleading text to its own console, but it cannot edit these files.
+- **`filesystem.json` is best-effort.** The disk image is read with `debugfs` after the session (it is never mounted), and writes still in the guest's page cache when it stopped are lost. `meta.json` marks it `"accuracy": "best-effort: unsynced guest writes may be missing"`.
+- **Unexpected ends.** A session that ends without a detach and without a shutdown you typed (`poweroff`, `halt`, `reboot`, `shutdown`, `init 0`, `init 6`), or because Firecracker exited with an error, is reported as `Session ended unexpectedly: ...` with `Evidence was saved; treat this sample as hostile.` `meta.json` records it in `end` (`"unexpected": true`), and `fuuin` exits with code **3**, so scripts can tell it apart from errors (1) and usage mistakes (2).
+
+## Past sessions
+
+In guided mode, `Past sessions` lists the session folders, newest first. Choosing one leaves Fuuin and opens your shell (`$SHELL`) inside that folder, with `FUUIN_SESSION` set to its path; type `exit` to return to where you started. After a sandbox run, `Go to the session folder` under "What next?" does the same for the run that just ended.
+
+```sh
+fuuin --sessions      # session folder paths, newest first, one per line
+fuuin --session-dir   # the sessions folder itself
+cd "$(fuuin --sessions | head -n1)"
+```
 
 ## Usage
 
@@ -71,7 +118,7 @@ Nested virtualization is needed for the MicroVM, so Intel Macs and M1/M2 are not
 scripts/install-macos.sh
 ```
 
-This installs Lima if missing, creates a Lima VM named `fuuin` (Ubuntu 24.04, **no host mounts**, so the VM cannot see your files), installs pinned and checksum-verified Firecracker and jailer in it, builds the runner there, builds the macOS `fuuin` into `~/.local/bin`, and runs `fuuin --doctor`. It is safe to rerun.
+This installs Lima if missing, creates a Lima VM named `fuuin` (Ubuntu 24.04, **no host mounts**, so the VM cannot see your files), installs pinned and checksum-verified Firecracker and jailer in it, builds the runner there, builds the macOS `fuuin` into `~/.local/bin`, and runs `fuuin --doctor`. It is safe to rerun. Rerunning it on an existing VM also installs `tcpdump` there, which session evidence needs (new VMs get it at creation).
 
 The Lima VM is the Linux host, not the sandbox. Fuuin starts it when needed and leaves it running between sessions. Stop it with:
 
@@ -81,7 +128,7 @@ limactl stop fuuin
 
 ### Linux (KVM)
 
-Needs `/dev/kvm` readable and writable by you (join the `kvm` group if not), `sudo`, `curl`, and a Rust toolchain unless you use `--release`.
+Needs `/dev/kvm` readable and writable by you (join the `kvm` group if not), `sudo`, `curl`, and a Rust toolchain unless you use `--release`. The runner also needs `iptables`, `iproute2`, `e2fsprogs`, `tcpdump` and `util-linux`; the installer adds them with your distribution's package manager (apt, pacman, dnf, zypper or apk), and stops with the package names if it does not recognise the distribution.
 
 ```sh
 scripts/install-linux.sh             # builds fuuin from source
@@ -89,7 +136,9 @@ scripts/install-linux.sh --release   # or download the prebuilt release binary
 scripts/install-linux.sh --dry-run   # show the plan, change nothing
 ```
 
-This installs pinned Firecracker and jailer v1.18.0 into `/usr/local/bin` (SHA-256 verified), installs `fuuin` there, and runs `fuuin --doctor`. On Linux there is no Lima layer: `fuuin --sandbox` runs the runner under `sudo` on the same machine, which the jailer needs.
+This installs the packages above if any of their tools are missing, pinned Firecracker and jailer v1.18.0 into `/usr/local/bin` (SHA-256 verified), installs `fuuin` there, and runs `fuuin --doctor`. It is safe to rerun; rerunning an existing install adds `tcpdump`. On Linux there is no Lima layer: `fuuin --sandbox` runs the runner under `sudo` on the same machine, which the jailer needs.
+
+**Forwarding and firewall.** A `--net` session needs IPv4 forwarding. If it is off, Fuuin asks first (`Allow IPv4 forwarding on this host for this session? It is turned off again when the session ends.`; the default is No, which stops the run); it is not asked with `--no-net`, or when forwarding is already on. Without a terminal to ask on, the run goes ahead and prints a note. If UFW is active with `DEFAULT_FORWARD_POLICY="DROP"`, the guest could not reach the internet, so a `--net` run stops before booting and `fuuin --doctor` reports it; set `DEFAULT_FORWARD_POLICY="ACCEPT"` in `/etc/default/ufw` and run `sudo ufw reload`, or use `--no-net`. `fuuin --doctor` also lists any missing package with the exact install command for your distribution.
 
 **Architecture note.** The guest artifacts are published for **aarch64 only** at present. On an x86-64 Linux host the installer works and hash mode works, but `--sandbox` stops with a clear message that x86-64 guest artifacts are not available yet.
 

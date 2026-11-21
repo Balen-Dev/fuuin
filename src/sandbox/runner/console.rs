@@ -30,6 +30,26 @@ const GUEST_QUEUE_MAX: usize = 64 * 1024;
 /// Poll timeout; bounds how late a stop flag or guest exit is noticed.
 const POLL_MS: libc::c_int = 100;
 
+/// Something the analyst did at the console, reported to a [`ConsoleSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleEvent {
+    /// The detach sequence fired.
+    Detached,
+    /// A `Ctrl-C` (0x03) was forwarded to the guest.
+    Interrupt,
+}
+
+/// Observes what crossed the bridge, for the session transcript. It only
+/// watches: it cannot change what is shown or forwarded.
+pub trait ConsoleSink {
+    /// Exactly the bytes written to the host terminal from the guest (after
+    /// [`EscapeFilter`] and the boot gate); not the spinner or the reset.
+    fn output(&mut self, shown: &[u8]);
+    /// Bytes forwarded to the guest (detach presses never are).
+    fn input(&mut self, typed: &[u8]);
+    fn event(&mut self, ev: ConsoleEvent);
+}
+
 /// Why [`bridge`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitReason {
@@ -625,13 +645,16 @@ fn write_all_host(fd: RawFd, mut buf: &[u8], give_up: impl Fn() -> bool) -> io::
 /// is put into raw mode and restored before returning, on every path.
 /// Detach presses are consumed, not forwarded; every byte from the guest
 /// passes through [`EscapeFilter`]. With `boot`, the boot log is held back
-/// behind a spinner until the guest reaches its login line.
+/// behind a spinner until the guest reaches its login line. With `sink`,
+/// what is shown, what is forwarded and the detach and `Ctrl-C` events are
+/// also reported to it.
 pub fn bridge(
     fc: &mut Firecracker,
     host_in: BorrowedFd<'_>,
     host_out: BorrowedFd<'_>,
     stop: &AtomicBool,
     boot: Option<BootScreen>,
+    sink: Option<&mut dyn ConsoleSink>,
 ) -> io::Result<ExitReason> {
     let child = fc.child_mut();
     let (guest_in, guest_out) = match (child.stdin.take(), child.stdout.take()) {
@@ -647,7 +670,7 @@ pub fn bridge(
         guest_in: guest_in.as_fd().as_raw_fd(),
         guest_out: guest_out.as_fd().as_raw_fd(),
     };
-    shuttle_and_reset(fds, stop, boot, || fc.try_wait().map(|s| s.is_some()))
+    shuttle_and_reset(fds, stop, boot, sink, || fc.try_wait().map(|s| s.is_some()))
     // `_raw` restores the terminal here; the pipes close after it.
 }
 
@@ -657,9 +680,10 @@ fn shuttle_and_reset(
     fds: Fds,
     stop: &AtomicBool,
     mut boot: Option<BootScreen>,
+    sink: Option<&mut dyn ConsoleSink>,
     guest_gone: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<ExitReason> {
-    let reason = shuttle(fds, stop, boot.as_mut(), guest_gone);
+    let reason = shuttle(fds, stop, boot.as_mut(), sink, guest_gone);
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut tail = match &boot {
         // Detached or interrupted mid-boot: drop the spinner line.
@@ -685,6 +709,7 @@ fn shuttle(
     fds: Fds,
     stop: &AtomicBool,
     mut boot: Option<&mut BootScreen>,
+    mut sink: Option<&mut dyn ConsoleSink>,
     mut guest_gone: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<ExitReason> {
     let mut detach = DetachDetector::new(DETACH_WINDOW);
@@ -699,12 +724,13 @@ fn shuttle(
             return Ok(ExitReason::Signal);
         }
         if guest_gone()? {
-            drain_guest(fds, stop, &mut filter, &mut buf, &mut shown, boot)?;
+            drain_guest(fds, stop, &mut filter, &mut buf, &mut shown, boot, sink)?;
             return Ok(ExitReason::GuestExited);
         }
         if let Some(b) = boot.as_deref_mut() {
             let now = Instant::now();
-            let draw = if b.timed_out(now) {
+            let timed_out = b.timed_out(now);
+            let draw = if timed_out {
                 b.give_up(&format!(
                     "The guest has not reached its login prompt after {} s; showing its output.",
                     BOOT_TIMEOUT.as_secs()
@@ -713,6 +739,10 @@ fn shuttle(
                 b.tick(now)
             };
             write_all_host(fds.host_out, &draw, || stop.load(Ordering::SeqCst))?;
+            // The released boot log is guest output; spinner frames are not.
+            if let (true, Some(s)) = (timed_out, sink.as_deref_mut()) {
+                s.output(&draw);
+            }
         }
         let held = detach.flush_expired(Instant::now());
         to_guest.extend(std::iter::repeat_n(DETACH_BYTE, held));
@@ -758,6 +788,9 @@ fn shuttle(
                     if let Some(b) = boot.as_deref_mut() {
                         let held = b.give_up(GUEST_STOPPED_DURING_BOOT);
                         write_all_host(fds.host_out, &held, || stop.load(Ordering::SeqCst))?;
+                        if let Some(s) = sink.as_deref_mut() {
+                            s.output(&held);
+                        }
                     }
                     return Ok(ExitReason::GuestExited);
                 }
@@ -769,6 +802,9 @@ fn shuttle(
                         None => std::mem::take(&mut shown),
                     };
                     write_all_host(fds.host_out, &out, || stop.load(Ordering::SeqCst))?;
+                    if let Some(s) = sink.as_deref_mut() {
+                        s.output(&out);
+                    }
                 }
                 None => {}
             }
@@ -782,6 +818,9 @@ fn shuttle(
                     for &b in &buf[..n] {
                         let before = detach.pending();
                         if detach.feed(b, now) {
+                            if let Some(s) = sink.as_deref_mut() {
+                                s.event(ConsoleEvent::Detached);
+                            }
                             return Ok(ExitReason::Detached);
                         }
                         let after = detach.pending();
@@ -805,6 +844,9 @@ fn shuttle(
         if !to_guest.is_empty() && ready(&pfds[2], libc::POLLOUT) {
             match write_fd(fds.guest_in, &to_guest) {
                 Ok(n) => {
+                    if let Some(s) = sink.as_deref_mut() {
+                        report_forwarded(s, &to_guest[..n]);
+                    }
                     to_guest.drain(..n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
@@ -812,6 +854,17 @@ fn shuttle(
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+}
+
+/// Reports bytes written to the guest: the bytes, with an
+/// [`ConsoleEvent::Interrupt`] after each `Ctrl-C`, in order.
+fn report_forwarded(sink: &mut dyn ConsoleSink, sent: &[u8]) {
+    for part in sent.split_inclusive(|&b| b == 0x03) {
+        sink.input(part);
+        if part.last() == Some(&0x03) {
+            sink.event(ConsoleEvent::Interrupt);
         }
     }
 }
@@ -828,6 +881,7 @@ fn drain_guest(
     buf: &mut [u8],
     shown: &mut Vec<u8>,
     mut boot: Option<&mut BootScreen>,
+    mut sink: Option<&mut dyn ConsoleSink>,
 ) -> io::Result<()> {
     while let Some(n @ 1..) = read_fd(fds.guest_out, buf)? {
         shown.clear();
@@ -837,10 +891,16 @@ fn drain_guest(
             None => std::mem::take(shown),
         };
         write_all_host(fds.host_out, &out, || stop.load(Ordering::SeqCst))?;
+        if let Some(s) = sink.as_deref_mut() {
+            s.output(&out);
+        }
     }
     if let Some(b) = boot {
         let held = b.give_up(GUEST_STOPPED_DURING_BOOT);
         write_all_host(fds.host_out, &held, || stop.load(Ordering::SeqCst))?;
+        if let Some(s) = sink {
+            s.output(&held);
+        }
     }
     Ok(())
 }
@@ -992,7 +1052,7 @@ mod tests {
         static STOP: AtomicBool = AtomicBool::new(false);
         let t = std::thread::spawn(move || {
             let mut boot = BootScreen::new(Look::Plain, "HINT", Instant::now());
-            shuttle(fds, &STOP, Some(&mut boot), || Ok(false))
+            shuttle(fds, &STOP, Some(&mut boot), None, || Ok(false))
         });
         write_fd(
             gout_w,
@@ -1088,7 +1148,7 @@ mod tests {
             guest_out: gout_r,
         };
         static STOP: AtomicBool = AtomicBool::new(false);
-        let t = std::thread::spawn(move || shuttle(fds, &STOP, None, || Ok(false)));
+        let t = std::thread::spawn(move || shuttle(fds, &STOP, None, None, || Ok(false)));
         write_fd(gout_w, b"hi\x1b]52;c;eA==\x07 \x1b[6nthere\r\n").unwrap();
         std::thread::sleep(Duration::from_millis(300));
         // A lone Ctrl-] followed by another key reaches the guest; Ctrl-C is
@@ -1099,6 +1159,75 @@ mod tests {
         assert_eq!(t.join().unwrap().unwrap(), ExitReason::Detached);
         assert_eq!(read_avail(hout_r), b"hi there\r\n");
         assert_eq!(read_avail(gin_r), b"ab\x1dc\x03");
+        for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r, gout_w] {
+            // SAFETY: closing fds this test opened.
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    #[derive(Default)]
+    struct Rec {
+        out: Vec<u8>,
+        inp: Vec<u8>,
+        events: Vec<ConsoleEvent>,
+    }
+
+    impl ConsoleSink for Rec {
+        fn output(&mut self, shown: &[u8]) {
+            self.out.extend_from_slice(shown);
+        }
+        fn input(&mut self, typed: &[u8]) {
+            self.inp.extend_from_slice(typed);
+        }
+        fn event(&mut self, ev: ConsoleEvent) {
+            self.events.push(ev);
+        }
+    }
+
+    #[test]
+    fn shuttle_feeds_sink() {
+        let (hin_r, hin_w) = pipe();
+        let (hout_r, hout_w) = pipe();
+        let (gin_r, gin_w) = pipe();
+        let (gout_r, gout_w) = pipe();
+        let fds = Fds {
+            host_in: hin_r,
+            host_out: hout_w,
+            guest_in: gin_w,
+            guest_out: gout_r,
+        };
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let mut rec = Rec::default();
+            let r = shuttle(fds, &STOP, None, Some(&mut rec), || Ok(false));
+            (r, rec)
+        });
+        write_fd(gout_w, b"hi\x1b]52;c;eA==\x07 \x1b[6nthere\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        write_fd(hin_w, b"ab\x1dc\x03").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        write_fd(hin_w, b"\x1d\x1d\x1d").unwrap();
+        let (r, rec) = t.join().unwrap();
+        assert_eq!(r.unwrap(), ExitReason::Detached);
+        let shown = read_avail(hout_r);
+        assert_eq!(shown, b"hi there\r\n");
+        assert_eq!(rec.out, shown);
+        assert_eq!(read_avail(gin_r), b"ab\x1dc\x03");
+        assert_eq!(rec.inp, b"ab\x1dc\x03");
+        assert_eq!(
+            rec.events,
+            [ConsoleEvent::Interrupt, ConsoleEvent::Detached]
+        );
+
+        // What `drain_guest` shows after the guest exits reaches the sink too.
+        set_nonblocking(gout_r).unwrap();
+        write_fd(gout_w, b"bye\x1b]0;t\x07\r\n").unwrap();
+        let mut rec = Rec::default();
+        let r = shuttle(fds, &STOP, None, Some(&mut rec), || Ok(true)).unwrap();
+        assert_eq!(r, ExitReason::GuestExited);
+        assert_eq!(read_avail(hout_r), b"bye\r\n");
+        assert_eq!(rec.out, b"bye\r\n");
+        assert!(rec.inp.is_empty() && rec.events.is_empty());
         for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r, gout_w] {
             // SAFETY: closing fds this test opened.
             unsafe { libc::close(fd) };
@@ -1121,20 +1250,20 @@ mod tests {
         set_nonblocking(gout_r).unwrap();
         let stop = AtomicBool::new(true);
         assert_eq!(
-            shuttle(fds, &stop, None, || Ok(false)).unwrap(),
+            shuttle(fds, &stop, None, None, || Ok(false)).unwrap(),
             ExitReason::Signal
         );
         let stop = AtomicBool::new(false);
         write_fd(gout_w, b"bye\r\n").unwrap();
         assert_eq!(
-            shuttle(fds, &stop, None, || Ok(true)).unwrap(),
+            shuttle(fds, &stop, None, None, || Ok(true)).unwrap(),
             ExitReason::GuestExited
         );
         assert_eq!(read_avail(hout_r), b"bye\r\n");
         // SAFETY: closing fds this test opened.
         unsafe { libc::close(gout_w) };
         assert_eq!(
-            shuttle(fds, &stop, None, || Ok(false)).unwrap(),
+            shuttle(fds, &stop, None, None, || Ok(false)).unwrap(),
             ExitReason::GuestExited
         );
         for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r] {
@@ -1186,14 +1315,14 @@ mod tests {
         // Concealed text, hidden cursor, alternate screen, then the guest dies.
         write_fd(gout_w, b"\x1b[8m\x1b[?25l\x1b[?1049hbye").unwrap();
         let stop = AtomicBool::new(false);
-        let r = shuttle_and_reset(fds, &stop, None, || Ok(true)).unwrap();
+        let r = shuttle_and_reset(fds, &stop, None, None, || Ok(true)).unwrap();
         assert_eq!(r, ExitReason::GuestExited);
         let mut want = b"\x1b[8m\x1b[?25l\x1b[?1049hbye".to_vec();
         want.extend_from_slice(TERMINAL_RESET);
         assert_eq!(read_avail(hout_r), want);
         // Also on the signal path.
         let stop = AtomicBool::new(true);
-        let r = shuttle_and_reset(fds, &stop, None, || Ok(false)).unwrap();
+        let r = shuttle_and_reset(fds, &stop, None, None, || Ok(false)).unwrap();
         assert_eq!(r, ExitReason::Signal);
         assert_eq!(read_avail(hout_r), TERMINAL_RESET);
         for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r, gout_w] {

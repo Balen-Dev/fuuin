@@ -9,6 +9,12 @@ fn main() -> std::process::ExitCode {
         Ok(m) => m,
         Err(e) => e.exit(),
     };
+    // Plain listings for scripts: no gate, no rail.
+    match mode {
+        Mode::Sessions => return fuuin::home::run_sessions_flag(true),
+        Mode::SessionDir => return fuuin::home::run_sessions_flag(false),
+        _ => {}
+    }
     let json = matches!(mode, Mode::Check { json: true, .. });
     let guided = guided::gate(
         std::io::stdin().is_terminal(),
@@ -61,5 +67,6 @@ fn main() -> std::process::ExitCode {
         Mode::Doctor if guided => guided::run(Start::Doctor),
         Mode::Doctor => fuuin::doctor::run_doctor(),
         Mode::RunSandbox(args) => fuuin::sandbox::runner::run_cli(&args),
+        Mode::Sessions | Mode::SessionDir => unreachable!("handled before the gate"),
     }
 }

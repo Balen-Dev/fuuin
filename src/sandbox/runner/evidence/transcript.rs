@@ -1,0 +1,747 @@
+//! Console transcript: `console.log` (what the guest showed, as text) and
+//! `commands.jsonl` (one line per command the analyst ran, plus `Ctrl-C`
+//! and detach events).
+//!
+//! Typed input is never written as-is. A typed line becomes a command only
+//! when the guest echoed the same text on the line it was typed into, so
+//! input at a hidden prompt (a password) is dropped: the guest showed
+//! nothing, so nothing is kept. `console.log` holds only guest output.
+//!
+//! A line edited with escape sequences (arrow keys, history recall) or
+//! TAB (completion) differs from what the guest shows, so its command is
+//! the text the guest displayed on the row instead: after the last prompt
+//! marker (`$ ` or `# `) if one is shown, else all of it since the line's
+//! first keystroke. A hidden prompt displays nothing, so nothing is kept.
+
+use super::Evidence;
+use crate::clock::{now_secs, rfc3339_utc};
+use crate::sandbox::runner::console::{ConsoleEvent, ConsoleSink};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, Write};
+
+/// Longest echo row tracked; output past it on one row is not tracked.
+const ROW_MAX: usize = 16 * 1024;
+/// Longest typed line kept; longer lines are dropped.
+const LINE_MAX: usize = 16 * 1024;
+/// Most typed lines waiting for their echo.
+const PENDING_MAX: usize = 16;
+/// Longest CSI parameter string parsed in guest output.
+const CSI_MAX: usize = 32;
+
+/// One entry of `commands.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Logged {
+    Command(String),
+    Event(&'static str),
+}
+
+#[derive(Serialize)]
+struct CmdLine<'a> {
+    t: String,
+    cmd: &'a str,
+}
+
+#[derive(Serialize)]
+struct EventLine {
+    t: String,
+    event: &'static str,
+}
+
+/// The `commands.jsonl` line (without the newline) for `l` at unix time `t`.
+pub fn to_jsonl_line(t: i64, l: &Logged) -> String {
+    let t = rfc3339_utc(t);
+    let r = match l {
+        Logged::Command(cmd) => serde_json::to_string(&CmdLine { t, cmd }),
+        Logged::Event(event) => serde_json::to_string(&EventLine { t, event }),
+    };
+    // Serializing a struct of strings cannot fail.
+    r.unwrap_or_default()
+}
+
+/// Whether `cmd` powers off or restarts the guest: `poweroff`, `halt`,
+/// `reboot`, `shutdown` (any arguments, optionally after `sudo`/`doas`
+/// and their flags, by path or bare name), or `init 0` / `init 6`.
+pub fn is_shutdown_command(cmd: &str) -> bool {
+    let mut words = cmd.split_whitespace();
+    let mut first = words.next();
+    if matches!(first, Some("sudo" | "doas")) {
+        first = words.find(|w| !w.starts_with('-'));
+    }
+    let Some(first) = first else {
+        return false;
+    };
+    match first.rsplit('/').next().unwrap_or(first) {
+        "poweroff" | "halt" | "reboot" | "shutdown" => true,
+        "init" => matches!(words.next(), Some("0" | "6")),
+        _ => false,
+    }
+}
+
+/// A typed line waiting for its echo.
+#[derive(Debug)]
+enum Pending {
+    /// Kept if the row ends with this typed text.
+    Typed(Vec<u8>),
+    /// Edited line: the row's displayed text is the command.
+    Shown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Esc {
+    None,
+    Start,
+    Csi,
+}
+
+/// Turns console traffic into transcript text and logged commands. Pure:
+/// no files, no clock unless asked ([`Recorder::set_clock`]).
+pub struct Recorder {
+    clock: fn() -> i64,
+    /// Guest output as text (CRLF to LF), not yet taken.
+    console: String,
+    /// A `\r` held to see whether `\n` follows.
+    held_cr: bool,
+    /// An incomplete UTF-8 sequence at the end of the last output.
+    utf8_tail: Vec<u8>,
+    /// The line being typed, and whether one has started.
+    line: Vec<u8>,
+    in_line: bool,
+    /// The line contained an escape sequence or TAB.
+    edited: bool,
+    in_esc: Esc,
+    /// The screen row the guest echoes the typed line into, from the
+    /// line's first typed byte on, with the cursor column.
+    row: Vec<u8>,
+    col: usize,
+    out_esc: Esc,
+    csi: Vec<u8>,
+    /// Typed lines whose echo has not been seen yet, with their end time.
+    pending: VecDeque<(i64, Pending)>,
+    logged: Vec<(i64, Logged)>,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Recorder {
+    pub fn new() -> Recorder {
+        Recorder {
+            clock: now_secs,
+            console: String::new(),
+            held_cr: false,
+            utf8_tail: Vec::new(),
+            line: Vec::new(),
+            in_line: false,
+            edited: false,
+            in_esc: Esc::None,
+            row: Vec::new(),
+            col: 0,
+            out_esc: Esc::None,
+            csi: Vec::new(),
+            pending: VecDeque::new(),
+            logged: Vec::new(),
+        }
+    }
+
+    /// Replaces the clock (unix seconds) used to time logged entries.
+    pub fn set_clock(&mut self, clock: fn() -> i64) {
+        self.clock = clock;
+    }
+
+    /// The console text recorded and not yet taken by [`Self::take_console`].
+    pub fn console_text(&self) -> &str {
+        &self.console
+    }
+
+    /// Takes the console text recorded so far.
+    pub fn take_console(&mut self) -> String {
+        std::mem::take(&mut self.console)
+    }
+
+    /// Everything logged, oldest first.
+    pub fn commands(&self) -> &[(i64, Logged)] {
+        &self.logged
+    }
+
+    /// The most recent logged command.
+    pub fn last_command(&self) -> Option<&str> {
+        self.logged.iter().rev().find_map(|(_, l)| match l {
+            Logged::Command(c) => Some(c.as_str()),
+            Logged::Event(_) => None,
+        })
+    }
+
+    /// Bytes the guest showed on the host terminal.
+    pub fn output(&mut self, bytes: &[u8]) {
+        self.append_text(bytes);
+        for &b in bytes {
+            self.echo_byte(b);
+        }
+    }
+
+    /// Bytes forwarded to the guest.
+    pub fn input(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.typed_byte(b);
+        }
+    }
+
+    pub fn event(&mut self, ev: ConsoleEvent) {
+        match ev {
+            ConsoleEvent::Interrupt => {
+                self.line.clear();
+                self.in_line = false;
+                self.edited = false;
+                self.log(Logged::Event("interrupt"));
+            }
+            ConsoleEvent::Detached => {
+                self.finish();
+                self.log(Logged::Event("detached"));
+            }
+        }
+    }
+
+    /// Nothing more will be echoed: settles every line still waiting for
+    /// its echo against the current row.
+    pub fn finish(&mut self) {
+        while let Some((t, p)) = self.pending.pop_front() {
+            self.settle(t, &p);
+        }
+    }
+
+    /// Logs a waiting line if the current row shows it.
+    fn settle(&mut self, t: i64, p: &Pending) {
+        let l = match p {
+            Pending::Typed(typed) => echoed(&self.row, typed).then(|| command(typed)),
+            Pending::Shown => shown(&self.row).map(Logged::Command),
+        };
+        if let Some(l) = l {
+            self.logged.push((t, l));
+        }
+    }
+
+    /// The first typed byte of a line: its echo starts here, so forget
+    /// the prompt.
+    fn begin_line(&mut self) {
+        if !self.in_line {
+            self.in_line = true;
+            self.row.clear();
+            self.col = 0;
+        }
+    }
+
+    fn log(&mut self, l: Logged) {
+        let t = (self.clock)();
+        self.logged.push((t, l));
+    }
+
+    fn append_text(&mut self, bytes: &[u8]) {
+        let mut data = std::mem::take(&mut self.utf8_tail);
+        for &b in bytes {
+            if self.held_cr {
+                self.held_cr = false;
+                if b != b'\n' {
+                    data.push(b'\r');
+                }
+            }
+            if b == b'\r' {
+                self.held_cr = true;
+            } else {
+                data.push(b);
+            }
+        }
+        let mut rest = &data[..];
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    self.console.push_str(s);
+                    break;
+                }
+                Err(e) => {
+                    let (ok, bad) = rest.split_at(e.valid_up_to());
+                    // `ok` was just validated.
+                    self.console
+                        .push_str(std::str::from_utf8(ok).unwrap_or_default());
+                    match e.error_len() {
+                        Some(n) => {
+                            self.console.push('\u{FFFD}');
+                            rest = &bad[n..];
+                        }
+                        None => {
+                            // Incomplete at the end: wait for the rest.
+                            self.utf8_tail = bad.to_vec();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn typed_byte(&mut self, b: u8) {
+        match self.in_esc {
+            Esc::Start => {
+                self.in_esc = if b == b'[' || b == b'O' {
+                    Esc::Csi
+                } else {
+                    Esc::None
+                };
+                return;
+            }
+            Esc::Csi => {
+                if (0x40..=0x7e).contains(&b) {
+                    self.in_esc = Esc::None;
+                }
+                return;
+            }
+            Esc::None => {}
+        }
+        match b {
+            0x1b | b'\t' => {
+                self.begin_line();
+                self.edited = true;
+                if b == 0x1b {
+                    self.in_esc = Esc::Start;
+                }
+            }
+            b'\r' | b'\n' => self.end_line(),
+            0x7f | 0x08 => {
+                // One character, not one byte.
+                while let Some(c) = self.line.pop() {
+                    if c & 0xc0 != 0x80 {
+                        break;
+                    }
+                }
+            }
+            0x15 => self.line.clear(),
+            0x17 => {
+                while self.line.last() == Some(&b' ') {
+                    self.line.pop();
+                }
+                while self.line.last().is_some_and(|&c| c != b' ') {
+                    self.line.pop();
+                }
+            }
+            0x03 => {
+                self.line.clear();
+                self.in_line = false;
+                self.edited = false;
+            }
+            0x20..=0x7e | 0x80..=0xff => {
+                self.begin_line();
+                if self.line.len() < LINE_MAX {
+                    self.line.push(b);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn end_line(&mut self) {
+        let typed = std::mem::take(&mut self.line);
+        let edited = std::mem::take(&mut self.edited);
+        self.in_line = false;
+        let t = (self.clock)();
+        let p = if edited {
+            // What the guest showed when Enter was pressed is the command;
+            // an empty row may still be waiting for its echo.
+            if self.pending.is_empty()
+                && let Some(cmd) = shown(&self.row)
+            {
+                self.logged.push((t, Logged::Command(cmd)));
+                return;
+            }
+            Pending::Shown
+        } else {
+            if typed.iter().all(|c| c.is_ascii_whitespace()) || typed.len() >= LINE_MAX {
+                return;
+            }
+            if self.pending.is_empty() && echoed(&self.row, &typed) {
+                self.logged.push((t, command(&typed)));
+                return;
+            }
+            Pending::Typed(typed)
+        };
+        if self.pending.len() >= PENDING_MAX {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((t, p));
+    }
+
+    fn echo_byte(&mut self, b: u8) {
+        match self.out_esc {
+            Esc::Start => {
+                self.out_esc = if b == b'[' { Esc::Csi } else { Esc::None };
+                self.csi.clear();
+                return;
+            }
+            Esc::Csi => {
+                if (0x40..=0x7e).contains(&b) {
+                    self.out_esc = Esc::None;
+                    self.csi_final(b);
+                } else if self.csi.len() < CSI_MAX {
+                    self.csi.push(b);
+                }
+                return;
+            }
+            Esc::None => {}
+        }
+        match b {
+            0x1b => self.out_esc = Esc::Start,
+            b'\r' => self.col = 0,
+            b'\n' => {
+                // The guest ended the row: the oldest waiting line is
+                // either on it or was never shown.
+                if let Some((t, p)) = self.pending.pop_front() {
+                    self.settle(t, &p);
+                }
+                self.row.clear();
+                self.col = 0;
+            }
+            0x08 => self.col = self.col.saturating_sub(1),
+            0x20..=0x7e | 0x80..=0xff => self.put(b),
+            _ => {}
+        }
+    }
+
+    fn put(&mut self, b: u8) {
+        if self.col >= ROW_MAX {
+            return;
+        }
+        if self.col < self.row.len() {
+            self.row[self.col] = b;
+        } else {
+            self.row.resize(self.col, b' ');
+            self.row.push(b);
+        }
+        self.col += 1;
+    }
+
+    fn csi_final(&mut self, fin: u8) {
+        let n = std::str::from_utf8(&self.csi)
+            .ok()
+            .and_then(|p| p.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, ROW_MAX);
+        match fin {
+            // Erase to the end of the line.
+            b'K' if self.csi.is_empty() || self.csi == b"0" => self.row.truncate(self.col),
+            b'D' => self.col = self.col.saturating_sub(n),
+            b'C' => self.col = (self.col + n).min(ROW_MAX),
+            // Delete characters at the cursor.
+            b'P' if self.col < self.row.len() => {
+                let end = (self.col + n).min(self.row.len());
+                self.row.drain(self.col..end);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the guest showed `typed` as the end of `row`.
+fn echoed(row: &[u8], typed: &[u8]) -> bool {
+    let end = row.iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1);
+    !typed.is_empty() && row[..end].ends_with(typed)
+}
+
+/// The command text the guest displays on `row`: after the last prompt
+/// marker (`$ ` or `# `) if there is one, else the whole row; trimmed.
+/// `None` if that is empty.
+fn shown(row: &[u8]) -> Option<String> {
+    let start = row
+        .windows(2)
+        .rposition(|w| w == b"$ " || w == b"# ")
+        .map_or(0, |i| i + 2);
+    let text = String::from_utf8_lossy(&row[start..]);
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn command(typed: &[u8]) -> Logged {
+    Logged::Command(String::from_utf8_lossy(typed).into_owned())
+}
+
+/// The session's console transcript files, fed by the console bridge.
+/// Files are flushed after every call; a write error is kept for
+/// [`Transcript::take_error`] and stops further writes.
+pub struct Transcript {
+    rec: Recorder,
+    console: File,
+    commands: File,
+    written: usize,
+    error: Option<io::Error>,
+    /// Bytes of console text seen so far, written or not.
+    console_bytes: u64,
+    /// Most bytes of console text written to `console.log`.
+    console_cap: u64,
+}
+
+/// Most console text kept in `console.log` (256 MiB); later output is
+/// counted but not written, and `meta.json` gets a note.
+pub const CONSOLE_CAP: u64 = 256 * 1024 * 1024;
+
+impl Transcript {
+    /// Creates `console.log` (with its header line) and `commands.jsonl`.
+    pub fn open(ev: &Evidence) -> io::Result<Transcript> {
+        let mut console = ev.create_file("console.log")?;
+        writeln!(
+            console,
+            "# console transcript, started {}",
+            rfc3339_utc(now_secs())
+        )?;
+        console.flush()?;
+        let commands = ev.create_file("commands.jsonl")?;
+        Ok(Transcript {
+            rec: Recorder::new(),
+            console,
+            commands,
+            written: 0,
+            error: None,
+            console_bytes: 0,
+            console_cap: CONSOLE_CAP,
+        })
+    }
+
+    /// The note for `meta.json` when console text went past the cap.
+    pub fn cap_note(&self) -> Option<String> {
+        (self.console_bytes > self.console_cap).then(|| {
+            format!(
+                "console.log stopped at {} MiB; {} later bytes of console output were not saved",
+                self.console_cap / (1024 * 1024),
+                self.console_bytes - self.console_cap
+            )
+        })
+    }
+
+    /// The most recent command the analyst ran, if any.
+    pub fn last_command(&self) -> Option<String> {
+        self.rec.last_command().map(String::from)
+    }
+
+    /// Settles lines still waiting for their echo (the console has ended).
+    pub fn finish(&mut self) {
+        self.rec.finish();
+        self.sync();
+    }
+
+    /// The first write error, if one stopped the transcript.
+    pub fn take_error(&mut self) -> Option<io::Error> {
+        self.error.take()
+    }
+
+    fn sync(&mut self) {
+        let text = self.rec.take_console();
+        let new = &self.rec.commands()[self.written..];
+        self.written += new.len();
+        if self.error.is_some() {
+            return;
+        }
+        let mut lines = String::new();
+        for (t, l) in new {
+            lines.push_str(&to_jsonl_line(*t, l));
+            lines.push('\n');
+        }
+        // Only what still fits under the cap is written (cut on a byte
+        // boundary; the file is text for humans, a split character at the
+        // very end is harmless).
+        let room = self.console_cap.saturating_sub(self.console_bytes);
+        let keep = &text.as_bytes()[..text.len().min(usize::try_from(room).unwrap_or(usize::MAX))];
+        self.console_bytes = self.console_bytes.saturating_add(text.len() as u64);
+        let r = (|| -> io::Result<()> {
+            if !keep.is_empty() {
+                self.console.write_all(keep)?;
+                self.console.flush()?;
+            }
+            if !lines.is_empty() {
+                self.commands.write_all(lines.as_bytes())?;
+                self.commands.flush()?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            self.error = Some(e);
+        }
+    }
+}
+
+impl ConsoleSink for Transcript {
+    fn output(&mut self, shown: &[u8]) {
+        self.rec.output(shown);
+        self.sync();
+    }
+
+    fn input(&mut self, typed: &[u8]) {
+        self.rec.input(typed);
+        self.sync();
+    }
+
+    fn event(&mut self, ev: ConsoleEvent) {
+        self.rec.event(ev);
+        self.sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::runner::console::ConsoleEvent;
+
+    #[test]
+    fn console_log_stops_at_the_cap_and_keeps_counting() {
+        use crate::sandbox::runner::evidence::EvidenceSpec;
+        let base = std::env::temp_dir().join(format!("fuuin-tr-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ev = Evidence::create(&EvidenceSpec {
+            dir: base.clone(),
+            name: "fuuin_x_2026-11-21_10-00-00".into(),
+            owner: None,
+        })
+        .unwrap();
+        let mut t = Transcript::open(&ev).unwrap();
+        t.console_cap = 10;
+        assert_eq!(t.cap_note(), None);
+        t.output(b"0123456");
+        assert_eq!(t.cap_note(), None);
+        t.output(b"789abcdef");
+        t.output(b"more");
+        let n = t.cap_note().unwrap();
+        assert!(n.contains("10 later bytes"), "{n}");
+        assert!(n.starts_with("console.log stopped at 0 MiB"), "{n}");
+        let body = std::fs::read_to_string(ev.dir().join("console.log")).unwrap();
+        assert!(body.ends_with("\n0123456789"), "{body:?}");
+        assert!(t.take_error().is_none());
+        drop(t);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn echoed_line_is_a_command() {
+        let mut r = Recorder::new();
+        r.set_clock(|| 1_795_269_731);
+        r.output(b"web-07:~$ ");
+        r.input(b"ls -la");
+        r.output(b"ls -la");
+        r.input(b"\r");
+        r.output(b"\r\ntotal 0\r\n");
+        assert_eq!(
+            r.commands(),
+            &[(1_795_269_731, Logged::Command("ls -la".into()))]
+        );
+        assert_eq!(
+            to_jsonl_line(1_795_269_731, &r.commands()[0].1),
+            r#"{"t":"2026-11-21T14:02:11Z","cmd":"ls -la"}"#
+        );
+        assert_eq!(r.last_command(), Some("ls -la"));
+        assert!(r.console_text().contains("web-07:~$ ls -la\ntotal 0\n"));
+    }
+
+    #[test]
+    fn hidden_input_is_never_logged() {
+        let mut r = Recorder::new();
+        r.output(b"Password: ");
+        r.input(b"hunter2");
+        r.input(b"\r");
+        r.output(b"\r\n# ");
+        assert!(r.commands().is_empty());
+        assert!(!r.console_text().contains("hunter2"));
+    }
+
+    #[test]
+    fn backspace_and_events() {
+        let mut r = Recorder::new();
+        r.input(b"lx\x7fs");
+        r.output(b"lx\x08 \x08s");
+        r.input(b"\n");
+        r.output(b"\r\n");
+        assert_eq!(r.commands()[0].1, Logged::Command("ls".into()));
+        r.event(ConsoleEvent::Interrupt);
+        r.event(ConsoleEvent::Detached);
+        assert_eq!(r.commands()[1].1, Logged::Event("interrupt"));
+        assert_eq!(r.commands()[2].1, Logged::Event("detached"));
+        assert!(to_jsonl_line(0, &r.commands()[2].1).contains(r#""event":"detached""#));
+    }
+
+    #[test]
+    fn recalled_command_is_logged() {
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"\x1b[A");
+        r.output(b"poweroff");
+        r.input(b"\r");
+        r.output(b"\r\n");
+        assert_eq!(r.last_command(), Some("poweroff"));
+    }
+
+    #[test]
+    fn tab_completed_command_is_logged() {
+        let mut r = Recorder::new();
+        r.input(b"powe\t");
+        r.output(b"poweroff");
+        r.input(b"\r");
+        assert_eq!(r.last_command(), Some("poweroff"));
+    }
+
+    #[test]
+    fn recall_at_hidden_prompt_logs_nothing() {
+        let mut r = Recorder::new();
+        r.output(b"Password: ");
+        r.input(b"\x1b[A\r");
+        r.output(b"\r\n");
+        assert!(r.commands().is_empty());
+        // A secret edited with an arrow key is still never shown.
+        r.output(b"Password: ");
+        r.input(b"hunter2\x1b[D\r");
+        r.output(b"\r\n");
+        r.finish();
+        assert!(r.commands().is_empty());
+        assert!(!r.console_text().contains("hunter2"));
+    }
+
+    #[test]
+    fn recalled_line_redrawn_with_prompt_keeps_text_after_marker() {
+        let mut r = Recorder::new();
+        r.output(b"root@web-07:~# ");
+        r.input(b"\x1b[A");
+        r.output(b"\rroot@web-07:~# sudo poweroff\x1b[K");
+        r.input(b"\r");
+        r.output(b"\r\n");
+        assert_eq!(r.last_command(), Some("sudo poweroff"));
+    }
+
+    #[test]
+    fn finish_settles_pending_line() {
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"poweroff\r");
+        r.output(b"poweroff");
+        assert_eq!(r.last_command(), None);
+        r.finish();
+        assert_eq!(r.last_command(), Some("poweroff"));
+        // Settled once: a second finish adds nothing.
+        r.finish();
+        assert_eq!(r.commands().len(), 1);
+    }
+
+    #[test]
+    fn shutdown_commands() {
+        for c in [
+            "poweroff",
+            "sudo reboot -f",
+            "halt",
+            "shutdown -h now",
+            "init 0",
+            "init 6",
+        ] {
+            assert!(is_shutdown_command(c), "{c}");
+        }
+        for c in ["exit", "init 3", "ls", "cat poweroff.txt", ""] {
+            assert!(!is_shutdown_command(c), "{c}");
+        }
+    }
+}

@@ -17,11 +17,15 @@ use std::time::{Duration, Instant};
 
 use crate::cli::NetChoice;
 use crate::doctor::{Platform, current_platform};
+use crate::sandbox::export::{self, VM_SESSIONS};
 use crate::sandbox::lima::{self, INSTANCE, LimaState};
+use crate::sandbox::runner::evidence::meta::{EndMeta, read_end};
 use crate::sandbox::runner::{
-    PASSWORD_DIR, PASSWORD_PREFIX, RunnerArgs, STAGING_PREFIX, install_stop_handlers, rootfs,
+    PASSWORD_DIR, PASSWORD_PREFIX, RunnerArgs, STAGING_PREFIX, UNEXPECTED_END_EXIT,
+    install_stop_handlers, rootfs,
 };
 use crate::ui::rail::{self, Tone};
+use crate::ui::report::sanitize;
 use crate::ui::{self, Phase, error_panel, note};
 
 /// Path of the runner inside the Lima VM.
@@ -177,6 +181,25 @@ pub trait SandboxQuestions {
     fn settings(&mut self, req: &mut SandboxRequest, defaults: Resources) -> Result<(), ()>;
     fn net(&mut self, given: Option<NetChoice>) -> Result<NetChoice, ()>;
     fn password(&mut self, given: Option<&str>) -> Result<String, ()>;
+    /// Linux only: may this run turn on IPv4 forwarding (it is off)?
+    fn allow_forwarding(&mut self) -> Result<bool, ()> {
+        Ok(true)
+    }
+}
+
+/// The question asked before turning IPv4 forwarding on.
+pub const FORWARD_PROMPT: &str = "Allow IPv4 forwarding on this host for this session? It is turned off again when the session ends.";
+
+fn choose_forwarding() -> Result<bool, ()> {
+    if !io::stdin().is_terminal() {
+        note("No terminal to ask on; turning IPv4 forwarding on for this session.");
+        return Ok(true);
+    }
+    dialoguer::Confirm::new()
+        .with_prompt(FORWARD_PROMPT)
+        .default(false)
+        .interact()
+        .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --no-net."))
 }
 
 /// Today's questions: no settings step, `choose_net`, `choose_password`.
@@ -192,6 +215,9 @@ impl SandboxQuestions for ClassicQuestions {
     fn password(&mut self, given: Option<&str>) -> Result<String, ()> {
         choose_password(given)
     }
+    fn allow_forwarding(&mut self) -> Result<bool, ()> {
+        choose_forwarding()
+    }
 }
 
 /// How a sandbox run ended.
@@ -202,6 +228,8 @@ pub struct SandboxOutcome {
     pub elapsed: Duration,
     /// True when the runner exited 0, which means it tore down cleanly.
     pub clean: bool,
+    /// The saved session folder on this host, if there is one.
+    pub evidence: Option<PathBuf>,
 }
 
 impl SandboxOutcome {
@@ -210,6 +238,7 @@ impl SandboxOutcome {
             code: ExitCode::FAILURE,
             elapsed: Duration::ZERO,
             clean: false,
+            evidence: None,
         }
     }
 }
@@ -351,6 +380,13 @@ fn choose_password(given: Option<&str>) -> Result<String, ()> {
         .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --root-password."))
 }
 
+/// Where the runner writes the session's evidence.
+struct EvidenceTarget {
+    dir: PathBuf,
+    name: String,
+    owner: Option<(u32, u32)>,
+}
+
 /// The `__run-sandbox` argument list, shared by both platform flows.
 fn runner_args(
     req: &SandboxRequest,
@@ -358,6 +394,8 @@ fn runner_args(
     res: Resources,
     sample: PathBuf,
     password_file: PathBuf,
+    evidence: EvidenceTarget,
+    cache_dir: Option<PathBuf>,
 ) -> Vec<String> {
     RunnerArgs {
         sample,
@@ -371,6 +409,10 @@ fn runner_args(
         disk_gib: res.disk_gib,
         verbose: req.verbose,
         rail: ui::is_rail(),
+        evidence_dir: Some(evidence.dir),
+        session_name: Some(evidence.name),
+        owner: evidence.owner,
+        cache_dir,
     }
     .to_args()
 }
@@ -394,9 +436,135 @@ fn exit_code_of(status: ExitStatus) -> ExitCode {
     }
 }
 
-fn teardown_panel() {
-    let lines: Vec<String> = TEARDOWN_LINES.iter().map(|l| l.to_string()).collect();
-    ui::success_panel("Session ended", &lines);
+fn teardown_panel(folder: Option<&str>) {
+    ui::success_panel("Session ended", &teardown_lines(folder));
+}
+
+/// The local sessions folder, created (0700) if missing.
+fn prepare_sessions_dir() -> Result<PathBuf, ()> {
+    let dir = crate::home::sessions_dir().map_err(|e| {
+        error_panel(
+            format!("no folder for session evidence: {e}"),
+            "Set HOME, or FUUIN_HOME to an absolute path.",
+        )
+    })?;
+    export::ensure_private_dir(&dir).map_err(|e| {
+        error_panel(
+            format!(
+                "could not create {}: {e}",
+                sanitize(&dir.display().to_string())
+            ),
+            "Check the permissions of the folder, or set FUUIN_HOME.",
+        )
+    })?;
+    Ok(dir)
+}
+
+/// The user's guest-image cache on Linux, created (as the user) if missing:
+/// `$XDG_CACHE_HOME/fuuin` when set, else `<FUUIN_HOME or ~/.config/fuuin>/cache`.
+fn prepare_cache_dir() -> Result<PathBuf, ()> {
+    let fuuin_home = crate::home::fuuin_home().map_err(|e| {
+        error_panel(
+            format!("no folder for the guest-image cache: {e}"),
+            "Set HOME, or FUUIN_HOME to an absolute path.",
+        )
+    })?;
+    let xdg = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let dir = crate::sandbox::runner::assets::cache_dir_for(
+        false,
+        xdg.as_deref(),
+        home.as_deref(),
+        Some(&fuuin_home),
+    );
+    fs::create_dir_all(&dir).map_err(|e| {
+        error_panel(
+            format!(
+                "could not create {}: {e}",
+                sanitize(&dir.display().to_string())
+            ),
+            "Check the permissions of the folder, or set FUUIN_HOME.",
+        )
+    })?;
+    Ok(dir)
+}
+
+/// This session's folder name: from the sample's file name and the local
+/// time, with a `-N` suffix if a folder of that name already exists.
+fn new_session_name(sample: &Path, sessions: &Path) -> Result<String, ()> {
+    let file = sample
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (date, time) = crate::clock::local_date_time(crate::clock::now_secs());
+    let base = crate::home::session_name(&file, &date, &time);
+    let name = crate::home::unique_dir(sessions, &base)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if crate::home::is_session_name(&name) {
+        Ok(name)
+    } else {
+        error_panel(
+            "could not name the session folder",
+            "Rename the sample to a simpler name and try again.",
+        );
+        Err(())
+    }
+}
+
+/// Exports every session folder left in the VM by an earlier run, with one
+/// note per folder.
+fn recover_with_notes() {
+    for (name, r) in export::recover_unsaved() {
+        let name = sanitize(&name);
+        match r {
+            Ok(_) => note(format!("Recovered 1 unsaved session: {name}")),
+            Err(e) if export::is_busy(&e) => {
+                note(format!("Skipped {name}: another fuuin is saving it."))
+            }
+            Err(e) if name.is_empty() => note(format!(
+                "Could not look for unsaved sessions in the Linux VM: {e}"
+            )),
+            Err(e) => note(format!(
+                "Could not recover {name}: {e}. It stays in the Linux VM at {VM_SESSIONS}/{name}."
+            )),
+        }
+    }
+}
+
+/// After the runner (macOS): copies the session folder out of the VM. A
+/// failure is shown as a failed step and leaves the folder in the VM.
+/// Another fuuin saving the same folder (its recovery) is a note, not a
+/// failure.
+fn save_vm_evidence(name: &str) -> Option<PathBuf> {
+    if matches!(export::exists_in_vm(name), Ok(false)) {
+        return None;
+    }
+    let saved = phase(
+        "Saving session evidence",
+        &format!(
+            "It stays in the Linux VM at {VM_SESSIONS}/{name}; the next session \
+             or fuuin --doctor saves it."
+        ),
+        || match export::export_session(name) {
+            Err(e) if export::is_busy(&e) => Ok(None),
+            r => r.map(Some),
+        },
+    );
+    match saved {
+        Ok(Some(dest)) => Some(dest),
+        Ok(None) => {
+            note(format!(
+                "Another fuuin is saving this session's evidence; it lands in {}.",
+                crate::home::sessions_dir()
+                    .map(|d| sanitize(&d.join(name).display().to_string()))
+                    .unwrap_or_else(|_| "the sessions folder".into())
+            ));
+            None
+        }
+        Err(()) => None,
+    }
 }
 
 /// `sudo` flag that keeps the analyst's plain-output choice for the runner.
@@ -510,6 +678,11 @@ fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
             return Err(());
         }
     }
+    let sessions = prepare_sessions_dir()?;
+    // A stopped VM is recovered from once it has been started below.
+    if state == LimaState::Running {
+        recover_with_notes();
+    }
     let (req, res) = settle(req, q)?;
     let req = &req;
     let net = q.net(req.net)?;
@@ -521,6 +694,7 @@ fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
             "Check `limactl list` and the Lima logs in ~/.lima/fuuin.",
             || lima::start(INSTANCE, req.verbose),
         )?;
+        recover_with_notes();
     }
     phase("Checking runner version", INSTALL_HINT, || {
         let v = vm_out(
@@ -582,12 +756,19 @@ fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
     )?;
     drop(password);
 
+    let session = new_session_name(&sample, &sessions)?;
     let args = runner_args(
         req,
         net,
         res,
         PathBuf::from(vm_sample),
         PathBuf::from(pw_file),
+        EvidenceTarget {
+            dir: PathBuf::from(VM_SESSIONS),
+            name: session.clone(),
+            owner: None,
+        },
+        None,
     );
     let prefix = vm_runner_prefix(
         std::env::var_os("NO_COLOR").is_some(),
@@ -604,28 +785,66 @@ fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
     let status = lima::shell_interactive(INSTANCE, &argv);
     let elapsed = started.elapsed();
     drop(scratch);
-    let outcome = finish(status, elapsed);
+    let evidence = save_vm_evidence(&session);
+    let end = evidence.as_deref().and_then(read_end);
+    let outcome = finish(status, elapsed, evidence, end);
     note("The Linux VM is left running for the next session. Stop it with: limactl stop fuuin");
     Ok(outcome)
 }
 
-/// How the runner ended, with today's error text when it did not end well.
+/// How the runner ended, with today's error text when it failed.
 enum Ended {
-    Clean,
-    Failed { msg: String, hint: String },
+    /// `folder` is the saved session folder, already sanitized.
+    Clean {
+        folder: Option<String>,
+    },
+    Unexpected {
+        detail: String,
+        folder: Option<String>,
+    },
+    Failed {
+        msg: String,
+        hint: String,
+    },
 }
 
+/// The closing lines of a clean session; `{folder}` is the saved folder.
 const TEARDOWN_LINES: [&str; 3] = [
-    "The file was never uploaded anywhere.",
-    "The MicroVM was destroyed and its RAM-backed session unmounted.",
-    "Nothing from the session was retained.",
+    "The sample was never uploaded or copied out.",
+    "Evidence from the session was saved to {folder}.",
+    "The MicroVM and its RAM-backed session were destroyed; nothing else was kept.",
 ];
 
+/// The middle line when no folder could be saved on this host.
+const NOT_SAVED_LINE: &str = "Evidence from the session could not be saved here; see above.";
+
+const UNEXPECTED_HINT: &str = "Evidence was saved; treat this sample as hostile.";
+
+fn teardown_lines(folder: Option<&str>) -> Vec<String> {
+    TEARDOWN_LINES
+        .iter()
+        .map(|l| match (l.contains("{folder}"), folder) {
+            (false, _) => l.to_string(),
+            (true, Some(f)) => l.replace("{folder}", f),
+            (true, None) => NOT_SAVED_LINE.to_string(),
+        })
+        .collect()
+}
+
+fn unexpected_text(detail: &str, folder: Option<&str>) -> (String, String) {
+    let msg = format!("Session ended unexpectedly: {detail}");
+    let hint = match folder {
+        Some(f) => format!("{UNEXPECTED_HINT}\nSaved to {f}"),
+        None => UNEXPECTED_HINT.to_string(),
+    };
+    (msg, hint)
+}
+
 /// The rail's closing step for a session: green with the teardown lines, or
-/// red with today's error message and hint.
+/// red with the unexpected-end alert or today's error message and hint.
 fn render_rail_finish(ended: &Ended, elapsed: Duration) -> String {
     match ended {
-        Ended::Clean => {
+        Ended::Clean { folder } => {
             let mut out = rail::header(
                 &format!(
                     "Sandbox session ended ({} · torn down cleanly)",
@@ -633,11 +852,15 @@ fn render_rail_finish(ended: &Ended, elapsed: Duration) -> String {
                 ),
                 Tone::Good,
             );
-            for l in TEARDOWN_LINES {
+            for l in teardown_lines(folder.as_deref()) {
                 out.push('\n');
-                out.push_str(&rail::note(l));
+                out.push_str(&rail::note(&l));
             }
             out
+        }
+        Ended::Unexpected { detail, folder } => {
+            let (msg, hint) = unexpected_text(detail, folder.as_deref());
+            rail::error(&msg, &hint)
         }
         Ended::Failed { msg, hint } => rail::error(
             "Sandbox session ended with an error",
@@ -646,35 +869,67 @@ fn render_rail_finish(ended: &Ended, elapsed: Duration) -> String {
     }
 }
 
-/// After the runner: teardown panel on success, an error otherwise.
-fn finish(status: io::Result<ExitStatus>, elapsed: Duration) -> SandboxOutcome {
-    let (ended, code) = match status {
-        Ok(s) if s.success() => (Ended::Clean, ExitCode::SUCCESS),
-        Ok(s) => (
-            Ended::Failed {
-                msg: format!("the sandbox runner exited with {s}"),
-                hint: "See the messages above; the runner tears its session down on every exit."
-                    .into(),
-            },
-            exit_code_of(s),
-        ),
-        Err(e) => (
-            Ended::Failed {
+/// Classifies the runner's ending: its exit status 3 or an `unexpected`
+/// end in `meta.json` is an unexpected end.
+fn ended_of(
+    status: &io::Result<ExitStatus>,
+    evidence: Option<&Path>,
+    end: Option<&EndMeta>,
+) -> Ended {
+    let folder = evidence.map(|p| sanitize(&p.display().to_string()));
+    let status = match status {
+        Ok(s) => *s,
+        Err(e) => {
+            return Ended::Failed {
                 msg: format!("could not start the runner: {e}"),
                 hint: INSTALL_HINT.into(),
-            },
-            ExitCode::FAILURE,
-        ),
+            };
+        }
     };
-    let clean = matches!(ended, Ended::Clean);
+    if status.code() == Some(i32::from(UNEXPECTED_END_EXIT)) || end.is_some_and(|e| e.unexpected) {
+        let detail = end
+            .map(|e| sanitize(&e.detail))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "the runner reported an unexpected end".into());
+        return Ended::Unexpected { detail, folder };
+    }
+    if status.success() {
+        return Ended::Clean { folder };
+    }
+    Ended::Failed {
+        msg: format!("the sandbox runner exited with {status}"),
+        hint: "See the messages above; the runner tears its session down on every exit.".into(),
+    }
+}
+
+/// After the runner: teardown panel on success, the unexpected-end alert
+/// (exit code 3), or an error otherwise.
+fn finish(
+    status: io::Result<ExitStatus>,
+    elapsed: Duration,
+    evidence: Option<PathBuf>,
+    end: Option<EndMeta>,
+) -> SandboxOutcome {
+    let ended = ended_of(&status, evidence.as_deref(), end.as_ref());
+    let code = match (&ended, &status) {
+        (Ended::Clean { .. }, _) => ExitCode::SUCCESS,
+        (Ended::Unexpected { .. }, _) => ExitCode::from(UNEXPECTED_END_EXIT),
+        (Ended::Failed { .. }, Ok(s)) => exit_code_of(*s),
+        (Ended::Failed { .. }, Err(_)) => ExitCode::FAILURE,
+    };
+    let clean = matches!(ended, Ended::Clean { .. });
     if ui::is_rail() {
         match ended {
-            Ended::Clean => println!("{}", render_rail_finish(&ended, elapsed)),
-            Ended::Failed { .. } => eprintln!("{}", render_rail_finish(&ended, elapsed)),
+            Ended::Clean { .. } => println!("{}", render_rail_finish(&ended, elapsed)),
+            _ => eprintln!("{}", render_rail_finish(&ended, elapsed)),
         }
     } else {
         match ended {
-            Ended::Clean => teardown_panel(),
+            Ended::Clean { folder } => teardown_panel(folder.as_deref()),
+            Ended::Unexpected { detail, folder } => {
+                let (msg, hint) = unexpected_text(&detail, folder.as_deref());
+                error_panel(msg, hint);
+            }
             Ended::Failed { msg, hint } => error_panel(msg, hint),
         }
     }
@@ -682,6 +937,7 @@ fn finish(status: io::Result<ExitStatus>, elapsed: Duration) -> SandboxOutcome {
         code,
         elapsed,
         clean,
+        evidence,
     }
 }
 
@@ -733,9 +989,27 @@ fn stage_sample_in(base: &Path, sample: &Path, name: &str) -> io::Result<(PathBu
 /// re-exec the installed runner under `sudo` on this host.
 fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<SandboxOutcome, ()> {
     let sample = prepare_sample(req)?;
+    let sessions = prepare_sessions_dir()?;
+    let cache = prepare_cache_dir()?;
     let (req, res) = settle(req, q)?;
     let req = &req;
     let net = q.net(req.net)?;
+    if net == NetChoice::On {
+        if crate::distro::ufw_state_on_host() == crate::distro::UfwState::Drop {
+            error_panel(
+                "UFW blocks forwarding, so the sandbox cannot reach the internet",
+                crate::doctor::UFW_HINT,
+            );
+            return Err(());
+        }
+        let forwarding_off = fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+            .map(|v| v.trim() == "0")
+            .unwrap_or(false);
+        if forwarding_off && !q.allow_forwarding()? {
+            note("Forwarding was not allowed; run again with --no-net or allow it.");
+            return Err(());
+        }
+    }
     let password = q.password(req.root_password.as_deref())?;
 
     phase("Checking runner version", INSTALL_HINT_LINUX, || {
@@ -776,7 +1050,22 @@ fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
     )?;
     drop(password);
 
-    let args = runner_args(req, net, res, staged, pw_file);
+    let session = new_session_name(&sample, &sessions)?;
+    // SAFETY: getuid/getgid cannot fail and touch no memory.
+    let owner = unsafe { (libc::getuid(), libc::getgid()) };
+    let args = runner_args(
+        req,
+        net,
+        res,
+        staged,
+        pw_file,
+        EvidenceTarget {
+            dir: sessions.clone(),
+            name: session.clone(),
+            owner: Some(owner),
+        },
+        Some(cache),
+    );
     let argv = native_runner_argv(&args);
     if req.verbose {
         detach_note();
@@ -785,7 +1074,10 @@ fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
     let status = Command::new(&argv[0]).args(&argv[1..]).status();
     let elapsed = started.elapsed();
     drop(scratch);
-    Ok(finish(status, elapsed))
+    let folder = sessions.join(&session);
+    let evidence = folder.is_dir().then_some(folder);
+    let end = evidence.as_deref().and_then(read_end);
+    Ok(finish(status, elapsed, evidence, end))
 }
 
 /// Writes `password` to a new 0600 `fuuin-pw-*` file under `dir`.
@@ -985,6 +1277,12 @@ mod tests {
             res,
             PathBuf::from("/dev/shm/fuuin-stage-a/s"),
             PathBuf::from("/dev/shm/fuuin-pw-b"),
+            EvidenceTarget {
+                dir: PathBuf::from(VM_SESSIONS),
+                name: "fuuin_x_2026-11-21_10-00-00".into(),
+                owner: None,
+            },
+            None,
         );
         assert!(args.iter().all(|a| !a.contains("hunter2")));
         let back = RunnerArgs::parse(&args).unwrap();
@@ -993,6 +1291,13 @@ mod tests {
         assert!(back.lived_in);
         assert_eq!(back.cpus, 2);
         assert_eq!(back.password_file, PathBuf::from("/dev/shm/fuuin-pw-b"));
+        assert_eq!(back.evidence_dir, Some(PathBuf::from(VM_SESSIONS)));
+        assert_eq!(
+            back.session_name.as_deref(),
+            Some("fuuin_x_2026-11-21_10-00-00")
+        );
+        assert_eq!(back.owner, None);
+        assert_eq!(back.cache_dir, None);
     }
 
     /// Records which questions were asked, in order.
@@ -1056,16 +1361,20 @@ mod tests {
 
     #[test]
     fn rail_finish_clean_and_failed() {
-        let ok =
-            console::strip_ansi_codes(&render_rail_finish(&Ended::Clean, Duration::from_secs(252)))
-                .to_string();
+        let clean = Ended::Clean {
+            folder: Some("/h/.config/fuuin/sessions/fuuin_x_2026-11-21_10-00-00".into()),
+        };
+        let ok = console::strip_ansi_codes(&render_rail_finish(&clean, Duration::from_secs(252)))
+            .to_string();
         assert_eq!(
             ok,
             "◇  Sandbox session ended (4m 12s · torn down cleanly)\n\
-             │  The file was never uploaded anywhere.\n\
-             │  The MicroVM was destroyed and its RAM-backed session unmounted.\n\
-             │  Nothing from the session was retained."
+             │  The sample was never uploaded or copied out.\n\
+             │  Evidence from the session was saved to /h/.config/fuuin/sessions/fuuin_x_2026-11-21_10-00-00.\n\
+             │  The MicroVM and its RAM-backed session were destroyed; nothing else was kept."
         );
+        let unsaved = teardown_lines(None);
+        assert_eq!(unsaved[1], NOT_SAVED_LINE);
         let bad = console::strip_ansi_codes(&render_rail_finish(
             &Ended::Failed {
                 msg: "the sandbox runner exited with exit status: 3".into(),
@@ -1080,6 +1389,44 @@ mod tests {
              │  the sandbox runner exited with exit status: 3\n\
              │  See the messages above."
         );
+    }
+
+    #[test]
+    fn finish_unexpected_is_code_3() {
+        use std::os::unix::process::ExitStatusExt;
+        let end = EndMeta {
+            reason: "guest_exited".into(),
+            unexpected: true,
+            detail: "the guest shut down without a detach".into(),
+        };
+        let folder = PathBuf::from("/home/a/.config/fuuin/sessions/fuuin_x_2026-11-21_10-00-00");
+        let out = finish(
+            Ok(ExitStatus::from_raw(3 << 8)),
+            Duration::from_secs(9),
+            Some(folder.clone()),
+            Some(end.clone()),
+        );
+        assert_eq!(out.code, ExitCode::from(3));
+        assert!(!out.clean);
+        assert_eq!(out.evidence.as_deref(), Some(folder.as_path()));
+        let ended = ended_of(&Ok(ExitStatus::from_raw(3 << 8)), Some(&folder), Some(&end));
+        let text = console::strip_ansi_codes(&render_rail_finish(&ended, Duration::from_secs(9)))
+            .to_string();
+        assert_eq!(
+            text,
+            "■  Session ended unexpectedly: the guest shut down without a detach\n\
+             │  Evidence was saved; treat this sample as hostile.\n\
+             │  Saved to /home/a/.config/fuuin/sessions/fuuin_x_2026-11-21_10-00-00"
+        );
+        // Exit 3 alone (no meta.json) is still an unexpected end.
+        let out = finish(Ok(ExitStatus::from_raw(3 << 8)), Duration::ZERO, None, None);
+        assert_eq!(out.code, ExitCode::from(3));
+        // `end.unexpected` alone too.
+        let e = ended_of(&Ok(ExitStatus::from_raw(0)), None, Some(&end));
+        assert!(matches!(e, Ended::Unexpected { .. }));
+        // Other failures keep the old ending.
+        let e = ended_of(&Ok(ExitStatus::from_raw(1 << 8)), None, None);
+        assert!(matches!(e, Ended::Failed { .. }));
     }
 
     #[test]

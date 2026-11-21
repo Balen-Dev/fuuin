@@ -22,6 +22,32 @@ eq "$(release_asset aarch64)" fuuin-linux-aarch64 "asset name"
 eq "$(release_base_url 0.1.0)" "https://github.com/Balen-Dev/fuuin/releases/download/v0.1.0" "pinned release url"
 eq "$(release_base_url "")" "https://github.com/Balen-Dev/fuuin/releases/latest/download" "latest release url"
 
+# Package manager detection from a fake os-release (never the real file).
+osr="$(mktemp -d)"
+trap 'rm -rf "$osr"' EXIT
+printf 'NAME="Ubuntu"\nID=ubuntu\nID_LIKE=debian\n' >"$osr/ubuntu"
+printf 'NAME="Arch Linux"\nID=arch\n' >"$osr/arch"
+printf 'ID="fedora"\n' >"$osr/fedora"
+printf 'ID=linuxmint\nID_LIKE="ubuntu debian"\n' >"$osr/mint"
+printf 'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"\n' >"$osr/suse"
+printf 'ID=alpine\n' >"$osr/alpine"
+printf 'ID=plan9\n' >"$osr/unknown"
+eq "$(pkg_manager "$osr/ubuntu")" apt "ubuntu -> apt"
+eq "$(pkg_manager "$osr/arch")" pacman "arch -> pacman"
+eq "$(pkg_manager "$osr/fedora")" dnf "fedora -> dnf"
+eq "$(pkg_manager "$osr/mint")" apt "ID_LIKE ubuntu -> apt"
+eq "$(pkg_manager "$osr/suse")" zypper "opensuse -> zypper"
+eq "$(pkg_manager "$osr/alpine")" apk "alpine -> apk"
+eq "$(pkg_manager "$osr/unknown")" "" "unknown distro"
+eq "$(pkg_manager "$osr/missing")" "" "missing os-release"
+eq "$(FUUIN_OS_RELEASE="$osr/arch" pkg_manager)" pacman "FUUIN_OS_RELEASE override"
+eq "$(runner_packages apt)" "iptables iproute2 e2fsprogs tcpdump util-linux" "apt packages"
+eq "$(runner_packages dnf)" "iptables iproute e2fsprogs tcpdump util-linux" "dnf packages"
+eq "$(pkg_install_hint pacman)" "sudo pacman -S iptables iproute2 e2fsprogs tcpdump util-linux" "pacman hint"
+
+# The Lima VM installs tcpdump for new VMs.
+grep -q "util-linux tcpdump" ../lima/fuuin.yaml || { echo "FAIL: lima/fuuin.yaml does not install tcpdump" >&2; fails=$((fails + 1)); }
+
 # The aarch64 pin must agree with the Lima provisioning block.
 grep -q "FC_SHA256=\"$FC_SHA256_AARCH64\"" ../lima/fuuin.yaml || { echo "FAIL: pin differs from lima/fuuin.yaml" >&2; fails=$((fails + 1)); }
 grep -q "FC_VERSION=\"$FC_VERSION\"" ../lima/fuuin.yaml || { echo "FAIL: version differs from lima/fuuin.yaml" >&2; fails=$((fails + 1)); }

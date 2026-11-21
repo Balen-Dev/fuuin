@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Fuuin Linux installer: checks /dev/kvm, installs pinned and checksum-verified
-# Firecracker + jailer into /usr/local/bin, installs fuuin (built from source,
-# or downloaded from the GitHub release with --release), and runs --doctor.
-# Idempotent: pinned binaries already present at the right version are kept.
+# Fuuin Linux installer: checks /dev/kvm, installs the runner's packages
+# (iptables, iproute2, e2fsprogs, tcpdump, util-linux) with the distro's
+# package manager, installs pinned and checksum-verified Firecracker + jailer
+# into /usr/local/bin, installs fuuin (built from source, or downloaded from
+# the GitHub release with --release), and runs --doctor.
+# Idempotent: packages whose tools are present are not reinstalled, and pinned
+# binaries already present at the right version are kept.
 #
 # Usage: scripts/install-linux.sh [--release [--version X.Y.Z]] [--dry-run]
 #
@@ -69,6 +72,64 @@ cleanup() { [ "${#TMP_DIRS[@]}" -eq 0 ] || rm -rf "${TMP_DIRS[@]}"; }
 trap cleanup EXIT
 make_tmp() { TMP="$(mktemp -d)"; TMP_DIRS+=("$TMP"); }
 
+# The package manager for an os-release file (default /etc/os-release, or
+# $FUUIN_OS_RELEASE): apt, pacman, dnf, zypper or apk, from ID and then each
+# ID_LIKE word. Empty output means unknown. Mirrors src/distro.rs.
+pkg_manager() {
+  local file="${1:-${FUUIN_OS_RELEASE:-/etc/os-release}}" id="" like="" line w
+  local -a words
+  [ -r "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ID=*) id="${line#ID=}" ;;
+      ID_LIKE=*) like="${line#ID_LIKE=}" ;;
+    esac
+  done <"$file"
+  read -r -a words <<<"$(printf '%s %s' "$id" "$like" | tr -d "\"'" | tr '[:upper:]' '[:lower:]')"
+  for w in "${words[@]}"; do
+    case "$w" in
+      debian | ubuntu) echo apt; return ;;
+      arch) echo pacman; return ;;
+      fedora | rhel | centos) echo dnf; return ;;
+      opensuse | opensuse-leap | opensuse-tumbleweed | sles | suse) echo zypper; return ;;
+      alpine) echo apk; return ;;
+    esac
+  done
+}
+
+# The packages the runner needs, with the manager's names (Fedora/RHEL call
+# iproute2 "iproute").
+runner_packages() {
+  case "$1" in
+    dnf) echo "iptables iproute e2fsprogs tcpdump util-linux" ;;
+    *) echo "iptables iproute2 e2fsprogs tcpdump util-linux" ;;
+  esac
+}
+
+# The command a person would type to install the runner's packages.
+pkg_install_hint() {
+  local pkgs
+  pkgs="$(runner_packages "$1")"
+  case "$1" in
+    apt) echo "sudo apt install $pkgs" ;;
+    pacman) echo "sudo pacman -S $pkgs" ;;
+    dnf) echo "sudo dnf install $pkgs" ;;
+    zypper) echo "sudo zypper install $pkgs" ;;
+    apk) echo "sudo apk add $pkgs" ;;
+    *) echo "install these packages with your package manager: $(runner_packages "")" ;;
+  esac
+}
+
+# The tools the runner calls (src/distro.rs RUNNER_TOOLS). sbin directories
+# are searched too: they are not on every user's PATH.
+RUNNER_TOOLS=(ip iptables mkfs.ext4 debugfs e2fsck tcpdump mount flock)
+missing_runner_tools() {
+  local t
+  for t in "${RUNNER_TOOLS[@]}"; do
+    PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin" command -v "$t" >/dev/null 2>&1 || echo "$t"
+  done
+}
+
 # Prints "$@" prefixed with sudo unless already root.
 as_root() {
   if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
@@ -79,6 +140,30 @@ check_kvm() {
   if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     die "/dev/kvm is not readable and writable by $(id -un). Join the kvm group: sudo usermod -aG kvm \"$(id -un)\" then log out and in again, and rerun."
   fi
+}
+
+install_packages() {
+  local mgr missing pkgs
+  missing="$(missing_runner_tools | tr '\n' ' ')"
+  if [ -z "$missing" ]; then
+    say "Runner packages already installed"
+    return
+  fi
+  mgr="$(pkg_manager)"
+  [ -n "$mgr" ] || die "missing tools: ${missing% }; this distro's package manager is unknown, so $(pkg_install_hint "")"
+  # shellcheck disable=SC2207
+  pkgs=($(runner_packages "$mgr"))
+  say "Installing ${pkgs[*]} with $mgr (missing: ${missing% })"
+  case "$mgr" in
+    apt)
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get update \
+        && as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkgs[@]}"
+      ;;
+    pacman) as_root pacman -S --needed --noconfirm "${pkgs[@]}" ;;
+    dnf) as_root dnf install -y "${pkgs[@]}" ;;
+    zypper) as_root zypper --non-interactive install "${pkgs[@]}" ;;
+    apk) as_root apk add "${pkgs[@]}" ;;
+  esac || die "installing packages failed; run it yourself: $(pkg_install_hint "$mgr")"
 }
 
 install_firecracker() {
@@ -156,6 +241,9 @@ main() {
     say "dry run: nothing will be changed"
     say "arch: $arch"
     say "check /dev/kvm is present and accessible"
+    local mgr
+    mgr="$(pkg_manager)"
+    say "install missing runner packages with ${mgr:-an unknown package manager}: $(pkg_install_hint "$mgr")"
     say "install firecracker + jailer $FC_VERSION (sha256 $(fc_sha256 "$arch")) to $BIN_DIR"
     if [ "$release" -eq 1 ]; then
       say "download $(release_asset "$arch") from $(release_base_url "$version") and install to $BIN_DIR/fuuin"
@@ -171,6 +259,7 @@ main() {
   command -v sha256sum >/dev/null || die "sha256sum is required."
   if [ "$(id -u)" -ne 0 ]; then command -v sudo >/dev/null || die "sudo is required to install into $BIN_DIR."; fi
 
+  install_packages
   install_firecracker "$arch"
   if [ "$release" -eq 1 ]; then
     install_fuuin_release "$arch" "$version"

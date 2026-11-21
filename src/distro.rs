@@ -1,0 +1,246 @@
+//! Linux distribution detection, package names and install commands for the
+//! tools the sandbox runner needs, plus the UFW forward-policy reading.
+
+/// The `ID` and `ID_LIKE` of `/etc/os-release`, lowercased.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Distro {
+    pub id: String,
+    pub like: Vec<String>,
+}
+
+fn unquote(v: &str) -> String {
+    v.trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_lowercase()
+}
+
+/// Parses the text of an os-release file.
+pub fn parse_os_release(text: &str) -> Distro {
+    let mut id = String::new();
+    let mut like = Vec::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("ID=") {
+            id = unquote(v);
+        } else if let Some(v) = line.strip_prefix("ID_LIKE=") {
+            like = unquote(v).split_whitespace().map(String::from).collect();
+        }
+    }
+    Distro { id, like }
+}
+
+/// The running distribution, from `/etc/os-release`.
+pub fn detect() -> Option<Distro> {
+    std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .map(|t| parse_os_release(&t))
+}
+
+/// A package the runner needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pkg {
+    Iptables,
+    Iproute2,
+    E2fsprogs,
+    Tcpdump,
+    UtilLinux,
+    Curl,
+    Sudo,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Debian,
+    Arch,
+    Fedora,
+    Suse,
+    Alpine,
+}
+
+fn family_of(id: &str) -> Option<Family> {
+    match id {
+        "debian" | "ubuntu" => Some(Family::Debian),
+        "arch" => Some(Family::Arch),
+        "fedora" | "rhel" | "centos" => Some(Family::Fedora),
+        "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" | "sles" | "suse" => {
+            Some(Family::Suse)
+        }
+        "alpine" => Some(Family::Alpine),
+        _ => None,
+    }
+}
+
+fn family(d: &Distro) -> Option<Family> {
+    family_of(&d.id).or_else(|| d.like.iter().find_map(|l| family_of(l)))
+}
+
+/// The distro's package name for `p`.
+pub fn package_name(d: &Distro, p: Pkg) -> &'static str {
+    match p {
+        Pkg::Iproute2 => match family(d) {
+            Some(Family::Fedora) => "iproute",
+            _ => "iproute2",
+        },
+        Pkg::Iptables => "iptables",
+        Pkg::E2fsprogs => "e2fsprogs",
+        Pkg::Tcpdump => "tcpdump",
+        Pkg::UtilLinux => "util-linux",
+        Pkg::Curl => "curl",
+        Pkg::Sudo => "sudo",
+    }
+}
+
+/// The command that installs `pkgs`, or `None` for an unknown distro.
+pub fn install_command(d: &Distro, pkgs: &[Pkg]) -> Option<String> {
+    let prefix = match family(d)? {
+        Family::Debian => "sudo apt install",
+        Family::Arch => "sudo pacman -S",
+        Family::Fedora => "sudo dnf install",
+        Family::Suse => "sudo zypper install",
+        Family::Alpine => "sudo apk add",
+    };
+    let names: Vec<&str> = pkgs.iter().map(|p| package_name(d, *p)).collect();
+    Some(format!("{prefix} {}", names.join(" ")))
+}
+
+/// The tools the runner calls and the package that provides each.
+pub const RUNNER_TOOLS: &[(&str, Pkg)] = &[
+    ("ip", Pkg::Iproute2),
+    ("iptables", Pkg::Iptables),
+    ("mkfs.ext4", Pkg::E2fsprogs),
+    ("debugfs", Pkg::E2fsprogs),
+    ("e2fsck", Pkg::E2fsprogs),
+    ("tcpdump", Pkg::Tcpdump),
+    ("mount", Pkg::UtilLinux),
+    ("flock", Pkg::UtilLinux),
+];
+
+/// Packages whose tools are absent, deduplicated, in table order.
+pub fn missing(tools: &[(&str, Pkg)], exists: &dyn Fn(&str) -> bool) -> Vec<Pkg> {
+    let mut out = Vec::new();
+    for (tool, pkg) in tools {
+        if !exists(tool) && !out.contains(pkg) {
+            out.push(*pkg);
+        }
+    }
+    out
+}
+
+/// What UFW would do with forwarded packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UfwState {
+    Inactive,
+    Accept,
+    Drop,
+    Unknown,
+}
+
+fn conf_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .next_back()
+        .map(|v| v.trim().trim_matches('"').to_ascii_uppercase())
+}
+
+/// Reads `ufw.conf` and `/etc/default/ufw` contents.
+pub fn ufw_state(ufw_conf: Option<&str>, default_ufw: Option<&str>) -> UfwState {
+    let enabled = ufw_conf
+        .and_then(|t| conf_value(t, "ENABLED"))
+        .is_some_and(|v| v == "YES");
+    if !enabled {
+        return UfwState::Inactive;
+    }
+    match default_ufw
+        .and_then(|t| conf_value(t, "DEFAULT_FORWARD_POLICY"))
+        .as_deref()
+    {
+        Some("DROP") => UfwState::Drop,
+        Some("ACCEPT") => UfwState::Accept,
+        _ => UfwState::Unknown,
+    }
+}
+
+/// UFW state of this host; absent files mean inactive.
+pub fn ufw_state_on_host() -> UfwState {
+    let conf = std::fs::read_to_string("/etc/ufw/ufw.conf").ok();
+    let default = std::fs::read_to_string("/etc/default/ufw").ok();
+    ufw_state(conf.as_deref(), default.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_release_and_install_commands() {
+        let ubuntu = parse_os_release("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n");
+        assert_eq!(ubuntu.id, "ubuntu");
+        assert_eq!(
+            install_command(&ubuntu, &[Pkg::Tcpdump, Pkg::E2fsprogs]).as_deref(),
+            Some("sudo apt install tcpdump e2fsprogs")
+        );
+        let pop = parse_os_release("ID=pop\nID_LIKE=\"ubuntu debian\"\n");
+        assert_eq!(pop.like, ["ubuntu", "debian"]);
+        assert!(
+            install_command(&pop, &[Pkg::Curl])
+                .unwrap()
+                .starts_with("sudo apt install")
+        );
+        let fedora = parse_os_release("ID=fedora\n");
+        assert_eq!(
+            install_command(&fedora, &[Pkg::Iproute2]).as_deref(),
+            Some("sudo dnf install iproute")
+        );
+        assert_eq!(package_name(&fedora, Pkg::Iproute2), "iproute");
+        assert_eq!(package_name(&ubuntu, Pkg::Iproute2), "iproute2");
+        let alpine = parse_os_release("ID=alpine\n");
+        assert_eq!(
+            install_command(&alpine, &[Pkg::Sudo]).as_deref(),
+            Some("sudo apk add sudo")
+        );
+        let arch = parse_os_release("ID=arch\n");
+        assert!(
+            install_command(&arch, &[Pkg::Sudo])
+                .unwrap()
+                .starts_with("sudo pacman -S")
+        );
+        let suse = parse_os_release("ID=opensuse-leap\nID_LIKE=\"suse opensuse\"\n");
+        assert!(
+            install_command(&suse, &[Pkg::Sudo])
+                .unwrap()
+                .starts_with("sudo zypper install")
+        );
+        let nix = parse_os_release("ID=nixos\n");
+        assert_eq!(install_command(&nix, &[Pkg::Curl]), None);
+    }
+
+    #[test]
+    fn missing_dedupes() {
+        let exists = |t: &str| t != "debugfs" && t != "e2fsck";
+        assert_eq!(missing(RUNNER_TOOLS, &exists), vec![Pkg::E2fsprogs]);
+        assert!(missing(RUNNER_TOOLS, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn ufw_rules() {
+        let on = "ENABLED=yes\n";
+        assert_eq!(ufw_state(None, None), UfwState::Inactive);
+        assert_eq!(
+            ufw_state(
+                Some("ENABLED=no\n"),
+                Some("DEFAULT_FORWARD_POLICY=\"DROP\"")
+            ),
+            UfwState::Inactive
+        );
+        assert_eq!(
+            ufw_state(Some(on), Some("DEFAULT_FORWARD_POLICY=\"DROP\"\n")),
+            UfwState::Drop
+        );
+        assert_eq!(
+            ufw_state(Some(on), Some("# x\nDEFAULT_FORWARD_POLICY=\"ACCEPT\"\n")),
+            UfwState::Accept
+        );
+        assert_eq!(ufw_state(Some(on), Some("IPV6=yes\n")), UfwState::Unknown);
+    }
+}

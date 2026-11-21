@@ -43,7 +43,9 @@ pub trait Prompter {
     /// asked once and an empty answer is allowed (the VirusTotal key).
     fn password(&mut self, prompt: &str, confirm: &str) -> Result<String, Cancel>;
     fn confirm(&mut self, prompt: &str, default: bool) -> Result<bool, Cancel>;
-    fn list(&mut self, prompt: &str, rows: &[(String, String)]) -> Result<(), Cancel>;
+    /// A filterable list; answers the picked row's index. Empty `rows`
+    /// answers `Cancel`.
+    fn list(&mut self, prompt: &str, rows: &[(String, String)]) -> Result<usize, Cancel>;
     /// True once a prompt failed for a reason other than Esc or Ctrl-C (the
     /// terminal broke); the guided loop then ends with exit code 1.
     fn failed(&self) -> bool {
@@ -141,9 +143,10 @@ impl Prompter for Scripted {
         }
     }
 
-    fn list(&mut self, prompt: &str, _rows: &[(String, String)]) -> Result<(), Cancel> {
+    fn list(&mut self, prompt: &str, _rows: &[(String, String)]) -> Result<usize, Cancel> {
         match self.next(prompt) {
-            Answer::Done | Answer::Pick(_) => Ok(()),
+            Answer::Done => Ok(0),
+            Answer::Pick(i) => Ok(i),
             Answer::Cancel => Err(Cancel),
             a => panic!("Scripted: list {prompt:?} got {a:?}"),
         }
