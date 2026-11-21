@@ -628,7 +628,7 @@ mod tests {
         };
         let mut p = Scripted::new(vec![Answer::Pick(2)]);
         let mut out = Vec::new();
-        run_with(start, &mut p, &mut a, &mut out, None);
+        let _ = run_with(start, &mut p, &mut a, &mut out, None);
         let raw = String::from_utf8(out).unwrap();
         assert!(!raw.contains("\x1b[31mEVIL"), "{raw:?}");
         assert!(!raw.contains('\u{202e}'), "{raw:?}");
@@ -647,7 +647,7 @@ mod tests {
         r.verbose = true;
         let mut p = Scripted::new(answers);
         let mut out = Vec::new();
-        run_with(Start::Sandbox(r), &mut p, &mut a, &mut out, None);
+        let _ = run_with(Start::Sandbox(r), &mut p, &mut a, &mut out, None);
         let raw = String::from_utf8(out).unwrap();
         assert!(!raw.contains("\x1b[31mEVIL"), "{raw:?}");
         assert!(!raw.contains('\u{202e}'), "{raw:?}");
