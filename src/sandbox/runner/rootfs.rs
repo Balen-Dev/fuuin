@@ -8,6 +8,7 @@
 use super::session::run_quiet;
 use crate::persona::random_hex;
 use crate::ui::note;
+use sha2::Digest;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -297,7 +298,17 @@ pub fn validate_persona_archive<R: io::Read>(reader: R) -> Result<Vec<String>, S
         .entries()
         .map_err(|e| format!("cannot read persona pack: {e}"))?;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("cannot read persona pack: {e}"))?;
+        let mut entry = entry.map_err(|e| format!("cannot read persona pack: {e}"))?;
+        // GNU tar and this crate disagree on some pax keys (for example
+        // GNU.sparse.name), so a pax-carried name could differ between what
+        // we validate and what tar extracts. The pack never needs pax.
+        match entry.pax_extensions() {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err("persona pack carries pax extensions, which are not allowed".into());
+            }
+            Err(e) => return Err(format!("persona pack has bad pax data: {e}")),
+        }
         let kind = entry.header().entry_type();
         let path = entry
             .path()
@@ -550,29 +561,47 @@ fn fs_space(dir: &Path) -> io::Result<(u64, u64)> {
 /// Lays the persona pack over the mounted root at `root`: extracts the tar
 /// (mtimes kept), renames and chowns the home, fills in the hostname, then
 /// `fallocate`s the filler files.
-fn apply_persona(root: &Path, tar: &Path, user: &str, hostname: &str) -> io::Result<()> {
+///
+/// The pack is read into memory once. Its SHA-256 is checked against
+/// `expected_sha256`, the same bytes are validated, and the same bytes are
+/// piped to `tar -x`, so nothing can change between check and use. Validation
+/// (the Rust `tar` crate) and extraction (the host's GNU tar) are different
+/// implementations; the hash recheck and the rejection of pax extensions are
+/// what keep them from disagreeing about names or entry types.
+fn apply_persona(
+    root: &Path,
+    tar: &Path,
+    expected_sha256: &str,
+    user: &str,
+    hostname: &str,
+) -> io::Result<()> {
     if user == PERSONA_USER_DIR {
         return Err(io::Error::other(format!(
             "user name {user:?} collides with the persona pack placeholder; pass a different --user"
         )));
     }
-    let names = validate_persona_archive(io::BufReader::new(fs::File::open(tar)?))
-        .map_err(io::Error::other)?;
+    const MAX_PACK_BYTES: u64 = 64 << 20;
+    let file = fs::File::open(tar)?;
+    if file.metadata()?.len() > MAX_PACK_BYTES {
+        return Err(io::Error::other("persona pack is unexpectedly large"));
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, MAX_PACK_BYTES + 1), &mut bytes)?;
+    let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+    if actual != expected_sha256 {
+        return Err(io::Error::other(format!(
+            "persona pack {} changed before extraction: expected sha256 {expected_sha256}, got {actual}",
+            tar.display()
+        )));
+    }
+    let names = validate_persona_archive(&bytes[..]).map_err(io::Error::other)?;
     if let Some(p) = first_symlink_in_dest(root, &names) {
         return Err(io::Error::other(format!(
             "refusing to extract the persona pack through the symlink {}",
             p.display()
         )));
     }
-    run_quiet(
-        Command::new("tar")
-            .args(["-xpf"])
-            .arg(tar)
-            .arg("-C")
-            .arg(root)
-            .args(["--same-owner", "--numeric-owner", "--no-overwrite-dir"]),
-        "extract persona pack",
-    )?;
+    extract_pack(root, &bytes)?;
     let passwd = fs::read_to_string(root.join("etc/passwd"))?;
     let (uid, gid) = lookup_ids(&passwd, user)
         .ok_or_else(|| io::Error::other(format!("user {user:?} missing after creation")))?;
@@ -621,6 +650,32 @@ fn apply_persona(root: &Path, tar: &Path, user: &str, hostname: &str) -> io::Res
     Ok(())
 }
 
+/// Runs `tar -x` on `root`, feeding it `bytes` on stdin.
+fn extract_pack(root: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut child = Command::new("tar")
+        .args(["-xpf", "-", "-C"])
+        .arg(root)
+        .args(["--same-owner", "--numeric-owner", "--no-overwrite-dir"])
+        .env_remove(super::ROOT_PASSWORD_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    // A write error (tar exited early) shows up in the exit status below.
+    let _ = stdin.write_all(bytes);
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "extract persona pack failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
 /// Personalises the rootfs copy at `img` before boot: root password, console
 /// user, hostname, fresh machine-id. With `lived_in`, the persona tar at
 /// `persona` is laid over the root as well.
@@ -664,7 +719,11 @@ pub fn prepare_rootfs(
     set_root_password(&root, root_pw)?;
     if lived_in {
         let tar = persona.ok_or_else(|| io::Error::other("--lived-in needs the persona pack"))?;
-        apply_persona(&root, tar, user, hostname)?;
+        let expected = super::assets::manifest_for(std::env::consts::ARCH)
+            .and_then(|m| m.persona.as_ref())
+            .map(|p| p.sha256)
+            .ok_or_else(|| io::Error::other("no persona pack is pinned for this architecture"))?;
+        apply_persona(&root, tar, expected, user, hostname)?;
     }
 
     let etc = root.join("etc");
@@ -984,6 +1043,54 @@ mod tests {
         // A bad entry first is rejected just the same.
         let v = vec![(EntryType::Symlink, "var/x", Some("y"), &b""[..])];
         assert!(validate_persona_archive(&tar_bytes(&v)[..]).is_err());
+    }
+
+    #[test]
+    fn archive_validation_rejects_pax_extensions() {
+        // A benign-looking regular file preceded by a pax extended header
+        // that carries a different name (the GNU.sparse.name differential).
+        let mut pax_data = Vec::new();
+        let rec = "GNU.sparse.name=etc/cron.d/evil";
+        // "<len> key=value\n" where len counts the whole record.
+        let len = rec.len() + 4; // two digits, a space and the newline
+        pax_data.extend_from_slice(format!("{len} {rec}\n").as_bytes());
+        let mut bytes = tar_bytes(&[(EntryType::XHeader, "PaxHeader/x", None, &pax_data)]);
+        bytes.truncate(bytes.len() - 1024);
+        bytes.extend(tar_bytes(&[(
+            EntryType::Regular,
+            "home/__user__/ok",
+            None,
+            b"x",
+        )]));
+        let err = validate_persona_archive(&bytes[..]).unwrap_err();
+        assert!(err.contains("pax extensions"), "{err}");
+        // The same file without the pax header passes.
+        let plain = tar_bytes(&[(EntryType::Regular, "home/__user__/ok", None, b"x")]);
+        assert!(validate_persona_archive(&plain[..]).is_ok());
+        // A global pax header is rejected too (type check).
+        let g = tar_bytes(&[(
+            EntryType::XGlobalHeader,
+            "pax_global_header",
+            None,
+            &pax_data,
+        )]);
+        assert!(validate_persona_archive(&g[..]).is_err());
+    }
+
+    #[test]
+    fn pack_with_wrong_sha256_is_not_extracted() {
+        let d = std::env::temp_dir().join(format!("fuuin-sha-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("root")).unwrap();
+        let pack = d.join("p.tar");
+        fs::write(&pack, tar_bytes(&good())).unwrap();
+        let err = apply_persona(&d.join("root"), &pack, &"0".repeat(64), "bob", "h").unwrap_err();
+        assert!(
+            err.to_string().contains("changed before extraction"),
+            "{err}"
+        );
+        assert!(!d.join("root/home").exists());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
