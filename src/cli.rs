@@ -1,6 +1,6 @@
 //! Command-line definition and mode selection.
 
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -30,8 +30,12 @@ pub enum Mode {
         cpus: Option<u32>,
         mem: Option<String>,
         disk: Option<String>,
+        verbose: bool,
     },
     Doctor,
+    /// No `--check`, `--sandbox` or `--doctor`: the guided menu when the
+    /// TTY gate passes, else today's missing-arguments error.
+    Menu,
     RunSandbox(Vec<String>),
     Version,
 }
@@ -43,8 +47,8 @@ pub enum Mode {
     about = "Private local malware analysis: VirusTotal hash lookup and a Firecracker MicroVM sandbox",
     long_about = "Private local malware analysis.\n\n\
         --check looks up a file's SHA-256 on VirusTotal (the file is never uploaded) and works for any file.\n\
-        --sandbox runs a sample inside a Firecracker MicroVM. Sandbox scope: Linux ELF samples of the host architecture only.",
-    group(ArgGroup::new("mode").required(true).multiple(false).args(["check", "sandbox", "doctor"])),
+        --sandbox opens any file inside a Linux Firecracker MicroVM.",
+    group(ArgGroup::new("mode").required(false).multiple(false).args(["check", "sandbox", "doctor"])),
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true
 )]
@@ -55,7 +59,7 @@ struct Cli {
     /// Hash FILE and look it up on VirusTotal (any file type)
     #[arg(long, value_name = "FILE")]
     check: Option<PathBuf>,
-    /// Detonate FILE in a MicroVM sandbox (Linux ELF, host architecture only)
+    /// Open FILE in a disposable MicroVM sandbox (any file type)
     #[arg(long, value_name = "FILE")]
     sandbox: Option<PathBuf>,
     /// Check that the host can run the sandbox
@@ -97,6 +101,9 @@ struct Cli {
     /// Guest disk size, e.g. 2G (with --sandbox)
     #[arg(long, value_name = "SIZE", conflicts_with_all = ["check", "doctor"])]
     disk: Option<String>,
+    /// Show the guest's full boot log, for debugging (with --sandbox)
+    #[arg(long, conflicts_with_all = ["check", "doctor"])]
+    verbose: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -140,11 +147,40 @@ impl From<Cli> for Mode {
                 cpus: c.cpus,
                 mem: c.mem,
                 disk: c.disk,
+                verbose: c.verbose,
             }
-        } else {
+        } else if c.doctor {
             Mode::Doctor
+        } else {
+            Mode::Menu
         }
     }
+}
+
+/// Clap's "required arguments were not provided" error for the
+/// `--check|--sandbox|--doctor` group, exactly as it was when the group was
+/// required, for the argument list `args` (first item is the program name).
+fn required_mode_error<I, T>(args: I) -> clap::Error
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    match Cli::command()
+        .mut_group("mode", |g| g.required(true))
+        .try_get_matches_from(args)
+    {
+        Err(e) => e,
+        Ok(_) => Cli::command().error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "one of --check, --sandbox or --doctor is required",
+        ),
+    }
+}
+
+/// The error plain `fuuin` gave before the menu existed, with the usage line
+/// naming this process the way clap did.
+pub fn missing_mode_error() -> clap::Error {
+    required_mode_error(std::env::args_os().take(1))
 }
 
 /// Parse the process arguments.
@@ -153,12 +189,21 @@ pub fn parse() -> Result<Mode, clap::Error> {
 }
 
 /// Parse an explicit argument list (first item is the program name).
+///
+/// `Mode::Menu` only when nothing follows the program name. Any other
+/// argument list without `--check`, `--sandbox` or `--doctor` (say
+/// `fuuin --json`) is clap's required-group error for that list, as before
+/// the menu existed.
 pub fn parse_from<I, T>(args: I) -> Result<Mode, clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    Cli::try_parse_from(args).map(Mode::from)
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    match Cli::try_parse_from(&args).map(Mode::from)? {
+        Mode::Menu if args.len() > 1 => Err(required_mode_error(&args)),
+        m => Ok(m),
+    }
 }
 
 #[cfg(test)]
@@ -242,7 +287,56 @@ mod tests {
     }
 
     #[test]
-    fn nothing_given_errors() {
-        assert!(p(&[]).is_err());
+    fn no_mode_parses_to_menu() {
+        assert_eq!(p(&[]).unwrap(), Mode::Menu);
+    }
+
+    #[test]
+    fn flags_without_a_mode_are_todays_required_arguments_error() {
+        for args in [
+            &["--json"][..],
+            &["--net"],
+            &["--cpus", "4"],
+            &["--vt-key", "k"],
+        ] {
+            let e = p(args).expect_err(&format!("{args:?} parsed"));
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{args:?}"
+            );
+        }
+        // The usage line echoes the given flags, as clap did before.
+        let text = p(&["--json"]).unwrap_err().render().to_string();
+        assert!(
+            text.contains("required arguments were not provided"),
+            "{text}"
+        );
+        assert!(text.contains("--json"), "{text}");
+    }
+
+    #[test]
+    fn missing_mode_error_is_todays_required_arguments_error() {
+        let e = missing_mode_error();
+        assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        let text = e.render().to_string();
+        assert!(
+            text.contains("required arguments were not provided"),
+            "{text}"
+        );
+        assert!(text.contains("--check <FILE>"), "{text}");
+        assert!(text.contains("--doctor"), "{text}");
+    }
+
+    #[test]
+    fn sandbox_help_says_any_file() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("any file type"), "{help}");
+        assert!(!help.contains("Linux ELF"), "{help}");
+        assert!(
+            help.contains("--sandbox opens any file inside a Linux Firecracker MicroVM."),
+            "{help}"
+        );
     }
 }

@@ -66,16 +66,57 @@ pub fn instance_state(name: &str) -> io::Result<LimaState> {
     Ok(parse_state(&String::from_utf8_lossy(&out.stdout), name))
 }
 
-/// `limactl start <name>`, with progress shown on the terminal.
-pub fn start(name: &str) -> io::Result<()> {
-    let status = limactl()?.args(["start", name]).status()?;
-    if status.success() {
-        Ok(())
+/// Failure text for `limactl start`: the last 20 non-empty lines of the
+/// captured output, sanitized (Lima echoes VM serial output).
+pub(crate) fn start_failure_message(status: &str, captured: &str) -> String {
+    let lines: Vec<&str> = captured.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail: Vec<String> = lines[lines.len().saturating_sub(20)..]
+        .iter()
+        .map(|l| crate::ui::report::sanitize(l))
+        .collect();
+    format!(
+        "limactl start exited with {status}; last lines:\n{}",
+        tail.join("\n")
+    )
+}
+
+/// Captured stdout then stderr, with a line break between them when stdout
+/// does not end with one, so its last line and stderr's first stay apart.
+fn join_captured(stdout: &str, stderr: &str) -> String {
+    if stdout.is_empty() || stdout.ends_with('\n') {
+        format!("{stdout}{stderr}")
     } else {
-        Err(io::Error::other(format!(
-            "limactl start exited with {status}"
-        )))
+        format!("{stdout}\n{stderr}")
     }
+}
+
+/// `limactl start <name>`. Output is captured and shown only on failure,
+/// unless `verbose`, which inherits stdio.
+pub fn start(name: &str, verbose: bool) -> io::Result<()> {
+    let mut cmd = limactl()?;
+    cmd.args(["start", name]);
+    if verbose {
+        let status = cmd.status()?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "limactl start exited with {status}"
+            )))
+        };
+    }
+    let out = cmd.output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let captured = join_captured(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    Err(io::Error::other(start_failure_message(
+        &out.status.to_string(),
+        &captured,
+    )))
 }
 
 /// Copy the host file `src` into VM `name` at `dest_in_vm`. `--` keeps a
@@ -154,6 +195,28 @@ mod tests {
     fn parses_other_status() {
         let j = r#"{"name":"fuuin","status":"Broken"}"#;
         assert_eq!(parse_state(j, "fuuin"), LimaState::Other("Broken".into()));
+    }
+    #[test]
+    fn start_failure_shows_last_20_lines() {
+        let mut lines: Vec<String> = (1..=30).map(|i| format!("l{i}")).collect();
+        lines.push(String::new());
+        lines[20] = "\x1b[31mred".to_string();
+        let msg = start_failure_message("exit status: 1", &lines.join("\n"));
+        assert!(msg.starts_with("limactl start exited with exit status: 1; last lines:\n"));
+        assert!(msg.contains("l11") && msg.contains("l30"));
+        assert!(!msg.contains("l10\n"));
+        assert_eq!(msg.lines().count(), 21);
+        assert!(msg.contains("red") && !msg.contains('\x1b'));
+    }
+    #[test]
+    fn captured_output_joins_on_a_line_break() {
+        assert_eq!(
+            join_captured("out last", "err first\n"),
+            "out last\nerr first\n"
+        );
+        assert_eq!(join_captured("out\n", "err"), "out\nerr");
+        assert_eq!(join_captured("", "err"), "err");
+        assert_eq!(join_captured("out", ""), "out\n");
     }
     #[test]
     fn parses_empty() {

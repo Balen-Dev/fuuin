@@ -10,7 +10,7 @@ const MAX_NAMES: usize = 3;
 /// Replaces control characters and bidi override/isolate characters with
 /// U+FFFD. VirusTotal strings are attacker-controlled and must not reach the
 /// terminal raw.
-fn sanitize(s: &str) -> String {
+pub(crate) fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
@@ -123,12 +123,15 @@ mod tests {
                 Detection {
                     engine: "EngineOne".into(),
                     label: "Trojan.Gen".into(),
+                    category: "malicious".into(),
                 },
                 Detection {
                     engine: "EngineTwo".into(),
                     label: "Win32.Bad".into(),
+                    category: "malicious".into(),
                 },
             ],
+            undetected_engines: vec![],
         }
     }
 
@@ -144,6 +147,7 @@ mod tests {
             first_seen: None,
             last_seen: None,
             detections: vec![],
+            undetected_engines: vec![],
         }
     }
 

@@ -73,7 +73,8 @@ struct PtyChild {
 }
 
 impl PtyChild {
-    fn spawn(program: &Path, args: &[&str], env: &[(&str, &str)]) -> PtyChild {
+    /// Spawns `program` with `env` set and the variables in `unset` removed.
+    fn spawn(program: &Path, args: &[&str], env: &[(&str, &str)], unset: &[&str]) -> PtyChild {
         let prog = CString::new(program.as_os_str().as_bytes()).unwrap();
         let mut argv: Vec<CString> = vec![prog.clone()];
         argv.extend(args.iter().map(|a| CString::new(*a).unwrap()));
@@ -83,6 +84,7 @@ impl PtyChild {
             .iter()
             .map(|(k, v)| (CString::new(*k).unwrap(), CString::new(*v).unwrap()))
             .collect();
+        let unset: Vec<CString> = unset.iter().map(|k| CString::new(*k).unwrap()).collect();
 
         let mut ws = libc::winsize {
             ws_row: 40,
@@ -111,6 +113,9 @@ impl PtyChild {
             unsafe {
                 for (k, v) in &envs {
                     libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+                }
+                for k in &unset {
+                    libc::unsetenv(k.as_ptr());
                 }
                 libc::execv(prog.as_ptr(), argv_p.as_ptr());
                 libc::_exit(127);
@@ -275,6 +280,7 @@ fn sandbox_end_to_end_no_net() {
             "web-07",
         ],
         &[("FUUIN_PLAIN", "1")],
+        &[],
     );
 
     let at = front.wait_for("Ctrl-]", 0, Duration::from_secs(240));
@@ -289,12 +295,69 @@ fn sandbox_end_to_end_no_net() {
     let _ = at;
 
     assert_eq!(code, 0, "front exit code");
+    // Quiet by default: a spinner line instead of the kernel's boot log.
+    assert!(transcript.contains("Booting guest"), "boot spinner line");
+    assert!(
+        !transcript.contains("Booting Linux"),
+        "kernel log shown without --verbose"
+    );
+    assert!(
+        transcript.contains("(automatic login)"),
+        "login line hidden"
+    );
     assert!(transcript.contains("Detached from the guest console."));
     assert!(transcript.contains("Session ended"), "teardown panel");
     assert!(transcript.contains("never uploaded"));
     assert!(transcript.contains("limactl stop fuuin"), "stop hint");
     assert!(!transcript.contains("e2e-root-pw"), "password echoed");
+    assert_no_leftovers();
 
+    // The same run in guided mode: FUUIN_PLAIN unset, so the rail is drawn.
+    let mut front = PtyChild::spawn(
+        Path::new(env!("CARGO_BIN_EXE_fuuin")),
+        &[
+            "--sandbox",
+            sample.to_str().unwrap(),
+            "--no-net",
+            "--root-password",
+            "x",
+        ],
+        &[("TERM", "xterm-256color")],
+        &["FUUIN_PLAIN", "NO_COLOR"],
+    );
+    let at = front.wait_for("Settings", 0, Duration::from_secs(60));
+    front.send(b"\r"); // Use defaults
+    let at = front.wait_for("Booting guest", at, Duration::from_secs(240));
+    let at = front.wait_for(":~$ ", at, Duration::from_secs(120));
+    front.send(b"\x1d\x1d\x1d");
+    let at = front.wait_for("What next?", at, Duration::from_secs(60));
+    // Let the prompt finish drawing before Esc, so it is not read as part
+    // of an escape sequence.
+    for _ in 0..5 {
+        front.pump(Duration::from_millis(100));
+    }
+    front.send(b"\x1b");
+    let code = front.wait_exit(Duration::from_secs(30));
+    let transcript = strip_ansi(&front.text());
+    println!("----- rail transcript -----\n{transcript}\n----- end -----");
+    let _ = at;
+
+    assert_eq!(code, 0, "guided front exit code");
+    assert!(transcript.contains("◇  Which file?"), "prefilled file step");
+    assert!(transcript.contains("✓ Booting guest"), "boot phase line");
+    assert!(transcript.contains("Sandbox session ended"), "end header");
+    assert!(transcript.contains("└  done"), "outro");
+    assert!(
+        !transcript.contains("Booting Linux"),
+        "kernel log shown without --verbose"
+    );
+    assert_no_leftovers();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Nothing of a session is left in the VM: mounts, session dirs, VMM
+/// processes or shared memory.
+fn assert_no_leftovers() {
     let left = in_vm(
         "echo mounts:; grep /run/fuuin /proc/mounts || true; \
          echo sessions:; sudo ls -A /run/fuuin 2>/dev/null || true; \
@@ -308,5 +371,4 @@ fn sandbox_end_to_end_no_net() {
         ["mounts:", "sessions:", "procs:", "shm:", "end"],
         "leftovers in the VM"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

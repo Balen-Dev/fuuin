@@ -137,6 +137,7 @@ fn boots_and_runs_sample() {
         cpus: 2,
         mem_mib: 1024,
         disk_gib: 4,
+        verbose: false,
     };
     let runner = std::thread::spawn(move || run_with(opts, console, &STOP));
 
@@ -260,6 +261,7 @@ fn sandbox_opts(sample: &Path, user: Option<&str>) -> RunOpts {
         cpus: 2,
         mem_mib: 1024,
         disk_gib: 4,
+        verbose: false,
     }
 }
 

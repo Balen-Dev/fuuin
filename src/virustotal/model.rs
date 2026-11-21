@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 pub struct Detection {
     pub engine: String,
     pub label: String,
+    /// `"malicious"` or `"suspicious"`.
+    #[serde(default = "default_category")]
+    pub category: String,
+}
+
+fn default_category() -> String {
+    "malicious".into()
 }
 
 /// Summary of a VirusTotal file report.
@@ -24,6 +31,9 @@ pub struct Report {
     pub first_seen: Option<String>,
     pub last_seen: Option<String>,
     pub detections: Vec<Detection>,
+    /// Engines whose category is `"undetected"`, sorted.
+    #[serde(default)]
+    pub undetected_engines: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -74,13 +84,20 @@ fn iso_date(secs: i64) -> String {
 pub fn parse_report(body: &str) -> Result<Report, serde_json::Error> {
     let a = serde_json::from_str::<Response>(body)?.data.attributes;
     let stat = |k: &str| a.last_analysis_stats.get(k).copied().unwrap_or(0);
+    let undetected_engines = a
+        .last_analysis_results
+        .iter()
+        .filter(|(_, r)| r.category == "undetected")
+        .map(|(e, _)| e.clone())
+        .collect();
     let detections = a
         .last_analysis_results
         .into_iter()
         .filter(|(_, r)| r.category == "malicious" || r.category == "suspicious")
         .map(|(engine, r)| Detection {
             engine,
-            label: r.result.unwrap_or(r.category),
+            label: r.result.unwrap_or_else(|| r.category.clone()),
+            category: r.category,
         })
         .collect();
     Ok(Report {
@@ -94,6 +111,7 @@ pub fn parse_report(body: &str) -> Result<Report, serde_json::Error> {
         first_seen: a.first_submission_date.map(iso_date),
         last_seen: a.last_analysis_date.map(iso_date),
         detections,
+        undetected_engines,
     })
 }
 
@@ -124,6 +142,17 @@ mod tests {
             .map(|d| (d.engine.clone(), d.label.clone()))
             .collect();
         d.sort();
+        assert_eq!(r.undetected_engines, vec!["EngineE", "EngineF"]);
+        let cat = |e: &str| {
+            r.detections
+                .iter()
+                .find(|d| d.engine == e)
+                .unwrap()
+                .category
+                .clone()
+        };
+        assert_eq!(cat("EngineD"), "suspicious");
+        assert_eq!(cat("EngineA"), "malicious");
         assert_eq!(
             d,
             vec![
@@ -133,6 +162,16 @@ mod tests {
                 ("EngineD".into(), "Heur.Suspicious".into()),
             ]
         );
+    }
+
+    #[test]
+    fn old_json_without_new_fields_still_parses() {
+        let old = r#"{"sha256":"ab","malicious":1,"suspicious":0,"undetected":0,
+            "total_engines":1,"type_description":null,"names":[],"first_seen":null,
+            "last_seen":null,"detections":[{"engine":"E","label":"L"}]}"#;
+        let r: Report = serde_json::from_str(old).unwrap();
+        assert!(r.undetected_engines.is_empty());
+        assert_eq!(r.detections[0].category, "malicious");
     }
 
     #[test]

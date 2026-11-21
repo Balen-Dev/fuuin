@@ -49,6 +49,8 @@ pub struct RunOpts {
     pub cpus: u32,
     pub mem_mib: u32,
     pub disk_gib: u32,
+    /// Full kernel boot log on the console instead of a spinner.
+    pub verbose: bool,
 }
 
 /// Arguments of the hidden `fuuin __run-sandbox` command: what the front
@@ -65,6 +67,8 @@ pub struct RunnerArgs {
     pub cpus: u32,
     pub mem_mib: u32,
     pub disk_gib: u32,
+    pub verbose: bool,
+    pub rail: bool,
 }
 
 impl RunnerArgs {
@@ -81,6 +85,8 @@ impl RunnerArgs {
             cpus: r.cpus,
             mem_mib: r.mem,
             disk_gib: r.disk,
+            verbose: r.verbose,
+            rail: r.rail,
         })
     }
 
@@ -115,6 +121,12 @@ impl RunnerArgs {
             "--disk".to_string(),
             self.disk_gib.to_string(),
         ]);
+        if self.verbose {
+            a.push("--verbose".to_string());
+        }
+        if self.rail {
+            a.push("--rail".to_string());
+        }
         a
     }
 
@@ -129,6 +141,7 @@ impl RunnerArgs {
             cpus: self.cpus,
             mem_mib: self.mem_mib,
             disk_gib: self.disk_gib,
+            verbose: self.verbose,
         }
     }
 }
@@ -154,6 +167,10 @@ struct RawRunnerArgs {
     mem: u32,
     #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u32).range(1..))]
     disk: u32,
+    #[arg(long)]
+    verbose: bool,
+    #[arg(long)]
+    rail: bool,
 }
 
 /// Where the front puts the password file, and its name prefix.
@@ -256,6 +273,9 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if parsed.rail && !crate::ui::is_plain() {
+        crate::ui::set_look(crate::ui::Look::Rail);
+    }
     let stop = install_stop_handlers();
     match session_main(parsed.opts(), Some(password), Console::Inherit, stop) {
         Ok(_) => ExitCode::SUCCESS,
@@ -560,6 +580,7 @@ fn boot_and_attach(
             firecracker::host_timezone().as_deref(),
             epoch,
             netdev.guest(),
+            !opts.verbose,
         ),
         net: Some(firecracker::NetIface {
             tap: netdev.tap().to_string(),
@@ -592,8 +613,16 @@ fn boot_and_attach(
             }
             Ok(wait_for_exit(&mut fc, stop))
         }
-        Console::Inherit => attach(&mut fc, io::stdin().as_fd(), io::stdout().as_fd(), stop),
-        Console::Bridged { input, output } => attach(&mut fc, input.as_fd(), output.as_fd(), stop),
+        Console::Inherit => attach(
+            &mut fc,
+            io::stdin().as_fd(),
+            io::stdout().as_fd(),
+            stop,
+            opts.verbose,
+        ),
+        Console::Bridged { input, output } => {
+            attach(&mut fc, input.as_fd(), output.as_fd(), stop, opts.verbose)
+        }
     };
     let stopped = step(
         "Stopping MicroVM",
@@ -621,18 +650,30 @@ fn boot_and_attach(
     }
 }
 
+const ATTACH_HINT: &str = "Attached to the guest console. Press Ctrl-] three times within two \
+     seconds to detach and end the session. Ctrl-C goes to the guest.";
+const SHORT_ATTACH_HINT: &str = "Ctrl-] three times ends the session · Ctrl-C goes to the guest";
+
 /// Banner, bridge, and a closing note saying why the console ended.
 fn attach(
     fc: &mut Firecracker,
     input: std::os::fd::BorrowedFd<'_>,
     output: std::os::fd::BorrowedFd<'_>,
     stop: &AtomicBool,
+    verbose: bool,
 ) -> io::Result<ExitReason> {
-    note(
-        "Attached to the guest console. Press Ctrl-] three times within two \
-         seconds to detach and end the session. Ctrl-C goes to the guest.",
-    );
-    let reason = console::bridge(fc, input, output, stop);
+    let boot = if verbose {
+        note(ATTACH_HINT);
+        None
+    } else {
+        // The hint comes after the spinner, right above the prompt.
+        Some(console::BootScreen::new(
+            crate::ui::look(),
+            SHORT_ATTACH_HINT,
+            std::time::Instant::now(),
+        ))
+    };
+    let reason = console::bridge(fc, input, output, stop, boot);
     // The terminal is back in cooked mode; start on a clean line.
     println!();
     if let Ok(r) = &reason {
@@ -673,6 +714,8 @@ mod tests {
             cpus: 4,
             mem_mib: 4096,
             disk_gib: 16,
+            verbose: true,
+            rail: true,
         }
     }
 
@@ -687,16 +730,35 @@ mod tests {
     }
 
     #[test]
+    fn runner_args_round_trip_rail() {
+        let a = full();
+        let args = a.to_args();
+        assert!(args.iter().any(|s| s == "--rail"));
+        assert_eq!(RunnerArgs::parse(&args).unwrap(), a);
+        let m = RunnerArgs {
+            rail: false,
+            ..full()
+        };
+        assert!(!m.to_args().iter().any(|s| s == "--rail"));
+    }
+
+    #[test]
     fn runner_args_round_trip_minimal() {
         let a = RunnerArgs {
             net: NetChoice::Off,
             user: None,
             hostname: None,
             lived_in: false,
+            verbose: false,
+            rail: false,
             ..full()
         };
         let args = a.to_args();
-        assert!(!args.iter().any(|s| s == "--user" || s == "--lived-in"));
+        assert!(
+            !args
+                .iter()
+                .any(|s| s == "--user" || s == "--lived-in" || s == "--verbose")
+        );
         assert_eq!(RunnerArgs::parse(&args).unwrap(), a);
     }
 

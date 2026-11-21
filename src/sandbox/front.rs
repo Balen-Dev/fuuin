@@ -13,6 +13,7 @@ use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
+use std::time::{Duration, Instant};
 
 use crate::cli::NetChoice;
 use crate::doctor::{Platform, current_platform};
@@ -20,6 +21,7 @@ use crate::sandbox::lima::{self, INSTANCE, LimaState};
 use crate::sandbox::runner::{
     PASSWORD_DIR, PASSWORD_PREFIX, RunnerArgs, STAGING_PREFIX, install_stop_handlers, rootfs,
 };
+use crate::ui::rail::{self, Tone};
 use crate::ui::{self, Phase, error_panel, note};
 
 /// Path of the runner inside the Lima VM.
@@ -160,14 +162,69 @@ pub struct SandboxRequest {
     pub cpus: Option<u32>,
     pub mem: Option<String>,
     pub disk: Option<String>,
+    /// Show the full boot log instead of a spinner.
+    pub verbose: bool,
+}
+
+/// The questions a sandbox run may need answered. The classic front asks
+/// net and password with today's prompts; guided mode brings its own.
+/// `Err(())` means the run stops: the implementation has already told the
+/// user why (an error panel or the user leaving), as elsewhere in the front.
+#[allow(clippy::result_unit_err)]
+pub trait SandboxQuestions {
+    /// May fill in settings (`cpus`, `mem`, `user`, ...) on `req` before the
+    /// resources are resolved. `defaults` are this host's defaults.
+    fn settings(&mut self, req: &mut SandboxRequest, defaults: Resources) -> Result<(), ()>;
+    fn net(&mut self, given: Option<NetChoice>) -> Result<NetChoice, ()>;
+    fn password(&mut self, given: Option<&str>) -> Result<String, ()>;
+}
+
+/// Today's questions: no settings step, `choose_net`, `choose_password`.
+pub struct ClassicQuestions;
+
+impl SandboxQuestions for ClassicQuestions {
+    fn settings(&mut self, _req: &mut SandboxRequest, _defaults: Resources) -> Result<(), ()> {
+        Ok(())
+    }
+    fn net(&mut self, given: Option<NetChoice>) -> Result<NetChoice, ()> {
+        choose_net(given)
+    }
+    fn password(&mut self, given: Option<&str>) -> Result<String, ()> {
+        choose_password(given)
+    }
+}
+
+/// How a sandbox run ended.
+#[derive(Debug)]
+pub struct SandboxOutcome {
+    pub code: ExitCode,
+    /// How long the runner (the session itself) ran; zero if it never ran.
+    pub elapsed: Duration,
+    /// True when the runner exited 0, which means it tore down cleanly.
+    pub clean: bool,
+}
+
+impl SandboxOutcome {
+    fn failed() -> Self {
+        SandboxOutcome {
+            code: ExitCode::FAILURE,
+            elapsed: Duration::ZERO,
+            clean: false,
+        }
+    }
 }
 
 /// `fuuin --sandbox`: runs one session and returns the runner's exit code.
 pub fn run_sandbox(req: SandboxRequest) -> ExitCode {
     ui::banner();
+    run_sandbox_with(&req, &mut ClassicQuestions).code
+}
+
+/// Runs one sandbox session, asking `q` for settings, net and password.
+pub fn run_sandbox_with(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> SandboxOutcome {
     let result = match flow_for(current_platform()) {
-        Flow::Lima => run_macos(&req),
-        Flow::Native => run_linux(&req),
+        Flow::Lima => run_macos(req, q),
+        Flow::Native => run_linux(req, q),
         Flow::Unsupported => {
             error_panel(
                 "sandbox mode is not supported on this platform",
@@ -177,30 +234,43 @@ pub fn run_sandbox(req: SandboxRequest) -> ExitCode {
             Err(())
         }
     };
-    result.unwrap_or(ExitCode::FAILURE)
+    result.unwrap_or_else(|()| SandboxOutcome::failed())
 }
 
-/// Shared first steps: sample, resources.
-fn prepare(req: &SandboxRequest) -> Result<(PathBuf, Resources), ()> {
-    let sample = match fs::canonicalize(&req.file) {
-        Ok(p) if p.is_file() => p,
+/// First shared step: the sample must be a readable file.
+fn prepare_sample(req: &SandboxRequest) -> Result<PathBuf, ()> {
+    match fs::canonicalize(&req.file) {
+        Ok(p) if p.is_file() => Ok(p),
         _ => {
             error_panel(
-                format!("{} is not a readable file", req.file.display()),
+                format!(
+                    "{} is not a readable file",
+                    crate::ui::report::sanitize(&req.file.display().to_string())
+                ),
                 "Pass the path of the sample to analyse.",
             );
-            return Err(());
+            Err(())
         }
-    };
+    }
+}
+
+/// This host's default MicroVM resources.
+fn host_defaults() -> Resources {
     let (cores, mem) = host_cores_and_mem();
-    let res = resolve_resources(
-        default_resources(cores, mem),
-        req.cpus,
-        req.mem.as_deref(),
-        req.disk.as_deref(),
-    )
-    .map_err(|e| error_panel(e, "Fix the flag; sizes look like 2048M or 2G."))?;
-    Ok((sample, res))
+    default_resources(cores, mem)
+}
+
+/// Asks `q` for settings on a copy of `req`, then resolves the resources.
+fn settle(
+    req: &SandboxRequest,
+    q: &mut dyn SandboxQuestions,
+) -> Result<(SandboxRequest, Resources), ()> {
+    let defaults = host_defaults();
+    let mut req = req.clone();
+    q.settings(&mut req, defaults)?;
+    let res = resolve_resources(defaults, req.cpus, req.mem.as_deref(), req.disk.as_deref())
+        .map_err(|e| error_panel(e, "Fix the flag; sizes look like 2048M or 2G."))?;
+    Ok((req, res))
 }
 
 /// Host core count and physical memory in bytes; zeros when unknown.
@@ -299,6 +369,8 @@ fn runner_args(
         cpus: res.cpus,
         mem_mib: res.mem_mib,
         disk_gib: res.disk_gib,
+        verbose: req.verbose,
+        rail: ui::is_rail(),
     }
     .to_args()
 }
@@ -323,14 +395,8 @@ fn exit_code_of(status: ExitStatus) -> ExitCode {
 }
 
 fn teardown_panel() {
-    ui::success_panel(
-        "Session ended",
-        &[
-            "The file was never uploaded anywhere.".to_string(),
-            "The MicroVM was destroyed and its RAM-backed session unmounted.".to_string(),
-            "Nothing from the session was retained.".to_string(),
-        ],
-    );
+    let lines: Vec<String> = TEARDOWN_LINES.iter().map(|l| l.to_string()).collect();
+    ui::success_panel("Session ended", &lines);
 }
 
 /// `sudo` flag that keeps the analyst's plain-output choice for the runner.
@@ -411,13 +477,13 @@ fn phase<T>(label: &str, what_to_do: &str, f: impl FnOnce() -> io::Result<T>) ->
     }
 }
 
-fn run_macos(req: &SandboxRequest) -> Result<ExitCode, ()> {
-    let (sample, res) = prepare(req)?;
+fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<SandboxOutcome, ()> {
+    let sample = prepare_sample(req)?;
     if sample.to_string_lossy().contains(':') {
         error_panel(
             format!(
                 "{} contains ':', which limactl copy cannot handle",
-                sample.display()
+                crate::ui::report::sanitize(&sample.display().to_string())
             ),
             "Copy or rename the sample to a path without ':' and try again.",
         );
@@ -444,14 +510,16 @@ fn run_macos(req: &SandboxRequest) -> Result<ExitCode, ()> {
             return Err(());
         }
     }
-    let net = choose_net(req.net)?;
-    let password = choose_password(req.root_password.as_deref())?;
+    let (req, res) = settle(req, q)?;
+    let req = &req;
+    let net = q.net(req.net)?;
+    let password = q.password(req.root_password.as_deref())?;
 
     if state == LimaState::Stopped {
         phase(
             "Starting Linux VM",
             "Check `limactl list` and the Lima logs in ~/.lima/fuuin.",
-            || lima::start(INSTANCE),
+            || lima::start(INSTANCE, req.verbose),
         )?;
     }
     phase("Checking runner version", INSTALL_HINT, || {
@@ -529,32 +597,91 @@ fn run_macos(req: &SandboxRequest) -> Result<ExitCode, ()> {
     argv.extend([VM_RUNNER, "__run-sandbox"]);
     argv.extend(args.iter().map(String::as_str));
 
-    detach_note();
+    if req.verbose {
+        detach_note();
+    }
+    let started = Instant::now();
     let status = lima::shell_interactive(INSTANCE, &argv);
+    let elapsed = started.elapsed();
     drop(scratch);
-    let code = finish(status);
+    let outcome = finish(status, elapsed);
     note("The Linux VM is left running for the next session. Stop it with: limactl stop fuuin");
-    Ok(code)
+    Ok(outcome)
+}
+
+/// How the runner ended, with today's error text when it did not end well.
+enum Ended {
+    Clean,
+    Failed { msg: String, hint: String },
+}
+
+const TEARDOWN_LINES: [&str; 3] = [
+    "The file was never uploaded anywhere.",
+    "The MicroVM was destroyed and its RAM-backed session unmounted.",
+    "Nothing from the session was retained.",
+];
+
+/// The rail's closing step for a session: green with the teardown lines, or
+/// red with today's error message and hint.
+fn render_rail_finish(ended: &Ended, elapsed: Duration) -> String {
+    match ended {
+        Ended::Clean => {
+            let mut out = rail::header(
+                &format!(
+                    "Sandbox session ended ({} · torn down cleanly)",
+                    rail::fmt_elapsed(elapsed)
+                ),
+                Tone::Good,
+            );
+            for l in TEARDOWN_LINES {
+                out.push('\n');
+                out.push_str(&rail::note(l));
+            }
+            out
+        }
+        Ended::Failed { msg, hint } => rail::error(
+            "Sandbox session ended with an error",
+            &format!("{msg}\n{hint}"),
+        ),
+    }
 }
 
 /// After the runner: teardown panel on success, an error otherwise.
-fn finish(status: io::Result<ExitStatus>) -> ExitCode {
-    match status {
-        Ok(s) if s.success() => {
-            teardown_panel();
-            ExitCode::SUCCESS
+fn finish(status: io::Result<ExitStatus>, elapsed: Duration) -> SandboxOutcome {
+    let (ended, code) = match status {
+        Ok(s) if s.success() => (Ended::Clean, ExitCode::SUCCESS),
+        Ok(s) => (
+            Ended::Failed {
+                msg: format!("the sandbox runner exited with {s}"),
+                hint: "See the messages above; the runner tears its session down on every exit."
+                    .into(),
+            },
+            exit_code_of(s),
+        ),
+        Err(e) => (
+            Ended::Failed {
+                msg: format!("could not start the runner: {e}"),
+                hint: INSTALL_HINT.into(),
+            },
+            ExitCode::FAILURE,
+        ),
+    };
+    let clean = matches!(ended, Ended::Clean);
+    if ui::is_rail() {
+        match ended {
+            Ended::Clean => println!("{}", render_rail_finish(&ended, elapsed)),
+            Ended::Failed { .. } => eprintln!("{}", render_rail_finish(&ended, elapsed)),
         }
-        Ok(s) => {
-            error_panel(
-                format!("the sandbox runner exited with {s}"),
-                "See the messages above; the runner tears its session down on every exit.",
-            );
-            exit_code_of(s)
+    } else {
+        match ended {
+            Ended::Clean => teardown_panel(),
+            Ended::Failed { msg, hint } => error_panel(msg, hint),
         }
-        Err(e) => {
-            error_panel(format!("could not start the runner: {e}"), INSTALL_HINT);
-            ExitCode::FAILURE
-        }
+    }
+    SandboxOutcome {
+        code,
+        elapsed,
+        clean,
     }
 }
 
@@ -604,10 +731,12 @@ fn stage_sample_in(base: &Path, sample: &Path, name: &str) -> io::Result<(PathBu
 
 /// Native Linux: no Lima. Stage the sample and password in `/dev/shm`, then
 /// re-exec the installed runner under `sudo` on this host.
-fn run_linux(req: &SandboxRequest) -> Result<ExitCode, ()> {
-    let (sample, res) = prepare(req)?;
-    let net = choose_net(req.net)?;
-    let password = choose_password(req.root_password.as_deref())?;
+fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<SandboxOutcome, ()> {
+    let sample = prepare_sample(req)?;
+    let (req, res) = settle(req, q)?;
+    let req = &req;
+    let net = q.net(req.net)?;
+    let password = q.password(req.root_password.as_deref())?;
 
     phase("Checking runner version", INSTALL_HINT_LINUX, || {
         let v = vm_out(
@@ -649,10 +778,14 @@ fn run_linux(req: &SandboxRequest) -> Result<ExitCode, ()> {
 
     let args = runner_args(req, net, res, staged, pw_file);
     let argv = native_runner_argv(&args);
-    detach_note();
+    if req.verbose {
+        detach_note();
+    }
+    let started = Instant::now();
     let status = Command::new(&argv[0]).args(&argv[1..]).status();
+    let elapsed = started.elapsed();
     drop(scratch);
-    Ok(finish(status))
+    Ok(finish(status, elapsed))
 }
 
 /// Writes `password` to a new 0600 `fuuin-pw-*` file under `dir`.
@@ -843,6 +976,7 @@ mod tests {
             cpus: None,
             mem: None,
             disk: None,
+            verbose: true,
         };
         let res = default_resources(4, 8 * GIB);
         let args = runner_args(
@@ -859,6 +993,93 @@ mod tests {
         assert!(back.lived_in);
         assert_eq!(back.cpus, 2);
         assert_eq!(back.password_file, PathBuf::from("/dev/shm/fuuin-pw-b"));
+    }
+
+    /// Records which questions were asked, in order.
+    #[derive(Default)]
+    struct Recorder {
+        asked: Vec<&'static str>,
+    }
+
+    impl SandboxQuestions for Recorder {
+        fn settings(&mut self, _req: &mut SandboxRequest, _d: Resources) -> Result<(), ()> {
+            self.asked.push("settings");
+            Ok(())
+        }
+        fn net(&mut self, _given: Option<NetChoice>) -> Result<NetChoice, ()> {
+            self.asked.push("net");
+            Err(())
+        }
+        fn password(&mut self, _given: Option<&str>) -> Result<String, ()> {
+            self.asked.push("password");
+            Err(())
+        }
+    }
+
+    fn bare_request(file: PathBuf) -> SandboxRequest {
+        SandboxRequest {
+            file,
+            net: None,
+            root_password: None,
+            user: None,
+            hostname: None,
+            lived_in: false,
+            cpus: None,
+            mem: None,
+            disk: None,
+            verbose: false,
+        }
+    }
+
+    #[test]
+    fn unreadable_sample_fails_before_any_question() {
+        let mut q = Recorder::default();
+        let req = bare_request(PathBuf::from("/nonexistent/fuuin-front-test/sample"));
+        let out = run_sandbox_with(&req, &mut q);
+        assert_eq!(out.code, ExitCode::FAILURE);
+        assert!(!out.clean);
+        assert!(q.asked.is_empty(), "{:?}", q.asked);
+    }
+
+    #[test]
+    fn classic_questions_pass_given_answers_through() {
+        let mut q = ClassicQuestions;
+        let mut req = bare_request(PathBuf::from("x"));
+        let before = req.clone();
+        q.settings(&mut req, default_resources(4, 8 * GIB)).unwrap();
+        assert_eq!(format!("{req:?}"), format!("{before:?}"));
+        assert_eq!(q.net(Some(NetChoice::On)), Ok(NetChoice::On));
+        assert_eq!(q.net(Some(NetChoice::Off)), Ok(NetChoice::Off));
+        assert_eq!(q.password(Some("pw")), Ok("pw".to_string()));
+        assert!(q.password(Some("a\nb")).is_err());
+    }
+
+    #[test]
+    fn rail_finish_clean_and_failed() {
+        let ok =
+            console::strip_ansi_codes(&render_rail_finish(&Ended::Clean, Duration::from_secs(252)))
+                .to_string();
+        assert_eq!(
+            ok,
+            "◇  Sandbox session ended (4m 12s · torn down cleanly)\n\
+             │  The file was never uploaded anywhere.\n\
+             │  The MicroVM was destroyed and its RAM-backed session unmounted.\n\
+             │  Nothing from the session was retained."
+        );
+        let bad = console::strip_ansi_codes(&render_rail_finish(
+            &Ended::Failed {
+                msg: "the sandbox runner exited with exit status: 3".into(),
+                hint: "See the messages above.".into(),
+            },
+            Duration::from_secs(3),
+        ))
+        .to_string();
+        assert_eq!(
+            bad,
+            "■  Sandbox session ended with an error\n\
+             │  the sandbox runner exited with exit status: 3\n\
+             │  See the messages above."
+        );
     }
 
     #[test]

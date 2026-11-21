@@ -6,6 +6,7 @@ pub fn fuuin_version() -> &'static str {
 pub mod check;
 pub mod cli;
 pub mod doctor;
+pub mod guided;
 /// Streaming SHA-256 of files.
 pub mod hash;
 /// Plausible guest user names and hostnames.

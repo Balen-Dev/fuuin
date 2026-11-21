@@ -11,6 +11,8 @@
 //! duration and restored by a guard on every path, including panics.
 
 use super::firecracker::Firecracker;
+use crate::ui::Look;
+use owo_colors::OwoColorize;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -325,6 +327,190 @@ fn csi_allowed(params: &[u8], fin: u8) -> bool {
     }
 }
 
+/// Text the guest's getty prints when it logs the console user in. It marks
+/// the end of boot: everything before it is kernel and init chatter.
+pub const BOOT_MARKER: &[u8] = b"(automatic login)";
+/// Most boot output held back while waiting for [`BOOT_MARKER`]; older bytes
+/// are dropped so a chatty or hostile guest cannot grow the buffer.
+const BOOT_HOLD_MAX: usize = 256 * 1024;
+
+/// Holds the guest's (already filtered) output back until boot finishes.
+///
+/// Until [`BOOT_MARKER`] appears nothing is shown; then output is shown from
+/// the start of the marker's line, so the analyst sees the login line, the
+/// welcome text and the prompt. [`BootGate::release`] shows what was held,
+/// for when the guest never gets there (a failed boot, a timeout).
+#[derive(Default)]
+pub struct BootGate {
+    held: Vec<u8>,
+    open: bool,
+}
+
+impl BootGate {
+    /// True once output passes straight through.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Feeds guest output; appends what should be shown to `out`. Returns
+    /// true on the call that opened the gate.
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> bool {
+        if self.open {
+            out.extend_from_slice(bytes);
+            return false;
+        }
+        self.held.extend_from_slice(bytes);
+        if let Some(pos) = find(&self.held, BOOT_MARKER) {
+            let line_start = self.held[..pos]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            out.extend_from_slice(&self.held[line_start..]);
+            self.held = Vec::new();
+            self.open = true;
+            return true;
+        }
+        if self.held.len() > BOOT_HOLD_MAX {
+            let excess = self.held.len() - BOOT_HOLD_MAX;
+            self.held.drain(..excess);
+        }
+        false
+    }
+
+    /// Stops holding: appends everything held to `out` and opens the gate.
+    pub fn release(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.held);
+        self.open = true;
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Longest the console waits for the login line before showing what the
+/// guest printed. A nested-virtualization boot takes well under a minute.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
+const BOOT_LABEL: &str = "Booting guest";
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPIN_EVERY: Duration = Duration::from_millis(80);
+/// Erases the current line (the spinner).
+const CLEAR_LINE: &[u8] = b"\r\x1b[2K";
+
+/// The quiet boot view: one "Booting guest" spinner line instead of the boot
+/// log, then the usage hint, then the console from the login line on.
+///
+/// Every string it returns is written by the runner itself, never by the
+/// guest, and uses `\r\n` because the terminal is in raw mode.
+pub struct BootScreen {
+    gate: BootGate,
+    look: Look,
+    intro: String,
+    started: Instant,
+    frame: usize,
+    last_tick: Option<Instant>,
+}
+
+impl BootScreen {
+    /// `intro` is shown once boot finishes (the detach hint).
+    pub fn new(look: Look, intro: impl Into<String>, now: Instant) -> BootScreen {
+        BootScreen {
+            gate: BootGate::default(),
+            look,
+            intro: intro.into(),
+            started: now,
+            frame: 0,
+            last_tick: None,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.gate.is_open()
+    }
+
+    /// Spinner frame (or, plain, a single line) to draw now; empty if none.
+    fn tick(&mut self, now: Instant) -> Vec<u8> {
+        if self.is_open() {
+            return Vec::new();
+        }
+        if self.look == Look::Plain {
+            if self.last_tick.is_some() {
+                return Vec::new();
+            }
+            self.last_tick = Some(now);
+            return format!("{BOOT_LABEL}...\r\n").into_bytes();
+        }
+        if self
+            .last_tick
+            .is_some_and(|t| now.duration_since(t) < SPIN_EVERY)
+        {
+            return Vec::new();
+        }
+        self.last_tick = Some(now);
+        self.frame = (self.frame + 1) % SPINNER.len();
+        if self.look == Look::Rail {
+            let secs = now.duration_since(self.started).as_secs();
+            return format!("\r│  {} {BOOT_LABEL}  {secs}s", SPINNER[self.frame].cyan())
+                .into_bytes();
+        }
+        format!("\r{} {BOOT_LABEL}", SPINNER[self.frame].cyan()).into_bytes()
+    }
+
+    fn timed_out(&self, now: Instant) -> bool {
+        !self.is_open() && now.duration_since(self.started) >= BOOT_TIMEOUT
+    }
+
+    /// Guest output in, bytes to show out.
+    fn feed(&mut self, bytes: &[u8], now: Instant) -> Vec<u8> {
+        if self.is_open() {
+            return bytes.to_vec();
+        }
+        let mut body = Vec::new();
+        if !self.gate.feed(bytes, &mut body) {
+            return Vec::new();
+        }
+        let elapsed = now.duration_since(self.started);
+        let secs = format!("{}s", elapsed.as_secs());
+        // The rail shows the elapsed time itself, so no detail there.
+        let detail = (self.look != Look::Rail).then_some(secs.as_str());
+        let mut out = self.line_start();
+        out.extend(crlf(&crate::ui::render_phase_ok_look(
+            self.look, BOOT_LABEL, detail, elapsed,
+        )));
+        out.extend_from_slice(b"\r\n");
+        out.extend(crlf(&crate::ui::render_note_look(self.look, &self.intro)));
+        out.extend_from_slice(b"\r\n\r\n");
+        out.extend(body);
+        out
+    }
+
+    /// Stops waiting: says why, then shows everything held back.
+    fn give_up(&mut self, why: &str) -> Vec<u8> {
+        if self.is_open() {
+            return Vec::new();
+        }
+        let mut out = self.line_start();
+        out.extend(crlf(&crate::ui::render_note_look(self.look, why)));
+        out.extend_from_slice(b"\r\n");
+        self.gate.release(&mut out);
+        out
+    }
+
+    /// Erases the spinner line if one is drawn.
+    fn line_start(&self) -> Vec<u8> {
+        if self.look == Look::Plain {
+            Vec::new()
+        } else {
+            CLEAR_LINE.to_vec()
+        }
+    }
+}
+
+/// Raw mode needs `\r\n` line ends.
+fn crlf(text: &str) -> Vec<u8> {
+    text.replace('\n', "\r\n").into_bytes()
+}
+
 /// Puts a terminal into raw mode; restores the saved settings on drop.
 pub struct RawMode {
     fd: RawFd,
@@ -438,12 +624,14 @@ fn write_all_host(fd: RawFd, mut buf: &[u8], give_up: impl Fn() -> bool) -> io::
 /// [`super::firecracker::ConsoleIo::Piped`]). If `host_in` is a terminal it
 /// is put into raw mode and restored before returning, on every path.
 /// Detach presses are consumed, not forwarded; every byte from the guest
-/// passes through [`EscapeFilter`].
+/// passes through [`EscapeFilter`]. With `boot`, the boot log is held back
+/// behind a spinner until the guest reaches its login line.
 pub fn bridge(
     fc: &mut Firecracker,
     host_in: BorrowedFd<'_>,
     host_out: BorrowedFd<'_>,
     stop: &AtomicBool,
+    boot: Option<BootScreen>,
 ) -> io::Result<ExitReason> {
     let child = fc.child_mut();
     let (guest_in, guest_out) = match (child.stdin.take(), child.stdout.take()) {
@@ -459,7 +647,7 @@ pub fn bridge(
         guest_in: guest_in.as_fd().as_raw_fd(),
         guest_out: guest_out.as_fd().as_raw_fd(),
     };
-    shuttle_and_reset(fds, stop, || fc.try_wait().map(|s| s.is_some()))
+    shuttle_and_reset(fds, stop, boot, || fc.try_wait().map(|s| s.is_some()))
     // `_raw` restores the terminal here; the pipes close after it.
 }
 
@@ -468,11 +656,18 @@ pub fn bridge(
 fn shuttle_and_reset(
     fds: Fds,
     stop: &AtomicBool,
+    mut boot: Option<BootScreen>,
     guest_gone: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<ExitReason> {
-    let reason = shuttle(fds, stop, guest_gone);
+    let reason = shuttle(fds, stop, boot.as_mut(), guest_gone);
     let deadline = Instant::now() + Duration::from_secs(1);
-    let reset = write_all_host(fds.host_out, TERMINAL_RESET, || Instant::now() > deadline);
+    let mut tail = match &boot {
+        // Detached or interrupted mid-boot: drop the spinner line.
+        Some(b) if !b.is_open() => b.line_start(),
+        _ => Vec::new(),
+    };
+    tail.extend_from_slice(TERMINAL_RESET);
+    let reset = write_all_host(fds.host_out, &tail, || Instant::now() > deadline);
     let reason = reason?;
     reset?;
     Ok(reason)
@@ -489,6 +684,7 @@ struct Fds {
 fn shuttle(
     fds: Fds,
     stop: &AtomicBool,
+    mut boot: Option<&mut BootScreen>,
     mut guest_gone: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<ExitReason> {
     let mut detach = DetachDetector::new(DETACH_WINDOW);
@@ -503,8 +699,20 @@ fn shuttle(
             return Ok(ExitReason::Signal);
         }
         if guest_gone()? {
-            drain_guest(fds, stop, &mut filter, &mut buf, &mut shown)?;
+            drain_guest(fds, stop, &mut filter, &mut buf, &mut shown, boot)?;
             return Ok(ExitReason::GuestExited);
+        }
+        if let Some(b) = boot.as_deref_mut() {
+            let now = Instant::now();
+            let draw = if b.timed_out(now) {
+                b.give_up(&format!(
+                    "The guest has not reached its login prompt after {} s; showing its output.",
+                    BOOT_TIMEOUT.as_secs()
+                ))
+            } else {
+                b.tick(now)
+            };
+            write_all_host(fds.host_out, &draw, || stop.load(Ordering::SeqCst))?;
         }
         let held = detach.flush_expired(Instant::now());
         to_guest.extend(std::iter::repeat_n(DETACH_BYTE, held));
@@ -546,11 +754,21 @@ fn shuttle(
 
         if ready(&pfds[1], libc::POLLIN) {
             match read_fd(fds.guest_out, &mut buf)? {
-                Some(0) => return Ok(ExitReason::GuestExited),
+                Some(0) => {
+                    if let Some(b) = boot.as_deref_mut() {
+                        let held = b.give_up(GUEST_STOPPED_DURING_BOOT);
+                        write_all_host(fds.host_out, &held, || stop.load(Ordering::SeqCst))?;
+                    }
+                    return Ok(ExitReason::GuestExited);
+                }
                 Some(n) => {
                     shown.clear();
                     filter.feed(&buf[..n], &mut shown);
-                    write_all_host(fds.host_out, &shown, || stop.load(Ordering::SeqCst))?;
+                    let out = match boot.as_deref_mut() {
+                        Some(b) => b.feed(&shown, Instant::now()),
+                        None => std::mem::take(&mut shown),
+                    };
+                    write_all_host(fds.host_out, &out, || stop.load(Ordering::SeqCst))?;
                 }
                 None => {}
             }
@@ -598,18 +816,31 @@ fn shuttle(
     }
 }
 
-/// Shows whatever the guest printed just before Firecracker exited.
+const GUEST_STOPPED_DURING_BOOT: &str =
+    "The guest stopped before reaching its login prompt; its output follows.";
+
+/// Shows whatever the guest printed just before Firecracker exited, and,
+/// if it never finished booting, the boot output held back until then.
 fn drain_guest(
     fds: Fds,
     stop: &AtomicBool,
     filter: &mut EscapeFilter,
     buf: &mut [u8],
     shown: &mut Vec<u8>,
+    mut boot: Option<&mut BootScreen>,
 ) -> io::Result<()> {
     while let Some(n @ 1..) = read_fd(fds.guest_out, buf)? {
         shown.clear();
         filter.feed(&buf[..n], shown);
-        write_all_host(fds.host_out, shown, || stop.load(Ordering::SeqCst))?;
+        let out = match boot.as_deref_mut() {
+            Some(b) => b.feed(shown, Instant::now()),
+            None => std::mem::take(shown),
+        };
+        write_all_host(fds.host_out, &out, || stop.load(Ordering::SeqCst))?;
+    }
+    if let Some(b) = boot {
+        let held = b.give_up(GUEST_STOPPED_DURING_BOOT);
+        write_all_host(fds.host_out, &held, || stop.load(Ordering::SeqCst))?;
     }
     Ok(())
 }
@@ -691,6 +922,160 @@ mod tests {
     }
 
     #[test]
+    fn boot_gate_holds_until_marker_then_shows_from_its_line() {
+        let mut g = BootGate::default();
+        let mut out = Vec::new();
+        assert!(!g.feed(
+            b"[    0.0] Booting Linux\r\n[ 17.5] Run /sbin/init\r\n",
+            &mut out
+        ));
+        assert!(out.is_empty() && !g.is_open());
+        // The marker arrives split across two reads.
+        assert!(!g.feed(b"\r\nstorage-20 login: sophie (automatic", &mut out));
+        assert!(out.is_empty());
+        assert!(g.feed(b" login)\r\nWelcome.\r\n", &mut out));
+        assert_eq!(
+            out,
+            b"storage-20 login: sophie (automatic login)\r\nWelcome.\r\n"
+        );
+        assert!(g.is_open());
+        out.clear();
+        assert!(!g.feed(b"$ ", &mut out));
+        assert_eq!(out, b"$ ");
+    }
+
+    #[test]
+    fn boot_gate_release_shows_what_was_held() {
+        let mut g = BootGate::default();
+        let mut out = Vec::new();
+        g.feed(b"Kernel panic - not syncing\r\n", &mut out);
+        assert!(out.is_empty());
+        g.release(&mut out);
+        assert_eq!(out, b"Kernel panic - not syncing\r\n");
+        assert!(g.is_open());
+    }
+
+    #[test]
+    fn boot_gate_hold_is_bounded_and_keeps_the_tail() {
+        let mut g = BootGate::default();
+        let mut out = Vec::new();
+        let chunk = vec![b'x'; 4096];
+        for _ in 0..(BOOT_HOLD_MAX / 4096 + 8) {
+            g.feed(&chunk, &mut out);
+        }
+        g.feed(b"END", &mut out);
+        g.release(&mut out);
+        assert!(out.len() <= BOOT_HOLD_MAX);
+        assert!(out.ends_with(b"END"));
+    }
+
+    #[test]
+    fn boot_gate_marker_on_first_line_starts_at_zero() {
+        let mut g = BootGate::default();
+        let mut out = Vec::new();
+        assert!(g.feed(b"h login: u (automatic login)\r\n", &mut out));
+        assert_eq!(out, b"h login: u (automatic login)\r\n");
+    }
+
+    #[test]
+    fn shuttle_quiet_boot_hides_kernel_log_and_shows_login_on() {
+        let (hin_r, hin_w) = pipe();
+        let (hout_r, hout_w) = pipe();
+        let (gin_r, gin_w) = pipe();
+        let (gout_r, gout_w) = pipe();
+        let fds = Fds {
+            host_in: hin_r,
+            host_out: hout_w,
+            guest_in: gin_w,
+            guest_out: gout_r,
+        };
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let mut boot = BootScreen::new(Look::Plain, "HINT", Instant::now());
+            shuttle(fds, &STOP, Some(&mut boot), || Ok(false))
+        });
+        write_fd(
+            gout_w,
+            b"[    0.000000] Booting Linux\r\n[ 17.5] Run /sbin/init\r\n",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        write_fd(
+            gout_w,
+            b"\r\nweb-3 login: bob (automatic login)\r\n\r\nweb-3:~$ ",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        write_fd(hin_w, b"\x1d\x1d\x1d").unwrap();
+        assert_eq!(t.join().unwrap().unwrap(), ExitReason::Detached);
+        let shown = String::from_utf8(read_avail(hout_r)).unwrap();
+        assert_eq!(
+            shown,
+            "Booting guest...\r\n[ok] Booting guest (0s)\r\nnote: HINT\r\n\r\n\
+             web-3 login: bob (automatic login)\r\n\r\nweb-3:~$ "
+        );
+        for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r, gout_w] {
+            // SAFETY: closing fds this test opened.
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    #[test]
+    fn boot_screen_rail_open_line() {
+        let t0 = Instant::now();
+        let mut b = BootScreen::new(Look::Rail, "HINT", t0);
+        let out = b.feed(
+            b"x login: bob (automatic login)\r\n",
+            t0 + Duration::from_secs(3),
+        );
+        let out = console::strip_ansi_codes(&String::from_utf8(out).unwrap()).to_string();
+        assert!(out.contains("│  ✓ Booting guest  3.0s"), "{out:?}");
+        assert!(out.contains("│  HINT"), "{out:?}");
+    }
+
+    #[test]
+    fn boot_screen_rail_spinner_line() {
+        let t0 = Instant::now();
+        let mut b = BootScreen::new(Look::Rail, "HINT", t0);
+        let out = String::from_utf8(b.tick(t0)).unwrap();
+        let out = console::strip_ansi_codes(&out).to_string();
+        assert!(
+            out.starts_with("\r│  ") && out.ends_with(" Booting guest  0s"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn boot_screen_shows_held_log_when_guest_stops_during_boot() {
+        let mut b = BootScreen::new(Look::Plain, "HINT", Instant::now());
+        assert!(b.feed(b"Kernel panic\r\n", Instant::now()).is_empty());
+        let out = String::from_utf8(b.give_up(GUEST_STOPPED_DURING_BOOT)).unwrap();
+        assert_eq!(
+            out,
+            format!("note: {GUEST_STOPPED_DURING_BOOT}\r\nKernel panic\r\n")
+        );
+        assert!(b.give_up("again").is_empty());
+    }
+
+    #[test]
+    fn boot_screen_spinner_draws_frames_and_stops_when_open() {
+        let t0 = Instant::now();
+        let mut b = BootScreen::new(Look::Styled, "HINT", t0);
+        let first = String::from_utf8(b.tick(t0)).unwrap();
+        assert!(
+            first.starts_with('\r') && first.ends_with(BOOT_LABEL),
+            "{first:?}"
+        );
+        assert!(b.tick(t0 + Duration::from_millis(10)).is_empty());
+        assert!(!b.tick(t0 + Duration::from_millis(100)).is_empty());
+        assert!(!b.timed_out(t0 + Duration::from_secs(10)));
+        assert!(b.timed_out(t0 + BOOT_TIMEOUT));
+        b.feed(b"h login: u (automatic login)\r\n", t0);
+        assert!(b.tick(t0 + Duration::from_secs(1)).is_empty());
+        assert!(!b.timed_out(t0 + BOOT_TIMEOUT));
+    }
+
+    #[test]
     fn shuttle_filters_forwards_and_consumes_detach() {
         let (hin_r, hin_w) = pipe();
         let (hout_r, hout_w) = pipe();
@@ -703,7 +1088,7 @@ mod tests {
             guest_out: gout_r,
         };
         static STOP: AtomicBool = AtomicBool::new(false);
-        let t = std::thread::spawn(move || shuttle(fds, &STOP, || Ok(false)));
+        let t = std::thread::spawn(move || shuttle(fds, &STOP, None, || Ok(false)));
         write_fd(gout_w, b"hi\x1b]52;c;eA==\x07 \x1b[6nthere\r\n").unwrap();
         std::thread::sleep(Duration::from_millis(300));
         // A lone Ctrl-] followed by another key reaches the guest; Ctrl-C is
@@ -736,20 +1121,20 @@ mod tests {
         set_nonblocking(gout_r).unwrap();
         let stop = AtomicBool::new(true);
         assert_eq!(
-            shuttle(fds, &stop, || Ok(false)).unwrap(),
+            shuttle(fds, &stop, None, || Ok(false)).unwrap(),
             ExitReason::Signal
         );
         let stop = AtomicBool::new(false);
         write_fd(gout_w, b"bye\r\n").unwrap();
         assert_eq!(
-            shuttle(fds, &stop, || Ok(true)).unwrap(),
+            shuttle(fds, &stop, None, || Ok(true)).unwrap(),
             ExitReason::GuestExited
         );
         assert_eq!(read_avail(hout_r), b"bye\r\n");
         // SAFETY: closing fds this test opened.
         unsafe { libc::close(gout_w) };
         assert_eq!(
-            shuttle(fds, &stop, || Ok(false)).unwrap(),
+            shuttle(fds, &stop, None, || Ok(false)).unwrap(),
             ExitReason::GuestExited
         );
         for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r] {
@@ -801,14 +1186,14 @@ mod tests {
         // Concealed text, hidden cursor, alternate screen, then the guest dies.
         write_fd(gout_w, b"\x1b[8m\x1b[?25l\x1b[?1049hbye").unwrap();
         let stop = AtomicBool::new(false);
-        let r = shuttle_and_reset(fds, &stop, || Ok(true)).unwrap();
+        let r = shuttle_and_reset(fds, &stop, None, || Ok(true)).unwrap();
         assert_eq!(r, ExitReason::GuestExited);
         let mut want = b"\x1b[8m\x1b[?25l\x1b[?1049hbye".to_vec();
         want.extend_from_slice(TERMINAL_RESET);
         assert_eq!(read_avail(hout_r), want);
         // Also on the signal path.
         let stop = AtomicBool::new(true);
-        let r = shuttle_and_reset(fds, &stop, || Ok(false)).unwrap();
+        let r = shuttle_and_reset(fds, &stop, None, || Ok(false)).unwrap();
         assert_eq!(r, ExitReason::Signal);
         assert_eq!(read_avail(hout_r), TERMINAL_RESET);
         for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r, gout_w] {

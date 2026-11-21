@@ -144,9 +144,15 @@ impl VmConfig {
 }
 
 /// Kernel command line: the PINNED boot line plus `tz=`, `time=` and the
-/// guest network parameters (`net.addr=`, `net.gw=`, `net.dns=`).
-pub(crate) fn boot_args(tz: Option<&str>, epoch_secs: u64, net: &GuestNet) -> String {
+/// guest network parameters (`net.addr=`, `net.gw=`, `net.dns=`). `quiet`
+/// keeps the kernel's informational messages off the console (and makes the
+/// boot faster, since every console line goes through an emulated UART); it
+/// is an ordinary setting on stock distribution kernels.
+pub(crate) fn boot_args(tz: Option<&str>, epoch_secs: u64, net: &GuestNet, quiet: bool) -> String {
     let mut s = String::from(BOOT_LINE);
+    if quiet {
+        s.push_str(" quiet");
+    }
     if let Some(tz) = tz.filter(|t| valid_tz(t)) {
         s.push_str(" tz=");
         s.push_str(tz);
@@ -503,7 +509,16 @@ mod tests {
     }
 
     fn args(tz: Option<&str>, epoch: u64) -> String {
-        boot_args(tz, epoch, &gnet(crate::cli::NetChoice::Off))
+        boot_args(tz, epoch, &gnet(crate::cli::NetChoice::Off), false)
+    }
+
+    #[test]
+    fn boot_args_quiet_only_when_asked() {
+        let g = gnet(crate::cli::NetChoice::Off);
+        let quiet = boot_args(None, 1, &g, true);
+        assert!(quiet.starts_with(BOOT_LINE) && quiet.split(' ').any(|w| w == "quiet"));
+        let loud = boot_args(None, 1, &g, false);
+        assert!(!loud.split(' ').any(|w| w == "quiet"), "{loud}");
     }
 
     #[test]
@@ -527,7 +542,7 @@ mod tests {
             (NetChoice::On, "192.168.5.2"),
             (NetChoice::Off, "172.16.33.1"),
         ] {
-            let a = boot_args(Some("Europe/Berlin"), 42, &gnet(choice));
+            let a = boot_args(Some("Europe/Berlin"), 42, &gnet(choice), true);
             assert!(a.contains(" net.addr=172.16.33.2/30"), "{a}");
             assert!(a.contains(" net.gw=172.16.33.1"), "{a}");
             assert!(a.contains(&format!(" net.dns={dns}")), "{a}");

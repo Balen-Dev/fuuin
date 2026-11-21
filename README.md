@@ -16,6 +16,15 @@ It has two modes:
 
 ## Usage
 
+### Guided mode
+
+Run `fuuin` with no arguments in a terminal for a guided menu: check a file, sandbox a file, or run a health check. Drop a file from Finder onto the window (or type a path; pick a suggestion with the arrow keys and Tab) when it asks "Which file?". The VirusTotal key, if you type it there, is kept in memory for that run only and never written to disk.
+
+- Flags pre-answer the questions: `fuuin --sandbox ./sample --no-net` skips straight past those steps, and the root password is still asked (hidden, twice) unless `--root-password` is given.
+- `--verbose` (or answering Yes to "Show full setup details?") shows the Lima setup output and the guest's boot log; by default each step is one line.
+- Esc goes back or leaves; leaving at the first question exits 0, otherwise the exit code is that of the last action.
+- Guided mode is used only when both stdin and stdout are terminals. Piped output, `--json`, `NO_COLOR` or `FUUIN_PLAIN=1` give exactly the plain, scriptable output described below, with no menu.
+
 Hash check (a free VirusTotal key is needed; get one from your VirusTotal profile):
 
 ```sh
@@ -50,7 +59,7 @@ Inside the console, detach (ending the session) with `Ctrl-]` pressed three time
 
 ## Scope: what the sandbox can run
 
-The guest is Linux and its CPU architecture matches the host, so the general rule is **Linux ELF binaries of the host architecture**. Today that means **arm64 on Apple Silicon** only: x86-64 sandboxing is **not shipped yet** (the guest artifacts are aarch64-only). The sandbox executes **Linux ELF binaries of the host architecture** (plus shell scripts and whatever else the guest's interpreters can run). **Windows malware (PE files) never runs.** An x86-64 Linux sample will not run on an Apple Silicon Mac. Hash mode works for any file type.
+Any file can be put in the sandbox; it appears read-only at `/sample/` inside the guest. What can actually *run* there is set by the guest, which is Linux with the host's CPU architecture: **Linux ELF binaries of the host architecture**, plus shell scripts and whatever else the guest's interpreters can run. Other files (documents, archives, ...) can still be opened and inspected with the guest's tools. Today the guest is **arm64 on Apple Silicon** only: x86-64 sandboxing is **not shipped yet** (the guest artifacts are aarch64-only). **Windows malware (PE files) never runs.** An x86-64 Linux sample will not run on an Apple Silicon Mac. Hash mode works for any file type.
 
 ## Install
 
