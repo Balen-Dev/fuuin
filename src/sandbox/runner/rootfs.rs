@@ -263,57 +263,62 @@ pub fn filler_plan(fs_total_bytes: u64, fs_free_bytes: u64) -> Vec<Filler> {
         .collect()
 }
 
-/// Parses a GNU `tar -tvf` listing into member names. Only regular files and
-/// directories are accepted: any symlink, hardlink, device, fifo or other
-/// entry rejects the whole archive.
-pub fn parse_tar_listing(listing: &str) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
-    for line in listing.lines().filter(|l| !l.is_empty()) {
-        let kind = line.chars().next().unwrap_or('?');
-        if kind != '-' && kind != 'd' {
-            return Err(format!(
-                "persona pack has a non-file entry ({line:?}); only regular files and directories are allowed"
-            ));
-        }
-        // perms, owner/group, size, date, time, then the name.
-        let mut rest = line;
-        for _ in 0..5 {
-            rest = rest
-                .trim_start()
-                .split_once(char::is_whitespace)
-                .map(|(_, r)| r)
-                .ok_or_else(|| format!("unparseable persona pack entry {line:?}"))?;
-        }
-        let name = rest.trim_start();
-        if name.is_empty() {
-            return Err(format!("unparseable persona pack entry {line:?}"));
-        }
-        names.push(name.to_string());
-    }
-    Ok(names)
-}
-
-/// Rejects a verbose tar listing whose entries are not plain files or
-/// directories, or whose names are absolute, climb out with `..`, or reach
-/// outside the expected top-level directories. Returns the member names.
-pub fn validate_tar_listing(listing: &str) -> Result<Vec<String>, String> {
+/// Reads the persona archive structurally (header bytes, not shell output)
+/// and rejects it unless every entry is a regular file or a directory with a
+/// relative path that has no `..` component and starts in one of the
+/// expected top-level directories. Symlinks, hardlinks, devices, fifos and
+/// anything else reject the whole archive. Returns the member paths.
+pub fn validate_persona_archive<R: io::Read>(reader: R) -> Result<Vec<String>, String> {
+    use std::path::Component;
+    use tar::EntryType;
     const ALLOWED: [&str; 4] = ["home", "var", "srv", "root"];
-    let names = parse_tar_listing(listing)?;
-    for name in &names {
-        let path = Path::new(name);
-        if path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
-            return Err(format!("persona pack member {name:?} escapes the root"));
+    fn check_path(p: &Path, what: &str) -> Result<String, String> {
+        let shown = p.display().to_string();
+        let mut top = None;
+        for c in p.components() {
+            match c {
+                Component::Normal(n) => {
+                    top.get_or_insert_with(|| n.to_string_lossy().into_owned());
+                }
+                Component::CurDir => {}
+                _ => return Err(format!("persona pack {what} {shown:?} escapes the root")),
+            }
         }
-        let top = path
-            .components()
-            .find(|c| c.as_os_str() != ".")
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if !ALLOWED.contains(&top.as_str()) {
+        match top {
+            Some(t) if ALLOWED.contains(&t.as_str()) => Ok(shown),
+            _ => Err(format!(
+                "persona pack {what} {shown:?} is outside {ALLOWED:?}"
+            )),
+        }
+    }
+    let mut archive = tar::Archive::new(reader);
+    let mut names = Vec::new();
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("cannot read persona pack: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read persona pack: {e}"))?;
+        let kind = entry.header().entry_type();
+        let path = entry
+            .path()
+            .map_err(|e| format!("persona pack entry has a bad path: {e}"))?
+            .into_owned();
+        if !matches!(
+            kind,
+            EntryType::Regular | EntryType::GNUSparse | EntryType::Directory
+        ) {
             return Err(format!(
-                "persona pack member {name:?} is outside {ALLOWED:?}"
+                "persona pack has a non-file entry ({kind:?} {:?}); only regular files and directories are allowed",
+                path.display().to_string()
             ));
         }
+        if let Some(link) = entry
+            .link_name()
+            .map_err(|e| format!("persona pack entry has a bad link name: {e}"))?
+        {
+            check_path(&link, "link target")?;
+        }
+        names.push(check_path(&path, "member")?);
     }
     if names.is_empty() {
         return Err("persona pack is empty".into());
@@ -551,19 +556,8 @@ fn apply_persona(root: &Path, tar: &Path, user: &str, hostname: &str) -> io::Res
             "user name {user:?} collides with the persona pack placeholder; pass a different --user"
         )));
     }
-    let list = Command::new("tar")
-        .arg("-tvf")
-        .arg(tar)
-        .env_remove(super::ROOT_PASSWORD_ENV)
-        .output()?;
-    if !list.status.success() {
-        return Err(io::Error::other(format!(
-            "cannot read persona pack: {}",
-            String::from_utf8_lossy(&list.stderr).trim()
-        )));
-    }
-    let names =
-        validate_tar_listing(&String::from_utf8_lossy(&list.stdout)).map_err(io::Error::other)?;
+    let names = validate_persona_archive(io::BufReader::new(fs::File::open(tar)?))
+        .map_err(io::Error::other)?;
     if let Some(p) = first_symlink_in_dest(root, &names) {
         return Err(io::Error::other(format!(
             "refusing to extract the persona pack through the symlink {}",
@@ -875,45 +869,121 @@ mod tests {
         assert!(sum(2 << 30) <= sum(3 << 30));
     }
 
-    const GOOD_LISTING: &str = "\
-drwxrwxr-x 0/0               0 2026-11-21 03:49 home/__user__/
--rw------- 0/0            3459 2026-11-18 13:20 home/__user__/.bash_history
--rw-r--r-- 0/0          292292 2026-11-19 03:49 var/log/lastlog
--rw-r--r-- 0/0              12 2026-11-19 03:49 srv/archive/a file with spaces.txt
-";
+    use tar::EntryType;
 
-    #[test]
-    fn tar_listing_validation() {
-        let names = validate_tar_listing(GOOD_LISTING).unwrap();
-        assert_eq!(names.len(), 4);
-        assert_eq!(names[3], "srv/archive/a file with spaces.txt");
-        let e = |l: &str| validate_tar_listing(l).unwrap_err();
-        assert!(e("-rw-r--r-- 0/0 1 2026-11-19 03:49 /etc/passwd\n").contains("escapes"));
-        assert!(e("-rw-r--r-- 0/0 1 2026-11-19 03:49 home/../etc/shadow\n").contains("escapes"));
-        assert!(e("-rw-r--r-- 0/0 1 2026-11-19 03:49 etc/shadow\n").contains("outside"));
-        assert!(e("").contains("empty"));
+    /// Raw tar bytes with full control over type, name and link name
+    /// (`tar::Header::set_path` would refuse `..` and absolute paths).
+    fn tar_bytes(entries: &[(EntryType, &str, Option<&str>, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (kind, name, link, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            if let Some(l) = link {
+                h.as_old_mut().linkname[..l.len()].copy_from_slice(l.as_bytes());
+            }
+            h.set_entry_type(*kind);
+            h.set_mode(0o644);
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            out.extend_from_slice(h.as_bytes());
+            out.extend_from_slice(data);
+            out.resize(out.len().div_ceil(512) * 512, 0);
+        }
+        out.extend_from_slice(&[0u8; 1024]);
+        out
+    }
+
+    type Ent = (EntryType, &'static str, Option<&'static str>, &'static [u8]);
+
+    fn good() -> Vec<Ent> {
+        vec![
+            (EntryType::Directory, "home/__user__/", None, b""),
+            (
+                EntryType::Regular,
+                "home/__user__/.bash_history",
+                None,
+                b"ls\n",
+            ),
+            (
+                EntryType::Regular,
+                "srv/archive/a file with spaces.txt",
+                None,
+                b"x",
+            ),
+        ]
     }
 
     #[test]
-    fn tar_listing_rejects_non_file_entries() {
-        let cases = [
-            // symlink with an absolute target
-            "lrwxrwxrwx 0/0 0 2026-11-19 03:49 var/log/messages -> /etc/shadow",
-            // symlink with a .. target
-            "lrwxrwxrwx 0/0 0 2026-11-19 03:49 home/__user__/x -> ../../etc/passwd",
-            // hardlink
-            "hrw-r--r-- 0/0 0 2026-11-19 03:49 var/log/wtmp link to etc/shadow",
-            // character and block devices, fifo
-            "crw-rw-rw- 0/0 1,3 2026-11-19 03:49 var/log/null",
-            "brw-rw---- 0/0 8,0 2026-11-19 03:49 var/log/sda",
-            "prw-r--r-- 0/0 0 2026-11-19 03:49 var/log/pipe",
+    fn archive_validation_accepts_a_plain_pack() {
+        let names = validate_persona_archive(&tar_bytes(&good())[..]).unwrap();
+        assert_eq!(
+            names,
+            [
+                "home/__user__/",
+                "home/__user__/.bash_history",
+                "srv/archive/a file with spaces.txt"
+            ]
+        );
+        // Names with newlines or odd characters are just names.
+        let mut odd = good();
+        odd.push((EntryType::Regular, "var/log/a\n-rwxr-xr-x\nb", None, b""));
+        assert!(validate_persona_archive(&tar_bytes(&odd)[..]).is_ok());
+        assert!(validate_persona_archive(&tar_bytes(&[])[..]).is_err());
+    }
+
+    #[test]
+    fn archive_validation_rejects_bad_entries() {
+        let bad: [(&str, Ent); 7] = [
+            (
+                "symlink",
+                (
+                    EntryType::Symlink,
+                    "var/log/messages",
+                    Some("/etc/shadow"),
+                    b"",
+                ),
+            ),
+            (
+                "symlink ..",
+                (
+                    EntryType::Symlink,
+                    "home/__user__/x",
+                    Some("../../etc/passwd"),
+                    b"",
+                ),
+            ),
+            (
+                "hardlink",
+                (EntryType::Link, "var/log/wtmp", Some("etc/shadow"), b""),
+            ),
+            ("char device", (EntryType::Char, "var/log/null", None, b"")),
+            ("block device", (EntryType::Block, "var/log/sda", None, b"")),
+            ("fifo", (EntryType::Fifo, "var/log/pipe", None, b"")),
+            ("dotdot path", (EntryType::Regular, "../escape", None, b"x")),
         ];
-        for bad in cases {
-            let listing = format!("{GOOD_LISTING}{bad}\n");
-            let err = validate_tar_listing(&listing).unwrap_err();
-            assert!(err.contains("non-file entry"), "{bad}: {err}");
+        for (what, entry) in bad {
+            let mut v = good();
+            v.push(entry);
+            assert!(
+                validate_persona_archive(&tar_bytes(&v)[..]).is_err(),
+                "{what} was accepted"
+            );
         }
-        assert!(validate_tar_listing(GOOD_LISTING).is_ok());
+        for (what, name) in [
+            ("absolute", "/etc/passwd"),
+            ("nested dotdot", "home/../../etc/shadow"),
+            ("outside roots", "etc/shadow"),
+        ] {
+            let mut v = good();
+            v.push((EntryType::Regular, name, None, b"x"));
+            assert!(
+                validate_persona_archive(&tar_bytes(&v)[..]).is_err(),
+                "{what} was accepted"
+            );
+        }
+        // A bad entry first is rejected just the same.
+        let v = vec![(EntryType::Symlink, "var/x", Some("y"), &b""[..])];
+        assert!(validate_persona_archive(&tar_bytes(&v)[..]).is_err());
     }
 
     #[test]
