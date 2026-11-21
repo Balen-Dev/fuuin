@@ -163,11 +163,21 @@ fn in_vm(argv: &[&str]) -> Result<Output, CheckResult> {
     lima::shell(INSTANCE, argv).map_err(|e| CheckResult::Fail(e.to_string()))
 }
 
+/// First non-empty line of a `--version` output. Firecracker also logs an
+/// "exiting successfully" line after its version, which is noise here.
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
 fn version_result(out: Result<Output, CheckResult>, what: &str) -> CheckResult {
     match out {
         Err(r) => r,
         Ok(o) if o.status.success() => {
-            CheckResult::Pass(String::from_utf8_lossy(&o.stdout).trim().to_string())
+            CheckResult::Pass(first_line(&String::from_utf8_lossy(&o.stdout)))
         }
         Ok(_) => CheckResult::Fail(format!("{what} not found")),
     }
@@ -222,8 +232,7 @@ fn check_dev_kvm() -> CheckResult {
 fn host_version(bin: &str) -> CheckResult {
     match Command::new(bin).arg("--version").output() {
         Ok(o) if o.status.success() => {
-            let text = String::from_utf8_lossy(&o.stdout);
-            CheckResult::Pass(text.lines().next().unwrap_or("").trim().to_string())
+            CheckResult::Pass(first_line(&String::from_utf8_lossy(&o.stdout)))
         }
         _ => CheckResult::Fail(format!("{bin} not found on PATH")),
     }
@@ -310,6 +319,14 @@ mod tests {
                 "fuuin runner in Lima",
             ]
         );
+    }
+
+    #[test]
+    fn first_line_drops_firecracker_exit_log() {
+        let out = "Firecracker v1.18.0\n\n2026-11-21T11:28:56.773080911 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0\n";
+        assert_eq!(first_line(out), "Firecracker v1.18.0");
+        assert_eq!(first_line("\n  Jailer v1.18.0  \n"), "Jailer v1.18.0");
+        assert_eq!(first_line(""), "");
     }
 
     #[test]
