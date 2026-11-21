@@ -1,0 +1,62 @@
+name: Release
+
+# Push a tag like v0.1.0 to publish a GitHub Release with the three binaries.
+# The guest artifacts (kernel, rootfs, persona) are released separately by hand
+# under the guest-v1 tag; see README "Publishing a release".
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # Fail fast if the tag and Cargo.toml disagree, before spending build time.
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Tag matches Cargo.toml version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$tag" != "$crate" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"
+            exit 1
+          fi
+
+  # The full CI pipeline: fmt, clippy, test, then the three release builds.
+  ci:
+    needs: check-version
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: fuuin-*
+          path: artifacts
+      - name: Rename binaries and write SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir dist
+          # Names the Linux installer expects: fuuin-linux-<arch>.
+          install -m 0755 artifacts/fuuin-x86_64-unknown-linux-musl/fuuin  dist/fuuin-linux-x86_64
+          install -m 0755 artifacts/fuuin-aarch64-unknown-linux-musl/fuuin dist/fuuin-linux-aarch64
+          install -m 0755 artifacts/fuuin-aarch64-apple-darwin/fuuin       dist/fuuin-macos-aarch64
+          cd dist
+          sha256sum fuuin-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Fuuin $GITHUB_REF_NAME" \
+            --generate-notes

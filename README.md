@@ -102,6 +102,30 @@ Some samples check whether they are in a sandbox and go dormant. Fuuin makes the
 
 Treat a sample that does nothing as inconclusive, not as clean. A sample you run with `--net` talks to the internet from your connection.
 
+## Publishing a release
+
+There are two kinds of release, and they are published differently.
+
+**Fuuin binaries (`vX.Y.Z`), automated.** Set `version` in `Cargo.toml`, merge to `main`, then push a matching tag:
+
+```sh
+git tag -s v0.1.0 -m "Fuuin v0.1.0"
+git push origin v0.1.0
+```
+
+The `Release` workflow checks that the tag matches `Cargo.toml`, runs the full CI (fmt, clippy, test, builds), and publishes a GitHub Release with `fuuin-linux-x86_64`, `fuuin-linux-aarch64`, `fuuin-macos-aarch64` and their `SHA256SUMS`. `scripts/install-linux.sh --release` downloads from it.
+
+**Guest artifacts (`guest-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. The runner downloads them from the release named by `GUEST_RELEASE_TAG` in `src/sandbox/runner/assets.rs` and uses each one only if its SHA-256 matches the checksum embedded there. To publish:
+
+```sh
+(cd guest/out && shasum -a 256 -c SHA256SUMS)   # must match the checksums in assets.rs
+gh release create guest-v1 guest/out/vmlinux-aarch64 guest/out/rootfs-aarch64.ext4 \
+  guest/out/persona-aarch64.tar guest/out/SHA256SUMS \
+  --target main --title "Guest artifacts v1" --notes "Guest kernel, rootfs and persona pack for aarch64." --latest=false
+```
+
+A rebuilt guest changes its checksums, so it ships as a new tag (`guest-v2`) together with a Fuuin release whose `assets.rs` carries the new tag and checksums. Never replace files in an existing guest release: binaries already in use would reject them.
+
 ## License
 
 Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option, as stated in `Cargo.toml`.
