@@ -243,10 +243,26 @@ const FILLER_RESERVE_BYTES: u64 = 256 << 20;
 /// space minus a reserve. A small or full disk gets a smaller (or empty)
 /// plan, not an error. Sizes are whole MiB.
 pub fn filler_plan(fs_total_bytes: u64, fs_free_bytes: u64) -> Vec<Filler> {
+    filler_plan_capped(fs_total_bytes, fs_free_bytes, u64::MAX)
+}
+
+/// Extra free space the RAM-backed session tmpfs must keep after the filler,
+/// for the sample disk and the guest's runtime.
+const SESSION_RESERVE_BYTES: u64 = 512 << 20;
+
+/// Like [`filler_plan`], also capped by the session tmpfs's current free
+/// space minus [`SESSION_RESERVE_BYTES`]: the guest disk image lives in that
+/// tmpfs, so `fallocate` into it consumes real RAM.
+pub fn filler_plan_capped(
+    fs_total_bytes: u64,
+    fs_free_bytes: u64,
+    session_free_bytes: u64,
+) -> Vec<Filler> {
     const MIB: u64 = 1 << 20;
     let target = FILLER_MAX_BYTES
         .min(fs_total_bytes / 2)
-        .min(fs_free_bytes.saturating_sub(FILLER_RESERVE_BYTES));
+        .min(fs_free_bytes.saturating_sub(FILLER_RESERVE_BYTES))
+        .min(session_free_bytes.saturating_sub(SESSION_RESERVE_BYTES));
     let parts: [(&str, u64, u32); 4] = [
         ("var/backups/site-weekly.tar.gz", 35, 41),
         ("var/backups/db-dump.sql.gz", 25, 12),
@@ -574,6 +590,7 @@ fn apply_persona(
     expected_sha256: &str,
     user: &str,
     hostname: &str,
+    session_dir: &Path,
 ) -> io::Result<()> {
     if user == PERSONA_USER_DIR {
         return Err(io::Error::other(format!(
@@ -617,7 +634,15 @@ fn apply_persona(
             return Ok(());
         }
     };
-    let plan = filler_plan(total, free);
+    // The image sits in the RAM-backed session tmpfs; cap by its real free space.
+    let session_free = match fs_space(session_dir) {
+        Ok((_, f)) => f,
+        Err(e) => {
+            note(format!("persona disk filler skipped: {e}"));
+            return Ok(());
+        }
+    };
+    let plan = filler_plan_capped(total, free, session_free);
     if plan.is_empty() {
         note("persona disk filler skipped: not enough free space on the guest disk");
     }
@@ -723,7 +748,14 @@ pub fn prepare_rootfs(
             .and_then(|m| m.persona.as_ref())
             .map(|p| p.sha256)
             .ok_or_else(|| io::Error::other("no persona pack is pinned for this architecture"))?;
-        apply_persona(&root, tar, expected, user, hostname)?;
+        apply_persona(
+            &root,
+            tar,
+            expected,
+            user,
+            hostname,
+            img.parent().unwrap_or(Path::new("/")),
+        )?;
     }
 
     let etc = root.join("etc");
@@ -1078,13 +1110,30 @@ mod tests {
     }
 
     #[test]
+    fn filler_capped_by_session_tmpfs_free_space() {
+        let sum = |session_free: u64| {
+            filler_plan_capped(16 << 30, 15 << 30, session_free)
+                .iter()
+                .map(|f| f.bytes)
+                .sum::<u64>()
+        };
+        for sf in [0, 512 << 20, 1 << 30, 2 << 30, 3 << 30, 100 << 30] {
+            let s = sum(sf);
+            assert!(s <= sf.saturating_sub(SESSION_RESERVE_BYTES), "{sf}: {s}");
+        }
+        assert_eq!(sum(SESSION_RESERVE_BYTES), 0);
+        assert!(sum(2 << 30) > 0);
+    }
+
+    #[test]
     fn pack_with_wrong_sha256_is_not_extracted() {
         let d = std::env::temp_dir().join(format!("fuuin-sha-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("root")).unwrap();
         let pack = d.join("p.tar");
         fs::write(&pack, tar_bytes(&good())).unwrap();
-        let err = apply_persona(&d.join("root"), &pack, &"0".repeat(64), "bob", "h").unwrap_err();
+        let err =
+            apply_persona(&d.join("root"), &pack, &"0".repeat(64), "bob", "h", &d).unwrap_err();
         assert!(
             err.to_string().contains("changed before extraction"),
             "{err}"

@@ -158,17 +158,30 @@ fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io:
     Ok(final_path)
 }
 
-/// Default cache directory: `/var/cache/fuuin` as root, else the user cache.
+/// Default cache directory. Root uses `$XDG_CACHE_HOME/fuuin` when that is an
+/// absolute path, else `/var/cache/fuuin`; others use the user cache.
 pub fn default_cache_dir() -> PathBuf {
     // SAFETY: geteuid has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } == 0 {
-        return PathBuf::from("/var/cache/fuuin");
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let xdg = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    cache_dir_for(is_root, xdg.as_deref(), home.as_deref())
+}
+
+fn cache_dir_for(is_root: bool, xdg: Option<&str>, home: Option<&str>) -> PathBuf {
+    let xdg = xdg.filter(|v| !v.is_empty());
+    if is_root {
+        return match xdg.filter(|v| Path::new(v).is_absolute()) {
+            Some(x) => PathBuf::from(x).join("fuuin"),
+            None => PathBuf::from("/var/cache/fuuin"),
+        };
     }
-    if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+    if let Some(x) = xdg {
         return PathBuf::from(x).join("fuuin");
     }
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".cache").join("fuuin")
+    PathBuf::from(home.unwrap_or_default())
+        .join(".cache")
+        .join("fuuin")
 }
 
 /// Downloads from the private GitHub release via the authenticated `gh` CLI.
@@ -226,6 +239,32 @@ pub fn downloader_from_env() -> Box<dyn Downloader> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_dir_root_and_user_resolution() {
+        use super::cache_dir_for;
+        use std::path::PathBuf;
+        assert_eq!(
+            cache_dir_for(true, Some("/srv/c"), Some("/root")),
+            PathBuf::from("/srv/c/fuuin")
+        );
+        assert_eq!(
+            cache_dir_for(true, None, Some("/root")),
+            PathBuf::from("/var/cache/fuuin")
+        );
+        assert_eq!(
+            cache_dir_for(true, Some("rel"), None),
+            PathBuf::from("/var/cache/fuuin")
+        );
+        assert_eq!(
+            cache_dir_for(false, Some("/x"), Some("/home/u")),
+            PathBuf::from("/x/fuuin")
+        );
+        assert_eq!(
+            cache_dir_for(false, None, Some("/home/u")),
+            PathBuf::from("/home/u/.cache/fuuin")
+        );
+    }
+
     use super::*;
     use crate::hash::sha256_file;
     use sha2::{Digest, Sha256};
