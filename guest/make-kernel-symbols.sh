@@ -8,11 +8,12 @@
 # release named by GUEST_RELEASE_TAG, or from FUUIN_ASSET_DIR when set (a
 # directory inside the VM holding the artifacts), which is passed through.
 #
-# Prints the sha256 and size to paste into guest/PINNED.md and
-# src/sandbox/runner/assets.rs. The map ships in the release named by
-# SYMBOLS_RELEASE_TAG. The runner's parser needs only the `Kernel code` and
-# `Kernel data` iomem lines plus `_stext` in kallsyms (see
-# src/sandbox/runner/evidence/memory/symbols.rs).
+# Writes guest/kernel-symbols-aarch64.txt, which is committed and compiled
+# into the binary (EMBEDDED in src/sandbox/runner/evidence/memory/symbols.rs),
+# and prints the sha256 and size to paste into guest/PINNED.md and
+# EMBEDDED_SHA256 there; a unit test checks the file against that pin.
+# The runner's parser needs only the `Kernel code` and `Kernel data` iomem
+# lines plus `_stext` in kallsyms.
 set -euo pipefail
 
 INSTANCE="${FUUIN_LIMA_INSTANCE:-fuuin}"
@@ -20,9 +21,7 @@ NAME="kernel-symbols-aarch64.txt"
 VM_OUT="/tmp/$NAME"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-OUT="$HERE/out"
-DEST="$OUT/$NAME"
-mkdir -p "$OUT"
+DEST="$HERE/$NAME"
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
@@ -64,7 +63,6 @@ SIZE="$(wc -c < "$DEST" | tr -d ' ')"
 echo "make-kernel-symbols: wrote $DEST"
 echo "sha256: $SHA"
 echo "size:   $SIZE bytes"
-echo "Paste the sha256 into src/sandbox/runner/assets.rs (symbols, replacing SYMBOLS_SHA256_PENDING)"
-echo "and the sha256 and size into guest/PINNED.md (Kernel symbol map)."
-echo "Publish it in the release named by SYMBOLS_RELEASE_TAG (guest-v2); the kernel,"
-echo "rootfs and persona pack stay in GUEST_RELEASE_TAG (guest-v1)."
+echo "Paste the sha256 into EMBEDDED_SHA256 (src/sandbox/runner/evidence/memory/symbols.rs)"
+echo "and the sha256 and size into guest/PINNED.md (Kernel symbol map), then rebuild:"
+echo "the map is compiled into the binary (scripts/install-macos.sh rebuilds the VM's)."

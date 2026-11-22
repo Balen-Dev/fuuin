@@ -599,12 +599,6 @@ fn session_main(
         .and_then(|e| e.owner);
     let dl = assets::downloader_from_env(cache_owner);
     let legacy = Path::new(assets::SYSTEM_CACHE_DIR);
-    // The kernel symbol map is fetched for a memory check once it is pinned;
-    // best effort: a failure is a note and the check runs without it.
-    let need_symbols = assets::symbols_wanted(
-        opts.memory_check,
-        assets::manifest_for(std::env::consts::ARCH).and_then(|m| m.symbols.as_ref()),
-    );
     let assets = step(
         "Preparing guest image",
         "Check network access to the release, or set FUUIN_ASSET_DIR.",
@@ -612,7 +606,6 @@ fn session_main(
             assets::ensure_assets(
                 std::env::consts::ARCH,
                 opts.lived_in,
-                need_symbols,
                 &cache_dir,
                 Some(legacy).filter(|l| *l != cache_dir),
                 cache_owner,
@@ -722,7 +715,7 @@ fn session_main(
         }
     };
 
-    let mut notes: Vec<String> = assets.symbols_note.iter().cloned().collect();
+    let mut notes: Vec<String> = Vec::new();
     let result = boot_and_attach(
         &opts,
         &mut sess,
@@ -1030,9 +1023,9 @@ fn boot_and_attach(
     // hold `&mut fc` meanwhile.
     let fc_api = fc.api();
     let mut memory = match (snap, evidence) {
-        (Some((dir, cap, image)), Some(_)) => Some(start_memory_check(
-            opts, assets, image, &work, &fc_api, dir, cap, notes,
-        )),
+        (Some((dir, cap, image)), Some(_)) => {
+            Some(start_memory_check(opts, image, &fc_api, dir, cap, notes))
+        }
         _ => None,
     };
     // The login, interval and shutdown checkpoints run from the console
@@ -1209,52 +1202,34 @@ fn memory_skipped(
 /// Note recorded when the memory check runs without a kernel symbol map.
 const NO_SYMBOLS_NOTE: &str = "kernel symbol map unavailable: findings carry addresses only";
 
-/// The console form of [`NO_SYMBOLS_NOTE`]: with the fetch or verify
-/// failure (`Assets::symbols_note` without its
-/// [`assets::SYMBOLS_FETCH_FAILED`] prefix, sanitized) when there was one;
-/// the plain note when no map was wanted or pinned.
-fn no_symbols_console_note(reason: Option<&str>) -> String {
-    match reason {
-        Some(r) => format!(
-            "kernel symbol map unavailable ({}): findings carry addresses only",
-            crate::ui::report::sanitize(r.strip_prefix(assets::SYMBOLS_FETCH_FAILED).unwrap_or(r))
-        ),
-        None => NO_SYMBOLS_NOTE.to_string(),
-    }
+/// The console form of [`NO_SYMBOLS_NOTE`], with the parse error sanitized.
+fn no_symbols_console_note(err: &str) -> String {
+    format!(
+        "kernel symbol map unavailable ({}): findings carry addresses only",
+        crate::ui::report::sanitize(err)
+    )
 }
 
-/// Builds the checkpointer from the kernel Image bytes and the symbol map,
-/// if the cache has a pinned one that verifies; a missing map is a note.
-#[allow(clippy::too_many_arguments)]
+/// Builds the checkpointer from the kernel Image bytes and the embedded
+/// symbol map. A map that does not parse (not expected: a unit test pins
+/// the embedded text) is a note, and the check runs without it.
 fn start_memory_check<'a>(
     opts: &RunOpts,
-    assets: &assets::Assets,
     image: Vec<u8>,
-    work: &Path,
     api: &'a firecracker::FcApi,
     snap_dir: PathBuf,
     cap_mib: u64,
     notes: &mut Vec<String>,
 ) -> evidence::memory::checkpoint::Checkpointer<'a> {
     use evidence::memory::{checkpoint::Checkpointer, symbols};
-    let map = match (&assets.symbols, assets.symbols_sha256) {
-        (Some(src), Some(sha256)) => {
-            let dst = work.join("kernel-symbols.txt");
-            let loaded = assets::copy_out(src, &dst, assets.owner)
-                .and_then(|()| assets::verify_file(&dst, sha256))
-                .and_then(|()| symbols::load(&dst));
-            let name = src.file_name().map(|n| n.to_string_lossy().into_owned());
-            loaded
-                .ok()
-                .map(|m| (m, format!("{} sha256={sha256}", name.unwrap_or_default())))
+    let (map, label) = match symbols::embedded() {
+        Ok(m) => (Some(m), Some(symbols::embedded_label())),
+        Err(e) => {
+            note(no_symbols_console_note(&e));
+            notes.push(NO_SYMBOLS_NOTE.to_string());
+            (None, None)
         }
-        _ => None,
     };
-    if map.is_none() {
-        note(no_symbols_console_note(assets.symbols_note.as_deref()));
-        notes.push(NO_SYMBOLS_NOTE.to_string());
-    }
-    let (map, label) = map.map_or((None, None), |(m, l)| (Some(m), Some(l)));
     let mut cp = Checkpointer::new(
         api,
         snap_dir,
@@ -1470,20 +1445,11 @@ mod tests {
 
     #[test]
     fn no_symbols_console_note_carries_the_sanitized_reason() {
-        assert_eq!(no_symbols_console_note(None), NO_SYMBOLS_NOTE);
         assert_eq!(
-            no_symbols_console_note(Some(
-                "kernel symbol map could not be fetched: download failed"
-            )),
-            "kernel symbol map unavailable (download failed): findings carry addresses only"
+            no_symbols_console_note("bad map"),
+            "kernel symbol map unavailable (bad map): findings carry addresses only"
         );
-        // The prefix assets.rs actually writes is the one removed.
-        let stored = format!("{}checksum mismatch", assets::SYMBOLS_FETCH_FAILED);
-        assert_eq!(
-            no_symbols_console_note(Some(&stored)),
-            "kernel symbol map unavailable (checksum mismatch): findings carry addresses only"
-        );
-        let n = no_symbols_console_note(Some("bad\x1b[2J\u{202E}name"));
+        let n = no_symbols_console_note("bad\x1b[2J\u{202E}name");
         assert_eq!(
             n,
             "kernel symbol map unavailable (bad\u{FFFD}[2J\u{FFFD}name): findings carry addresses only"

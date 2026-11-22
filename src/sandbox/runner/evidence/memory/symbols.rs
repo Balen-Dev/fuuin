@@ -16,12 +16,9 @@
 
 use super::sparse::GPA_BASE;
 use serde::Serialize;
-use std::io::{self, Read};
-use std::path::Path;
 
 const MAX_LINES: usize = 2_000_000;
 const MAX_LINE_BYTES: usize = 512;
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Kernel regions must lie inside guest RAM's possible span from
 /// [`GPA_BASE`] and be at most 1 GiB each.
 const MAX_GPA_SPAN: u64 = 64 << 30;
@@ -286,18 +283,29 @@ fn split_code(kcode: Range, voff: u64, a: &Anchors) -> Result<(Range, Option<Ran
     Ok((kcode, None))
 }
 
-pub fn load(path: &Path) -> io::Result<KernelMap> {
-    let f = std::fs::File::open(path)?;
-    if f.metadata()?.len() > MAX_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "kernel map is larger than 64 MiB",
-        ));
-    }
-    let mut buf = Vec::new();
-    f.take(MAX_FILE_BYTES).read_to_end(&mut buf)?;
-    KernelMap::parse(&String::from_utf8_lossy(&buf))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+/// File name of the pinned kernel map, as `memory.json` records it.
+pub const EMBEDDED_NAME: &str = "kernel-symbols-aarch64.txt";
+
+/// SHA-256 of the embedded map, pinned next to the kernel in
+/// `guest/PINNED.md`; a unit test checks the embedded text against it.
+pub const EMBEDDED_SHA256: &str =
+    "3957ab1c9ada5a37550407f861de3319f27e11eda91b44b091523cf8daa8079f";
+
+/// The kernel map of the pinned aarch64 guest, compiled into the binary
+/// (`guest/kernel-symbols-aarch64.txt`, produced by
+/// `guest/make-kernel-symbols.sh`). Every build carries the map, so a
+/// memory check never runs without it.
+pub const EMBEDDED: &str = include_str!("../../../../../guest/kernel-symbols-aarch64.txt");
+
+/// Parses the embedded map. It is pinned text, but it still goes through
+/// the bounded parser.
+pub fn embedded() -> Result<KernelMap, String> {
+    KernelMap::parse(EMBEDDED)
+}
+
+/// `memory.json`'s `symbols` value for the embedded map.
+pub fn embedded_label() -> String {
+    format!("{EMBEDDED_NAME} sha256={EMBEDDED_SHA256}")
 }
 
 #[cfg(test)]
@@ -512,5 +520,34 @@ ffff800009c90000 D _sdata\n";
         let _ = m.nearest_symbol(u64::MAX);
         let _ = m.describe(u64::MAX);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn embedded_map_matches_its_pin_and_parses() {
+        use sha2::{Digest, Sha256};
+        let sha = format!("{:x}", Sha256::digest(EMBEDDED.as_bytes()));
+        assert_eq!(
+            sha, EMBEDDED_SHA256,
+            "guest/kernel-symbols-aarch64.txt changed: re-pin"
+        );
+        assert_eq!(
+            embedded_label(),
+            format!("kernel-symbols-aarch64.txt sha256={EMBEDDED_SHA256}")
+        );
+        let m = embedded().unwrap();
+        // The arm64 guest: `_stext` at the start of `Kernel code`, `_etext`
+        // splitting code from rodata (no `__end_rodata` in its kallsyms).
+        let (lo, hi) = m.kernel_bounds();
+        assert_eq!(lo, 0x8021_0000);
+        assert!(hi > lo);
+        assert_eq!(m.region(0x8021_0000), Region::Code);
+        // `_stext` shares its address with `efi_header_end`; either name, offset 0.
+        let (name, off) = m.nearest_symbol(0xffff_8000_0801_0000).unwrap();
+        assert!(name == "_stext" || name == "efi_header_end", "{name}");
+        assert_eq!(off, 0);
+        assert_eq!(m.virt_to_phys(0xffff_8000_0801_0000), Some(0x8021_0000));
+        let etext = m.virt_to_phys(0xffff_8000_08b0_0000).unwrap();
+        assert_eq!(m.region(etext - 4), Region::Code);
+        assert_eq!(m.region(etext), Region::Rodata);
     }
 }

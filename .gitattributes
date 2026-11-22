@@ -1,0 +1,2 @@
+# The embedded kernel map is checksum-pinned: never apply an end-of-line filter.
+guest/kernel-symbols-aarch64.txt -text

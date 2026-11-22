@@ -147,14 +147,14 @@ unknown, with a note.
 
 ### Regions and symbols
 
-- A **kernel symbol map** for the pinned guest kernel is a new guest
-  artifact (`kernel-symbols-aarch64.txt`, pinned and checksummed like the
-  kernel, published in its own `guest-v2` release while the kernel, rootfs
-  and persona pack stay in `guest-v1`; fetched best effort when the check
-  is on and the map is pinned), produced once at kernel pin
+- A **kernel symbol map** for the pinned guest kernel
+  (`guest/kernel-symbols-aarch64.txt`, committed and compiled into the
+  binary with `include_str!`, its SHA-256 pinned in `symbols.rs` and
+  checked by a unit test; amended 2026-11-22 from a downloaded `guest-v2`
+  artifact, so that no session ever runs without it), produced once at kernel pin
   time by a hidden runner command that boots the guest clean in the Lima
   VM and reads `/proc/iomem` and `/proc/kallsyms` as root into a scratch
-  block device, since the kernel has no address randomization. Without the map (an older release), findings carry only
+  block device, since the kernel has no address randomization. Should the embedded map fail to parse (not expected), findings carry only
   physical offsets and the region names below are unavailable; `memory.json`
   says so.
 - Region bounds come from the map's `/proc/iomem` lines (physical ranges),
@@ -322,5 +322,5 @@ checkpoint only.
   header); the VM's page size; whether the symbol map lists data symbols
   (`CONFIG_KALLSYMS_ALL` was not set in the CI config, so data-region
   attribution may be coarser); ownership of the snapshot directory for the
-  jail user; and how the symbol map joins the compiled-in artifact manifest
-  and the release tag in `assets.rs` (it may need a `guest-v2` release).
+  jail user; and how the symbol map is embedded (resolved: `include_str!`
+  of the committed file, no release artifact).

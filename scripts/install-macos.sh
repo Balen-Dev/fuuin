@@ -45,7 +45,9 @@ fi
 echo "Copying source into the VM..."
 limactl shell "$INSTANCE" -- rm -rf fuuin-src
 limactl shell "$INSTANCE" -- mkdir -p fuuin-src
-(cd "$ROOT" && limactl copy -r Cargo.toml Cargo.lock src "$INSTANCE:fuuin-src/")
+(cd "$ROOT" && limactl copy -r Cargo.toml Cargo.lock src guest/kernel-symbols-aarch64.txt "$INSTANCE:fuuin-src/")
+# include_str! wants it under guest/; limactl copy lands it in fuuin-src/
+limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && mkdir -p guest && mv kernel-symbols-aarch64.txt guest/'
 echo "Building the runner inside the VM..."
 limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && CARGO_TARGET_DIR=$HOME/fuuin-target cargo build --release'
 limactl shell "$INSTANCE" -- sudo install -m 0755 fuuin-target/release/fuuin /usr/local/bin/fuuin

@@ -183,7 +183,7 @@ This installs the packages above if any of their tools are missing, pinned Firec
 
 **Architecture note.** The guest artifacts are published for **aarch64 only** at present. On an x86-64 Linux host the installer works and hash mode works, but `--sandbox` stops with a clear message that x86-64 guest artifacts are not available yet.
 
-**Downloads.** The prebuilt binary (`--release`) and the guest artifacts are fetched over public HTTPS with `curl`, so no GitHub login is needed, but the repository must be public. For an offline or private setup, set `FUUIN_ASSET_DIR` to a directory holding the kernel, rootfs and persona files (and `kernel-symbols-aarch64.txt` for the memory check; without it the check runs without a symbol map). On macOS the runner runs inside the Lima VM, so the path must name a directory inside the VM; the front forwards the variable set on the Mac, and accepts only an absolute path of letters, digits, `.`, `_`, `/` and `-`.
+**Downloads.** The prebuilt binary (`--release`) and the guest artifacts are fetched over public HTTPS with `curl`, so no GitHub login is needed, but the repository must be public. For an offline or private setup, set `FUUIN_ASSET_DIR` to a directory holding the kernel, rootfs and persona files (the kernel symbol map for the memory check is compiled into the binary and is never downloaded). On macOS the runner runs inside the Lima VM, so the path must name a directory inside the VM; the front forwards the variable set on the Mac, and accepts only an absolute path of letters, digits, `.`, `_`, `/` and `-`.
 
 **Status of the native Linux path.** It is implemented and its platform selection, argument building, staging and password handoff are unit-tested, but it has not yet been run end to end on a Linux/KVM host. The macOS path has been exercised against a live Lima VM.
 
@@ -214,7 +214,7 @@ git push origin v0.1.0
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the full CI (fmt, clippy, test, builds), and publishes a GitHub Release with `fuuin-linux-x86_64`, `fuuin-linux-aarch64`, `fuuin-macos-aarch64` and their `SHA256SUMS`. `scripts/install-linux.sh --release` downloads from it.
 
-**Guest artifacts (`guest-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. The runner downloads them from the release named by `GUEST_RELEASE_TAG` in `src/sandbox/runner/assets.rs` (`guest-v1`) and uses each one only if its SHA-256 matches the checksum embedded there. The kernel symbol map for the memory check ships separately in `guest-v2` (`SYMBOLS_RELEASE_TAG`), produced by `guest/make-kernel-symbols.sh`; the other three are unchanged and stay in `guest-v1`. To publish:
+**Guest artifacts (`guest-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. The runner downloads them from the release named by `GUEST_RELEASE_TAG` in `src/sandbox/runner/assets.rs` (`guest-v1`) and uses each one only if its SHA-256 matches the checksum embedded there. The kernel symbol map for the memory check is not a release artifact: `guest/make-kernel-symbols.sh` writes it to `guest/kernel-symbols-aarch64.txt`, which is committed and compiled into every build (`EMBEDDED` in `src/sandbox/runner/evidence/memory/symbols.rs`, checked against its pinned checksum by a unit test). A new kernel needs a new map. To publish the three downloaded artifacts:
 
 ```sh
 (cd guest/out && shasum -a 256 -c SHA256SUMS)   # must match the checksums in assets.rs

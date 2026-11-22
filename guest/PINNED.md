@@ -47,8 +47,8 @@ object was downloaded (2026-11-21); there is no upstream signature check.
 
 - `kernel-symbols-aarch64.txt`: text artifact with the guest kernel's `/proc/iomem` ranges (`# iomem` section) and `/proc/kallsyms` symbols (`# kallsyms` section), used by the memory check to name regions and symbols.
 - Source: produced by `fuuin __kernel-symbols <out>` from the pinned kernel and rootfs above. It boots the guest once (no network, no evidence), becomes root on the console, writes both files into a 64 MiB scratch drive (`/dev/vdc`) ended by a NUL, powers off, and validates the dump with the runner's own kernel-map parser before writing it.
-- How produced: `bash guest/make-kernel-symbols.sh` on the Mac (runs the command inside the Lima VM `fuuin` and copies the result to `guest/out/kernel-symbols-aarch64.txt`).
-- sha256: `3957ab1c9ada5a37550407f861de3319f27e11eda91b44b091523cf8daa8079f`
+- How produced: `bash guest/make-kernel-symbols.sh` on the Mac (runs the command inside the Lima VM `fuuin` and copies the result to `guest/kernel-symbols-aarch64.txt`, which is committed). Then rebuild: the map is compiled into the binary.
+- sha256: `3957ab1c9ada5a37550407f861de3319f27e11eda91b44b091523cf8daa8079f` (`EMBEDDED_SHA256` in `src/sandbox/runner/evidence/memory/symbols.rs`; a unit test checks the committed file against it)
 - Size: 1677348 bytes
-- Release: ships in `guest-v2` on its own (`SYMBOLS_RELEASE_TAG = "guest-v2"`). The kernel, rootfs and persona pack above are unchanged and stay in `guest-v1` (`GUEST_RELEASE_TAG = "guest-v1"`).
+- Release: none. The map is embedded in every build (`include_str!`), never downloaded. The kernel, rootfs and persona pack above stay in `guest-v1` (`GUEST_RELEASE_TAG = "guest-v1"`).
 - Format note: only the `Kernel code` and `Kernel data` iomem lines are required. The arm64 guest kernel registers no `Kernel rodata` or `Kernel bss` lines (its `Kernel code` runs from `_stext` through `.rodata`, its `Kernel data` from `_sdata` through `.bss`), so the parser locates `.rodata` from the `__start_rodata`/`__end_rodata` symbols (else `_etext`), and anchors virtual addresses on `_stext`.

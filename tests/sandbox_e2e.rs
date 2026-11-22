@@ -16,15 +16,12 @@
 //! on macOS the guest images never leave the VM). Run:
 //!   cargo test --test sandbox_e2e -- --ignored --nocapture
 //!
-//! The memory-check runs need the kernel symbol map, `kernel-symbols-aarch64.txt`
-//! (release `guest-v2`), for a real verdict. If that release is not published
-//! yet, put the four artifacts (kernel, rootfs, symbol map and their checksums
-//! as the release names them) in a directory inside the VM and run with its
-//! path in the environment, which the front passes on to the runner:
+//! The kernel symbol map is compiled into the binary, so the memory-check
+//! runs always get a real verdict; `memory.json` names the map in `symbols`.
+//! For an offline VM, put the three downloaded artifacts (kernel, rootfs,
+//! persona pack) in a directory inside the VM and run with its path in the
+//! environment, which the front passes on to the runner:
 //!   FUUIN_ASSET_DIR=/path/in/the/vm cargo test --test sandbox_e2e -- --ignored --nocapture
-//! The tests pass without a symbol map too: `memory.json` then has
-//! `symbols: null` and the check line says `no symbol map`; only the
-//! `kernel_modified == false` assertion is skipped.
 //!
 //! The front runs under a pseudo-terminal (`forkpty`) so the session sees a
 //! real TTY end to end: front, `limactl shell`, ssh, sudo, runner, bridge.
@@ -400,10 +397,13 @@ fn assert_memory_json(session: &Path) -> Vec<Value> {
         last["skipped"].is_null(),
         "final checkpoint skipped: {last}"
     );
-    if !mem["symbols"].is_null() {
-        // A symbol map classifies the findings: a clean session is clean.
-        assert_eq!(last["kernel_modified"], false, "kernel_modified: {last}");
-    }
+    // The embedded symbol map classifies the findings: a clean session is clean.
+    let symbols = mem["symbols"].as_str().expect("memory.json symbols");
+    assert!(
+        symbols.starts_with("kernel-symbols-aarch64.txt sha256="),
+        "symbols: {symbols}"
+    );
+    assert_eq!(last["kernel_modified"], false, "kernel_modified: {last}");
     cps
 }
 
