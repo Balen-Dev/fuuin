@@ -1,9 +1,10 @@
 //! Signs: rules over a session's evidence, each fired, clear, noted or not
 //! checked, in a fixed order so the page can show what was checked.
 
-use crate::report::folder::Folder;
+use crate::report::folder::{CoverageStatus, Folder};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 mod disk;
@@ -99,6 +100,10 @@ pub struct Sign {
 }
 
 const HOST: &str = "host-observed";
+/// How a coverage note for a file over the size cap starts.
+pub const TOO_LARGE: &str = "too large";
+/// Why the kernel signs did not run when only the login checkpoint exists.
+const LOGIN_ONLY: &str = "only the login baseline was taken; nothing was compared";
 
 const ROOTKIT: Attack = Attack {
     id: "T1014",
@@ -211,6 +216,25 @@ pub fn signs(f: &Folder) -> Vec<Sign> {
     rules.iter().map(|rule| rule(f)).collect()
 }
 
+/// The size in a coverage note `too large (N bytes)`, when `file` was not
+/// read because it is over the cap.
+fn too_large(f: &Folder, file: &str) -> Option<String> {
+    let note = f
+        .coverage
+        .iter()
+        .find(|c| c.file == file && c.status == CoverageStatus::Unreadable)?
+        .note
+        .as_deref()?;
+    let rest = note.strip_prefix(TOO_LARGE)?;
+    Some(
+        rest.trim_start()
+            .strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or("size unknown")
+            .to_string(),
+    )
+}
+
 /// Why an optional file's rules did not run: its coverage note.
 fn not_read(f: &Folder, file: &str) -> String {
     f.coverage
@@ -239,18 +263,43 @@ fn some_of(items: &[&str]) -> String {
 
 // ---- memory ----
 
-/// The last checkpoint that was not skipped, or why there is none.
-fn last_checkpoint(f: &Folder) -> Result<&Value, String> {
+/// The index in `memory.json.checkpoints` of the last checkpoint that was
+/// not skipped; `None` when the whole check or every checkpoint was
+/// skipped.
+pub fn last_checkpoint_index(mem: &Value) -> Option<usize> {
+    if mem["skipped"].is_string() {
+        return None;
+    }
+    mem["checkpoints"]
+        .as_array()?
+        .iter()
+        .rposition(|c| c["skipped"].is_null())
+}
+
+/// `memory.json`, or why the memory signs cannot read it: missing,
+/// unreadable or skipped as a whole.
+fn memory(f: &Folder) -> Result<&Value, String> {
     let Some(mem) = &f.memory else {
         return Err(not_read(f, "memory.json"));
     };
     if let Some(why) = mem["skipped"].as_str() {
         return Err(why.to_string());
     }
-    mem["checkpoints"]
-        .as_array()
-        .and_then(|cs| cs.iter().rev().find(|c| c["skipped"].is_null()))
-        .ok_or_else(|| "no checkpoint completed".to_string())
+    Ok(mem)
+}
+
+/// The last checkpoint that compared kernel memory against the login
+/// baseline, or why there is none: the login checkpoint alone compares
+/// nothing.
+fn compared_checkpoint(f: &Folder) -> Result<&Value, String> {
+    let mem = memory(f)?;
+    let cp = last_checkpoint_index(mem)
+        .map(|i| &mem["checkpoints"][i])
+        .ok_or_else(|| "no checkpoint completed".to_string())?;
+    if cp["trigger"] == "login" {
+        return Err(LOGIN_ONLY.to_string());
+    }
+    Ok(cp)
 }
 
 fn memory_sign(
@@ -280,7 +329,7 @@ fn kernel_modified(f: &Folder) -> Sign {
         s.floor = (status == Status::Fired).then_some(Band::Critical);
         s
     };
-    let cp = match last_checkpoint(f) {
+    let cp = match compared_checkpoint(f) {
         Err(why) => return sign(Status::NotChecked).note(Some(why)),
         Ok(cp) => cp,
     };
@@ -312,7 +361,7 @@ fn kernel_modified(f: &Folder) -> Sign {
 
 fn kernel_self_patch(f: &Folder) -> Sign {
     let (id, title) = ("kernel_self_patch", "Kernel self-patches only");
-    let cp = match last_checkpoint(f) {
+    let cp = match compared_checkpoint(f) {
         Err(why) => {
             return memory_sign(id, title, Status::NotChecked, &["memory.json"]).note(Some(why));
         }
@@ -340,10 +389,13 @@ fn final_check_missed(f: &Folder) -> Sign {
             .attack(vec![SHUTDOWN])
             .size(Size::Medium)
     };
-    if let Err(why) = last_checkpoint(f) {
-        return sign(Status::NotChecked).note(Some(why));
-    }
-    let final_check = f.memory.as_ref().and_then(|m| m["final_check"].as_str());
+    // Gated on the record alone: a missed final check is evidence however
+    // many checkpoints completed.
+    let mem = match memory(f) {
+        Err(why) => return sign(Status::NotChecked).note(Some(why)),
+        Ok(mem) => mem,
+    };
+    let final_check = mem["final_check"].as_str();
     let missed = final_check.filter(|s| s.starts_with("missed"));
     match (missed, &f.meta.end) {
         (Some(why), Some(end)) if end.unexpected => sign(Status::Fired).detail(why),
@@ -395,6 +447,27 @@ fn unexpected_end(f: &Folder) -> Sign {
 
 // ---- network ----
 
+/// Distinct strings in the order first seen.
+#[derive(Default)]
+struct Distinct<'a> {
+    items: Vec<&'a str>,
+    seen: HashSet<&'a str>,
+}
+
+impl<'a> Distinct<'a> {
+    fn add(&mut self, s: &'a str) {
+        if self.seen.insert(s) {
+            self.items.push(s);
+        }
+    }
+}
+
+/// The detail of a network sign whose file was too large to read: so much
+/// recorded traffic is itself network activity.
+fn too_large_detail(file: &str, size: &str) -> String {
+    format!("{file} is too large to read in full ({size}); treated as network activity")
+}
+
 fn outbound_attempts(f: &Folder) -> Sign {
     let sign = |status| {
         Sign::new(
@@ -410,26 +483,28 @@ fn outbound_attempts(f: &Folder) -> Sign {
         }])
     };
     let Some(conns) = &f.connections else {
+        if let Some(size) = too_large(f, "connections.json") {
+            return sign(Status::Fired)
+                .size(Size::Medium)
+                .detail(too_large_detail("connections.json", &size));
+        }
         return sign(Status::NotChecked)
             .size(Size::Medium)
             .note(Some(not_read(f, "connections.json")));
     };
-    let mut outside: Vec<&str> = Vec::new();
-    let mut unparsed: Vec<&str> = Vec::new();
+    let mut outside = Distinct::default();
+    let mut unparsed = Distinct::default();
     for c in conns["connections"].as_array().into_iter().flatten() {
         let dst = c["dst"].as_str().unwrap_or("");
-        let list = match is_local_destination(dst) {
-            Some(true) => continue,
-            Some(false) => &mut outside,
-            None => &mut unparsed,
-        };
-        if !list.contains(&dst) {
-            list.push(dst);
+        match is_local_destination(dst) {
+            Some(true) => {}
+            Some(false) => outside.add(dst),
+            None => unparsed.add(dst),
         }
     }
-    let note =
-        (!unparsed.is_empty()).then(|| format!("{} destination(s) not parsed", unparsed.len()));
-    if outside.is_empty() {
+    let note = (!unparsed.items.is_empty())
+        .then(|| format!("{} destination(s) not parsed", unparsed.items.len()));
+    if outside.items.is_empty() {
         return sign(Status::Clear)
             .size(Size::Medium)
             .detail("no destination outside the sandbox")
@@ -444,7 +519,7 @@ fn outbound_attempts(f: &Folder) -> Sign {
         .size(Size::Medium)
         .detail(format!(
             "{} destination(s) with network {net}",
-            outside.len()
+            outside.items.len()
         ))
         .note(note)
 }
@@ -459,18 +534,21 @@ fn dns_queries(f: &Folder) -> Sign {
             }])
     };
     let Some(dns) = &f.dns else {
+        if let Some(size) = too_large(f, "dns.json") {
+            return sign(Status::Fired)
+                .size(Size::Weak)
+                .detail(too_large_detail("dns.json", &size));
+        }
         return sign(Status::NotChecked)
             .size(Size::Weak)
             .note(Some(not_read(f, "dns.json")));
     };
     let queries = dns["queries"].as_array().map_or(&[][..], |v| v);
-    let mut names: Vec<&str> = Vec::new();
+    let mut names = Distinct::default();
     for q in queries {
-        let name = q["name"].as_str().unwrap_or("?");
-        if !names.contains(&name) {
-            names.push(name);
-        }
+        names.add(q["name"].as_str().unwrap_or("?"));
     }
+    let names = names.items;
     if names.is_empty() {
         return sign(Status::Clear).size(Size::Weak).detail("no query");
     }
@@ -536,7 +614,7 @@ fn vt_detections(f: &Folder) -> Sign {
 mod tests {
     use super::*;
     use crate::report::fixture;
-    use crate::report::folder::read_folder;
+    use crate::report::folder::{MAX_JSON_BYTES, read_folder};
     use serde_json::{Value, json};
     use std::fs;
     use std::path::Path;
@@ -619,6 +697,10 @@ mod tests {
         assert!(out.detail.starts_with("1 destination"), "{out:?}");
         assert!(out.detail.ends_with("with network off"), "{out:?}");
         assert_eq!(out.note.as_deref(), Some("1 destination(s) not parsed"));
+        assert_eq!(
+            by_id(&s, "dns_queries").detail,
+            "3 queries: c2.example.net, update.example.org, x</script><!--\u{2028}\u{202E}\0.example"
+        );
         let p = by_id(&s, "persistence");
         let ids: Vec<&str> = p.attack.iter().map(|a| a.id).collect();
         assert!(
@@ -710,7 +792,7 @@ mod tests {
             }
         });
         let s = signs_of(&dir);
-        for id in memory {
+        for id in ["kernel_modified", "kernel_self_patch"] {
             let sign = by_id(&s, id);
             assert_eq!(sign.status, Status::NotChecked, "{id}");
             assert_eq!(
@@ -719,6 +801,8 @@ mod tests {
                 "{id}"
             );
         }
+        // The final check needs no completed checkpoint, only its record.
+        assert_eq!(by_id(&s, "final_check_missed").status, Status::Fired);
         edit(&dir, "memory.json", |v| {
             v["skipped"] = json!("kernel symbols did not match");
         });
@@ -762,6 +846,84 @@ mod tests {
                 "final check missed; the session has no end record"
             )
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_only_memory_compared_nothing() {
+        let dir = fixture("busy");
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"].as_array_mut().unwrap().truncate(1);
+            assert_eq!(v["checkpoints"][0]["trigger"], "login");
+            assert_eq!(
+                v["final_check"],
+                "missed: the guest shut down before the final check"
+            );
+        });
+        let s = signs_of(&dir);
+        for id in ["kernel_modified", "kernel_self_patch"] {
+            let sign = by_id(&s, id);
+            assert_eq!(
+                (sign.status, sign.note.as_deref()),
+                (
+                    Status::NotChecked,
+                    Some("only the login baseline was taken; nothing was compared")
+                ),
+                "{id}"
+            );
+        }
+        assert_eq!(by_id(&s, "final_check_missed").status, Status::Fired);
+        assert_eq!(by_id(&s, "unexpected_end").status, Status::Fired);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn too_large_network_files_fire() {
+        let dir = fixture("clean");
+        let len = MAX_JSON_BYTES + 1;
+        for name in ["connections.json", "dns.json", "filesystem.json"] {
+            fs::File::create(dir.join(name))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        }
+        let s = signs_of(&dir);
+        let out = by_id(&s, "outbound_attempts");
+        assert_eq!(
+            (out.status, out.points, out.source),
+            (Status::Fired, 20, "host-observed")
+        );
+        assert_eq!(
+            out.detail,
+            format!(
+                "connections.json is too large to read in full ({len} bytes); treated as network activity"
+            )
+        );
+        let dns = by_id(&s, "dns_queries");
+        assert_eq!((dns.status, dns.points), (Status::Fired, 10));
+        assert_eq!(
+            dns.detail,
+            format!(
+                "dns.json is too large to read in full ({len} bytes); treated as network activity"
+            )
+        );
+        for sign in s.iter().filter(|s| s.section == "disk") {
+            assert_eq!(sign.status, Status::NotChecked, "{sign:?}");
+            assert_eq!(
+                sign.note.as_deref(),
+                Some(format!("too large ({len} bytes)").as_str())
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbound_with_network_on() {
+        let dir = fixture("busy");
+        edit(&dir, "meta.json", |v| v["settings"]["net"] = json!("on"));
+        let out = by_id(&signs_of(&dir), "outbound_attempts").clone();
+        assert_eq!(out.status, Status::Fired);
+        assert_eq!(out.detail, "1 destination(s) with network on");
         let _ = fs::remove_dir_all(&dir);
     }
 

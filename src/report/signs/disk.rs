@@ -239,7 +239,13 @@ pub(super) fn system_binaries(f: &Folder) -> Sign {
         "system_binaries",
         "Changed system programs",
         Size::Medium,
-        |c| c.change != "deleted" && c.kind == "file" && in_system_dir(c.path),
+        // A persistence path (a systemd unit under `/lib`) counts there only.
+        |c| {
+            c.change != "deleted"
+                && c.kind == "file"
+                && in_system_dir(c.path)
+                && persistence_technique(c.path).is_none()
+        },
         fixed(Attack {
             id: "T1554",
             name: "Compromise Host Software Binary",
@@ -375,6 +381,12 @@ mod tests {
         )]));
         assert_eq!(by_id(&s, "persistence").attack[0].id, "T1098.004");
         assert_eq!(by_id(&s, "hidden_files").status, Status::Clear);
+        let s = disk_signs(json!([change(
+            "added",
+            "/lib/systemd/system/x.service",
+            "0644"
+        )]));
+        assert_eq!(fired(&s), ["persistence"]);
         let s = disk_signs(json!([change("added", "/var/tmp/.x", "0644")]));
         assert_eq!(fired(&s), ["hidden_files"]);
     }

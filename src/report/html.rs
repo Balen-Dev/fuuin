@@ -2,10 +2,10 @@
 //! template.
 
 use crate::report::folder::Folder;
-use crate::report::signs::HOUSEKEEPING;
+use crate::report::signs::{HOUSEKEEPING, is_local_destination, last_checkpoint_index};
 use crate::report::verdict::ReportJson;
 use crate::ui::report::sanitize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// The page, with [`PLACEHOLDER`] where the data object goes.
 pub const TEMPLATE: &str = include_str!("template.html");
@@ -47,22 +47,108 @@ pub fn sanitize_value(v: &mut Value) {
     }
 }
 
+/// At most this many rows of `connections.json.connections` are embedded.
+pub const MAX_CONNECTIONS: usize = 5_000;
+/// At most this many rows of `dns.json.queries` are embedded.
+pub const MAX_DNS: usize = 5_000;
+/// At most this many rows of `filesystem.json.changes` are embedded.
+pub const MAX_CHANGES: usize = 20_000;
+/// At most this many lines of `commands.jsonl` are embedded.
+pub const MAX_COMMANDS: usize = 20_000;
+/// At most this many `findings` and `data_pages` per memory checkpoint are
+/// embedded.
+pub const MAX_MEMORY_ROWS: usize = 500;
+
+/// A copy of `v` with its array `key` cut to the first `max` rows, and how
+/// many rows were cut. Only the kept rows are copied; `null` stays `null`.
+fn cap_rows(v: Option<&Value>, key: &str, max: usize) -> (Value, usize) {
+    let Some(Value::Object(obj)) = v else {
+        return (v.cloned().unwrap_or(Value::Null), 0);
+    };
+    let mut cut = 0;
+    let mut out = Map::new();
+    for (k, item) in obj {
+        let item = match item.as_array() {
+            Some(rows) if k == key => {
+                cut = rows.len().saturating_sub(max);
+                Value::Array(rows[..rows.len() - cut].to_vec())
+            }
+            _ => item.clone(),
+        };
+        out.insert(k.clone(), item);
+    }
+    (Value::Object(out), cut)
+}
+
+/// A copy of `memory.json` with each checkpoint's `findings` and
+/// `data_pages` cut to [`MAX_MEMORY_ROWS`], and how many findings were cut
+/// over all checkpoints.
+fn cap_memory(mem: Option<&Value>) -> (Value, usize) {
+    let mut out = mem.cloned().unwrap_or(Value::Null);
+    let mut cut = 0;
+    let cps = out.get_mut("checkpoints").and_then(Value::as_array_mut);
+    for cp in cps.into_iter().flatten() {
+        for key in ["findings", "data_pages"] {
+            if let Some(rows) = cp.get_mut(key).and_then(Value::as_array_mut) {
+                if key == "findings" {
+                    cut += rows.len().saturating_sub(MAX_MEMORY_ROWS);
+                }
+                rows.truncate(MAX_MEMORY_ROWS);
+            }
+        }
+    }
+    (out, cut)
+}
+
 /// The object the page renders from; absent files are `null`. Every
 /// string is sanitised except the console text, which `clean_console`
 /// already cleaned and which keeps its newlines and tabs.
+///
+/// Large tables are cut to their first rows (`MAX_*`), with the number cut
+/// in `cut`; scoring has already read every row. What the page would
+/// otherwise decide is decided here: each connection's `inside` (from
+/// [`is_local_destination`]) and `memory_last`, the index of the last
+/// checkpoint that was not skipped.
 pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
+    let (mut connections, cut_conns) =
+        cap_rows(f.connections.as_ref(), "connections", MAX_CONNECTIONS);
+    let rows = connections
+        .get_mut("connections")
+        .and_then(Value::as_array_mut);
+    for c in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
+        let inside = is_local_destination(c.get("dst").and_then(Value::as_str).unwrap_or(""));
+        c.insert("inside".to_string(), json!(inside));
+    }
+    let (dns, cut_dns) = cap_rows(f.dns.as_ref(), "queries", MAX_DNS);
+    let (filesystem, cut_fs) = cap_rows(f.filesystem.as_ref(), "changes", MAX_CHANGES);
+    let (memory, cut_findings) = cap_memory(f.memory.as_ref());
+    let (commands, cut_cmds) = match &f.commands {
+        Some(lines) => {
+            let keep = lines.len().min(MAX_COMMANDS);
+            (json!(lines[..keep]), lines.len() - keep)
+        }
+        None => (Value::Null, 0),
+    };
     let mut data = json!({
         "report": r,
         "meta": f.meta,
         "virustotal": f.virustotal,
-        "memory": f.memory,
-        "filesystem": f.filesystem,
-        "connections": f.connections,
-        "dns": f.dns,
-        "commands": f.commands,
+        "memory": memory,
+        "memory_last": f.memory.as_ref().and_then(last_checkpoint_index),
+        "filesystem": filesystem,
+        "connections": connections,
+        "dns": dns,
+        "commands": commands,
         "console": f.console,
         "files": f.files,
         "housekeeping": HOUSEKEEPING,
+        "cut": {
+            "connections": cut_conns,
+            "dns": cut_dns,
+            "filesystem": cut_fs,
+            "commands": cut_cmds,
+            "memory_findings": cut_findings,
+        },
     });
     sanitize_value(&mut data);
     if let Some(c) = &f.console {
@@ -167,6 +253,96 @@ mod tests {
             data["housekeeping"].as_array().unwrap().len(),
             crate::report::signs::HOUSEKEEPING.len()
         );
+        // Hostile strings outside the console stay inside the data block.
+        let path = data["filesystem"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|c| c["path"].as_str().filter(|p| p.starts_with("/tmp/")))
+            .unwrap();
+        assert_eq!(path, "/tmp/</script><!--\u{2028}\u{FFFD}\u{FFFD}x");
+        let name = data["dns"]["queries"][2]["name"].as_str().unwrap();
+        assert_eq!(name, "x</script><!--\u{2028}\u{FFFD}\u{FFFD}.example");
+        // Rust decides; the page displays.
+        let inside: Vec<Value> = data["connections"]["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["inside"].clone())
+            .collect();
+        assert_eq!(
+            inside,
+            [json!(true), json!(false), json!(true), json!(null)]
+        );
+        assert_eq!(data["memory_last"], 1);
+        assert_eq!(
+            data["cut"],
+            json!({"connections": 0, "dns": 0, "filesystem": 0, "commands": 0, "memory_findings": 0})
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_rows_are_capped_but_scoring_reads_all() {
+        let dir = fixture("busy");
+        let conns: Vec<Value> = (0..6000)
+            .map(|i| json!({"proto": "tcp", "dst": format!("10.{}.{}.1", i / 256, i % 256), "port": 80}))
+            .collect();
+        fs::write(
+            dir.join("connections.json"),
+            json!({ "connections": conns }).to_string(),
+        )
+        .unwrap();
+        let f = read_folder(&dir).unwrap();
+        let r = build(&f, 0);
+        let data = data_object(&f, &r);
+        assert_eq!(
+            data["connections"]["connections"].as_array().unwrap().len(),
+            5000
+        );
+        assert_eq!(data["cut"]["connections"], 1000);
+        assert_eq!(data["cut"]["dns"], 0);
+        let out = r
+            .signs
+            .iter()
+            .find(|s| s.id == "outbound_attempts")
+            .unwrap();
+        assert_eq!(out.detail, "6000 destination(s) with network off");
+
+        let path = dir.join("memory.json");
+        let mut mem: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let finding = mem["checkpoints"][1]["findings"][0].clone();
+        mem["checkpoints"][1]["findings"] = json!(vec![finding; 600]);
+        mem["checkpoints"][1]["data_pages"] = json!(vec![json!({"symbol": "x"}); 501]);
+        fs::write(&path, mem.to_string()).unwrap();
+        let lines: String = (0..20_005)
+            .map(|i| format!("{{\"cmd\":\"/sample/{i}\"}}\n"))
+            .collect();
+        fs::write(dir.join("commands.jsonl"), lines).unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        let cp = &data["memory"]["checkpoints"][1];
+        assert_eq!(cp["findings"].as_array().unwrap().len(), 500);
+        assert_eq!(cp["data_pages"].as_array().unwrap().len(), 500);
+        assert_eq!(data["cut"]["memory_findings"], 100);
+        assert_eq!(data["commands"].as_array().unwrap().len(), 20_000);
+        assert_eq!(data["cut"]["commands"], 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_only_memory_has_its_index() {
+        let dir = fixture("busy");
+        let path = dir.join("memory.json");
+        let mut v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        v["checkpoints"].as_array_mut().unwrap().truncate(1);
+        fs::write(&path, v.to_string()).unwrap();
+        let f = read_folder(&dir).unwrap();
+        assert_eq!(data_object(&f, &build(&f, 0))["memory_last"], 0);
+        v["checkpoints"][0]["skipped"] = json!("the guest was not paused");
+        fs::write(&path, v.to_string()).unwrap();
+        let f = read_folder(&dir).unwrap();
+        assert!(data_object(&f, &build(&f, 0))["memory_last"].is_null());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -176,6 +352,7 @@ mod tests {
         let f = read_folder(&dir).unwrap();
         let data = data_object(&f, &build(&f, 0));
         assert!(data["memory"].is_null() && data["virustotal"].is_null());
+        assert!(data["memory_last"].is_null());
         assert!(data["dns"].is_object() && data["console"].is_object());
         let _ = fs::remove_dir_all(&dir);
     }

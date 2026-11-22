@@ -6,6 +6,7 @@
 
 use crate::sandbox::runner::evidence::LOCK_NAME;
 use crate::sandbox::runner::evidence::meta::{HOST_OBSERVED, Meta, format_of};
+use crate::ui::report::is_unsafe_char;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
@@ -13,8 +14,11 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-/// A JSON file larger than this is not read.
-pub const MAX_JSON_BYTES: u64 = 16 << 20;
+/// A JSON file larger than this is not read for scoring; its coverage
+/// note starts with `too large`. Scoring reads the whole file up to this
+/// cap; the page embeds only the first rows of each table (see
+/// `html::data_object`).
+pub const MAX_JSON_BYTES: u64 = 256 << 20;
 /// At most this much of `console.log` (its head) is embedded.
 pub const MAX_CONSOLE_BYTES: u64 = 4 << 20;
 
@@ -194,8 +198,7 @@ pub fn clean_console(raw: &[u8]) -> String {
         .filter(|&c| c != '\r')
         .map(|c| match c {
             '\n' | '\t' => c,
-            c if c.is_control() => '\u{FFFD}',
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => '\u{FFFD}',
+            c if is_unsafe_char(c) => '\u{FFFD}',
             c => c,
         })
         .collect()
@@ -236,7 +239,13 @@ fn list_files(dir: &Path, meta: &Meta) -> Vec<FileEntry> {
                     "unknown"
                 }
                 .to_string(),
-                format: format_of(&name).to_string(),
+                // The runner's `format_of` knows only evidence formats.
+                format: if name == crate::report::HTML_NAME {
+                    "html"
+                } else {
+                    format_of(&name)
+                }
+                .to_string(),
                 accuracy: None,
                 name,
             },
@@ -271,27 +280,31 @@ fn record<T>(
     value
 }
 
+/// Reads `<dir>/meta.json` as every other evidence file is read: without
+/// following a symlink, as a regular file, within [`MAX_JSON_BYTES`].
+/// `NotFound` when it is missing, `InvalidData` when it cannot be read or
+/// parsed.
+pub(crate) fn read_meta(dir: &Path) -> io::Result<Meta> {
+    let meta_path = dir.join(META_NAME);
+    match read_capped(&meta_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("meta.json: {e}"))),
+        Err(OpenError::Missing) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} not found", meta_path.display()),
+        )),
+        Err(OpenError::Unreadable(why)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("meta.json: {why}"),
+        )),
+    }
+}
+
 /// Reads the session folder `dir`. Fails only when `meta.json` is missing
 /// (`NotFound`) or cannot be read or parsed; every other file's state is in
 /// the returned coverage.
 pub fn read_folder(dir: &Path) -> io::Result<Folder> {
-    let meta_path = dir.join(META_NAME);
-    let meta: Meta = match read_capped(&meta_path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("meta.json: {e}")))?,
-        Err(OpenError::Missing) => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{} not found", meta_path.display()),
-            ));
-        }
-        Err(OpenError::Unreadable(why)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("meta.json: {why}"),
-            ));
-        }
-    };
+    let meta = read_meta(dir)?;
     let mut cov = Vec::new();
     let memory_missing = if meta.settings.memory_check == "off" {
         "memory check was off"
@@ -319,7 +332,8 @@ pub fn read_folder(dir: &Path) -> io::Result<Folder> {
             cov.push(Coverage {
                 file: "commands.jsonl".to_string(),
                 status: CoverageStatus::Present,
-                note: (bad > 0).then(|| format!("{bad} unreadable lines")),
+                note: (bad > 0)
+                    .then(|| format!("{bad} unreadable line{}", if bad == 1 { "" } else { "s" })),
             });
             Some(lines)
         }
@@ -380,7 +394,7 @@ mod tests {
         assert_eq!(f.commands.as_ref().unwrap().len(), 3);
         assert_eq!(
             status(&f, "commands.jsonl").note.as_deref(),
-            Some("1 unreadable lines")
+            Some("1 unreadable line")
         );
         let console = f.console.as_ref().unwrap();
         assert_eq!(console.cut_bytes, 0);
@@ -486,6 +500,37 @@ mod tests {
     }
 
     #[test]
+    fn read_meta_refuses_a_symlink() {
+        let dir = fixture("busy");
+        assert_eq!(read_meta(&dir).unwrap().sample.sha256, "ab".repeat(32));
+        let outside = dir.with_extension("meta.json");
+        fs::rename(dir.join("meta.json"), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("meta.json")).unwrap();
+        let err = read_meta(&dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        assert!(read_folder(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn plural_unreadable_lines() {
+        let dir = fixture("clean");
+        fs::write(
+            dir.join("commands.jsonl"),
+            "{\n{\n{\"cmd\":\"/sample/x\"}\n",
+        )
+        .unwrap();
+        let f = read_folder(&dir).unwrap();
+        assert_eq!(
+            status(&f, "commands.jsonl").note.as_deref(),
+            Some("2 unreadable lines")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn symlinked_file_is_unreadable_not_followed() {
         let dir = fixture("clean");
         let outside = dir.with_extension("outside.json");
@@ -528,7 +573,10 @@ mod tests {
         let names: Vec<&str> = f.files.iter().map(|e| e.name.as_str()).collect();
         assert!(!names.contains(&".lock") && !names.contains(&"dns.json.tmp"));
         let html = f.files.iter().find(|e| e.name == "report.html").unwrap();
-        assert_eq!((html.source.as_str(), html.bytes), ("derived", 6));
+        assert_eq!(
+            (html.source.as_str(), html.format.as_str(), html.bytes),
+            ("derived", "html", 6)
+        );
         let stray = f.files.iter().find(|e| e.name == "stray.bin").unwrap();
         assert_eq!(stray.source, "unknown");
         let _ = fs::remove_dir_all(&dir);

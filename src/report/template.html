@@ -279,7 +279,7 @@
   function arr(v) { return Array.isArray(v) ? v : []; }
   function str(v) { return v === null || v === undefined ? '' : String(v); }
   function num(v) { return typeof v === 'number' && isFinite(v) ? v : null; }
-  function plural(n, one, many) { return n + ' ' + (n === 1 ? one : (many || one + 's')); }
+  function plural(n, one, many) { return (num(n) === null ? n : fmtInt(n)) + ' ' + (n === 1 ? one : (many || one + 's')); }
 
   function fmtBytes(b) {
     b = num(b);
@@ -443,55 +443,23 @@
     });
   }
 
-  /* whether a destination stays inside the sandbox, as signs::is_local_destination;
-     null when it is not a strict IPv4 or a valid IPv6 address */
-  var V4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-  function localV4(o) {
-    return (o[0] === 172 && o[1] >= 16 && o[1] <= 31) || (o[0] >= 224 && o[0] <= 239) ||
-      (o[0] === 255 && o[1] === 255 && o[2] === 255 && o[3] === 255) || (o[0] === 169 && o[1] === 254) ||
-      o[0] === 127 || (o[0] === 0 && o[1] === 0 && o[2] === 0 && o[3] === 0);
+  /* the last checkpoint that was not skipped, as Rust chose it (memory_last), or null */
+  function lastCheckpoint(mem) {
+    var i = num(D.memory_last);
+    var c = i === null ? null : arr(mem && mem.checkpoints)[i];
+    return isObj(c) ? c : null;
   }
-  /* the eight 16-bit words of an IPv6 address, or null */
-  function parseV6(a) {
-    var halves = a.split('::');
-    if (halves.length > 2) return null;
-    var parts = halves.map(function (h) { return h === '' ? [] : h.split(':'); });
-    var last = parts[parts.length - 1];
-    if (last.length && last[last.length - 1].indexOf('.') >= 0) {
-      var m4 = V4.exec(last.pop());
-      if (!m4) return null;
-      var o = m4.slice(1).map(Number);
-      last.push((o[0] * 256 + o[1]).toString(16), (o[2] * 256 + o[3]).toString(16));
-    }
-    var ok = parts.every(function (p) { return p.every(function (g) { return /^[0-9a-fA-F]{1,4}$/.test(g); }); });
-    if (!ok) return null;
-    var n = parts[0].length + (parts[1] ? parts[1].length : 0);
-    if (halves.length === 2 ? n > 7 : n !== 8) return null;
-    var words = parts[0].map(function (g) { return parseInt(g, 16); });
-    if (halves.length === 2) {
-      for (var z = 0; z < 8 - n; z++) words.push(0);
-      parts[1].forEach(function (g) { words.push(parseInt(g, 16)); });
-    }
-    return words;
-  }
-  function isLocal(dst) {
-    dst = str(dst);
-    var m = V4.exec(dst);
-    if (m) return localV4(m.slice(1).map(Number));
-    if (dst.indexOf(':') < 0) return null;
-    var w = parseV6(dst);
-    if (!w) return null;
-    if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0xffff) {
-      return localV4([w[6] >> 8, w[6] & 255, w[7] >> 8, w[7] & 255]);
-    }
-    var loop = w.slice(0, 7).every(function (x) { return x === 0; }) && w[7] === 1;
-    return loop || (w[0] & 0xff00) === 0xff00 || (w[0] & 0xffc0) === 0xfe80;
+  /* the sign `id` from report.json, or null */
+  function signOf(id) {
+    return arr(R.signs).filter(function (s) { return isObj(s) && s.id === id; })[0] || null;
   }
 
-  function lastCheckpoint(mem) {
-    var cps = arr(mem && mem.checkpoints).filter(isObj);
-    var live = cps.filter(function (c) { return !c.skipped; });
-    return live.length ? live[live.length - 1] : (cps.length ? cps[cps.length - 1] : null);
+  /* rows the report left out of a table; the page holds only the first rows */
+  var CUT = isObj(D.cut) ? D.cut : {};
+  function cutOf(k) { return num(CUT[k]) || 0; }
+  function cutNote(body, shown, k, file) {
+    var n = cutOf(k);
+    if (n) body.append(el('div', 'callout', 'Showing the first ' + fmtInt(shown) + ' of ' + fmtInt(shown + n) + '; the full list is in ' + file + '.'));
   }
 
   /* ---------- hero ---------- */
@@ -510,7 +478,9 @@
     if (sum.indexOf(pre) === 0) sum = capFirst(sum.slice(pre.length));
     if (V.inconclusive || BAND_KEY === 'inconclusive') {
       c.append(el('p', 'sum', sum.replace(/\.?$/, '.')));
-      var p = el('div', 'pill inc', 'No sign fired. The check reads the command transcript for /sample or the sample’s name.');
+      var p = el('div', 'pill inc', R.sample_ran
+        ? 'No sign fired, but some evidence was too large to read, so the checks that needed it did not run.'
+        : 'No sign fired. The check reads the command transcript for /sample or the sample’s name.');
       c.append(p);
     } else {
       c.append(el('p', 'sum', sum.replace(/\.?$/, '.')));
@@ -594,19 +564,26 @@
       return t;
     }
     var tiles = el('div', 'tiles');
-    if (isObj(mem)) {
+    var km = signOf('kernel_modified');
+    if (isObj(mem) && km && km.status === 'not_checked') {
+      tiles.append(tile('Memory', '—', sentence(km.note || 'no checkpoint compared memory'), true));
+    } else if (isObj(mem)) {
       var cp = lastCheckpoint(mem), fn = cp ? arr(cp.findings).length : 0;
       tiles.append(tile('Memory', String(fn), (fn === 1 ? 'kernel finding' : 'kernel findings') + ' at ' + (cp ? str(cp.trigger) : 'the last check') + ', ' + plural(arr(mem.checkpoints).length, 'checkpoint')));
     } else tiles.append(tile('Memory', '—', capFirst(coverageNote('memory.json')), true));
     if (isObj(con)) {
       var cs = arr(con.connections).filter(isObj);
-      var out = cs.filter(function (c) { return isLocal(c.dst) === false; }).length;
-      var names = isObj(dns) ? arr(dns.queries).length : 0;
-      tiles.append(tile('Network', String(out), (out === 1 ? 'outside destination' : 'outside destinations') + (SETTINGS.net === 'off' ? ', network off' : '') + ', ' + plural(names, 'DNS query', 'DNS queries')));
+      var out = cs.filter(function (c) { return c.inside === false; }).length;
+      var names = isObj(dns) ? arr(dns.queries).length + cutOf('dns') : 0;
+      tiles.append(tile('Network', fmtInt(out), (out === 1 ? 'outside destination' : 'outside destinations') +
+        (cutOf('connections') ? ' in the first ' + fmtInt(cs.length) + ' rows' : '') +
+        (SETTINGS.net === 'off' ? ', network off' : '') + ', ' + plural(names, 'DNS query', 'DNS queries')));
     } else tiles.append(tile('Network', '—', capFirst(coverageNote('connections.json')), true));
     if (isObj(fs)) {
       var ch = arr(fs.changes).filter(isObj), hk = ch.filter(function (c) { return isHousekeeping(c.path); }).length;
-      tiles.append(tile('Disk', String(ch.length), (ch.length === 1 ? 'change' : 'changes') + ', ' + hk + ' ignored as guest housekeeping'));
+      var total = ch.length + cutOf('filesystem');
+      tiles.append(tile('Disk', fmtInt(total), (total === 1 ? 'change' : 'changes') + ', ' + hk + ' ignored as guest housekeeping' +
+        (cutOf('filesystem') ? ' in the first ' + fmtInt(ch.length) : '')));
     } else tiles.append(tile('Disk', '—', capFirst(coverageNote('filesystem.json')), true));
 
     var wrap = el('div', 'panelwrap'), panel = el('div', 'panel');
@@ -662,18 +639,21 @@
 
   /* ---------- 3. VirusTotal ---------- */
   function renderVirusTotal(body) {
-    var vt = D.virustotal;
-    if (!isObj(vt)) { missing(body, 'virustotal.json'); return 'not checked'; }
+    /* the state comes from the vt_detections sign: Rust decides, the page displays */
+    var vt = D.virustotal, sign = signOf('vt_detections') || {}, st = str(sign.status);
+    var HEAD = { fired: 'flagged', clear: 'clear', noted: 'not known', not_checked: 'not checked' };
+    var head = HEAD[st] || 'not checked';
+    if (!isObj(vt)) { missing(body, 'virustotal.json'); return head; }
     var checked = vt.checked ? 'Checked ' + fmtTime(vt.checked) + '.' : '';
-    if (str(vt.sha256) && str(SAMPLE.sha256) && vt.sha256 !== SAMPLE.sha256) {
-      body.append(emptyState('This result is for a different file', 'its hash does not match the sample’s; it was not used'));
-      return 'mismatch';
-    }
-    if (vt.found === false || !isObj(vt.report)) {
+    if (st === 'noted') {
       body.append(emptyState('Not known to VirusTotal', 'a fresh or private file. ' + checked));
-      return 'not known';
+      return head;
     }
-    var r = vt.report, mal = num(r.malicious) || 0, sus = num(r.suspicious) || 0, tot = num(r.total_engines) || 0;
+    if (st !== 'fired' && st !== 'clear') {
+      body.append(emptyState(sentence(sign.note || 'virustotal.json was not used'), 'the report did not use this VirusTotal result'));
+      return head;
+    }
+    var r = isObj(vt.report) ? vt.report : {}, mal = num(r.malicious) || 0, sus = num(r.suspicious) || 0, tot = num(r.total_engines) || 0;
     var stat = el('div', 'stat');
     add(stat, el('span', mal ? 'big hot' : 'big', String(mal)), el('span', 'of', 'of ' + tot + ' engines flagged it as malicious' + (sus ? ', ' + sus + ' as suspicious' : '')));
     body.append(stat);
@@ -693,7 +673,7 @@
           return [d.engine, d.label, el('span', d.category === 'malicious' ? 'tag hot' : 'tag', words(d.category))];
         })));
     } else body.append(emptyState('No engine flagged it', tot ? '0 of ' + tot + ' engines' : '', true));
-    return mal + ' of ' + tot;
+    return head + ', ' + mal + ' of ' + tot;
   }
 
   /* ---------- 4. Memory ---------- */
@@ -723,11 +703,15 @@
     } else body.append(emptyState('No checkpoints', 'the check wrote no checkpoint', true));
 
     var last = lastCheckpoint(mem);
-    var fnd = last ? arr(last.findings).filter(isObj) : [];
+    /* the login checkpoint is the baseline: alone, it compared nothing */
+    var baseline = !!last && last.trigger === 'login';
+    var fnd = last && !baseline ? arr(last.findings).filter(isObj) : [];
     var h = el('h3', 'sub', 'Findings');
-    h.append(el('span', '', last ? 'at the ' + str(last.trigger) + ' checkpoint, ' + fnd.length : '0'));
+    h.append(el('span', '', baseline ? 'none: only the login baseline was taken' : last ? 'at the ' + str(last.trigger) + ' checkpoint, ' + fnd.length : '0'));
     body.append(h);
-    if (fnd.length) {
+    if (cutOf('memory_findings')) body.append(el('div', 'callout', 'Some checkpoints had more findings than the page holds; ' + fmtInt(cutOf('memory_findings')) + ' were cut. The full list is in memory.json.'));
+    if (baseline) body.append(emptyState('Only the login baseline was taken', 'nothing was compared against it', true));
+    else if (fnd.length) {
       body.append(table([
         { label: 'Region' }, { label: 'Class' }, { label: 'Symbol', cls: 'mono' }, { label: 'Address', cls: 'mono' },
         { label: 'Length', cls: 'num' }, { label: 'Before', cls: 'mono' }, { label: 'After', cls: 'mono' }
@@ -737,7 +721,7 @@
       })));
     } else body.append(emptyState('No kernel code changed', last ? 'the last checkpoint compared clean' : 'no checkpoint to read', true));
 
-    if (last) {
+    if (last && !baseline) {
       body.append(add(el('h3', 'sub', 'Page map'), el('span', '', 'pages written by region at the last checkpoint')));
       var wrap = el('div', 'mapwrap'), map = el('div', 'map'), cv = el('canvas');
       cv.setAttribute('aria-hidden', 'true');
@@ -749,6 +733,7 @@
       body.append(lg);
       if (!REDUCED) drawPageMap(cv, last);
     }
+    if (baseline) return 'baseline only, nothing compared';
     return fnd.length ? plural(fnd.length, 'finding') : plural(cps.length, 'checkpoint');
   }
 
@@ -831,14 +816,15 @@
     if (!isObj(con)) missing(body, 'connections.json', true);
     else {
       var cs = arr(con.connections).filter(isObj);
-      nc = cs.length;
-      body.lastChild.append(el('span', '', String(nc)));
+      nc = arr(con.connections).length + cutOf('connections');
+      body.lastChild.append(el('span', '', fmtInt(nc)));
+      cutNote(body, arr(con.connections).length, 'connections', 'connections.json');
       if (cs.length) {
         body.append(table([
           { label: 'Proto' }, { label: 'Destination', cls: 'mono' }, { label: 'Port', cls: 'num' }, { label: 'Where' },
           { label: 'First', cls: 'nowrap' }, { label: 'Last', cls: 'nowrap' }, { label: 'Packets', cls: 'num' }, { label: 'Bytes', cls: 'num' }, { label: 'Replied' }
         ], cs.map(function (c) {
-          var loc = isLocal(c.dst);
+          var loc = c.inside;
           return [str(c.proto).toUpperCase(), c.dst, str(c.port), loc === false ? el('span', 'tag hot', 'outside') : loc === true ? el('span', 'tag', 'inside') : el('span', 'tag', 'unknown'),
             fmtClock(c.first, true), fmtClock(c.last, true), fmtInt(c.packets), fmtInt(c.bytes), c.replied ? 'Yes' : 'No'];
         })));
@@ -848,8 +834,9 @@
     if (!isObj(dns)) missing(body, 'dns.json', true);
     else {
       var qs = arr(dns.queries).filter(isObj);
-      nq = qs.length;
-      body.lastChild.append(el('span', '', String(nq)));
+      nq = arr(dns.queries).length + cutOf('dns');
+      body.lastChild.append(el('span', '', fmtInt(nq)));
+      cutNote(body, arr(dns.queries).length, 'dns', 'dns.json');
       if (qs.length) {
         body.append(table([
           { label: 'Time', cls: 'nowrap' }, { label: 'Name', cls: 'mono' }, { label: 'Type' }, { label: 'Status' }, { label: 'Answers', cls: 'mono' }
@@ -878,8 +865,9 @@
     HOUSE.forEach(function (h) { chips.append(el('span', '', h)); });
     body.append(chips);
 
-    var ch = arr(fs.changes).filter(isObj);
-    body.append(add(el('h3', 'sub', 'Changes'), el('span', '', String(ch.length))));
+    var ch = arr(fs.changes).filter(isObj), total = arr(fs.changes).length + cutOf('filesystem');
+    body.append(add(el('h3', 'sub', 'Changes'), el('span', '', fmtInt(total))));
+    cutNote(body, arr(fs.changes).length, 'filesystem', 'filesystem.json');
     if (!ch.length) { body.append(emptyState('No changes', 'the disk compared identical before and after', true)); return '0 changes'; }
 
     var filters = el('div', 'filters'), seg = el('div', 'seg'), kind = 'all';
@@ -935,7 +923,7 @@
     }
     search.addEventListener('input', apply);
     apply();
-    return plural(ch.length, 'change');
+    return plural(total, 'change');
   }
 
   /* ---------- 7. Commands ---------- */
@@ -944,6 +932,7 @@
     var c = coverage('commands.jsonl');
     if (!Array.isArray(cmds)) { missing(body, 'commands.jsonl'); return 'none'; }
     if (c && c.note) body.append(el('div', 'callout info', 'Skipped in commands.jsonl: ' + c.note + '.'));
+    cutNote(body, cmds.length, 'commands', 'commands.jsonl');
     var list = cmds.filter(isObj);
     if (!list.length) { body.append(emptyState('No commands', 'the analyst typed nothing the transcript kept', true)); return '0 commands'; }
     var ul = el('ul', 'cmds'), n = 0;
@@ -957,6 +946,7 @@
     });
     body.append(ul);
     var ev = list.length - n;
+    if (cutOf('commands')) return fmtInt(cmds.length + cutOf('commands')) + ' lines, the first ' + fmtInt(cmds.length) + ' shown';
     return plural(n, 'command') + (ev ? ', ' + plural(ev, 'event') : '');
   }
 

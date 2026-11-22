@@ -1,13 +1,12 @@
 //! `virustotal.json`: the VirusTotal result kept beside a session's report.
 
-use std::fs;
 use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::folder::read_meta;
 use super::{Generated, VT_NAME, generate, write_private};
-use crate::sandbox::runner::evidence::meta::Meta;
 use crate::virustotal::Report;
 
 /// One VirusTotal check of the session's sample, as written to
@@ -48,14 +47,11 @@ impl VtRecord {
 }
 
 const SOURCE: &str = "virustotal";
-/// The session summary; mirrors the private `folder::META_NAME`.
-const META_NAME: &str = "meta.json";
 
-/// The SHA-256 of the sample recorded in `<dir>/meta.json`.
+/// The SHA-256 of the sample recorded in `<dir>/meta.json`, read as the
+/// report reads it (no symlink, regular file, capped).
 pub fn sample_sha256(dir: &Path) -> io::Result<String> {
-    let text = fs::read_to_string(dir.join(META_NAME))?;
-    let meta: Meta = serde_json::from_str(&text).map_err(io::Error::other)?;
-    Ok(meta.sample.sha256)
+    Ok(read_meta(dir)?.sample.sha256)
 }
 
 /// Writes `rec` to `<dir>/virustotal.json` and regenerates the report.
@@ -78,6 +74,7 @@ pub fn attach_virustotal(dir: &Path, rec: &VtRecord) -> io::Result<Generated> {
 mod tests {
     use super::*;
     use crate::report::{JSON_NAME, fixture};
+    use std::fs;
 
     fn vt_sign(dir: &Path) -> serde_json::Value {
         let json: serde_json::Value =
@@ -100,12 +97,27 @@ mod tests {
         assert!(!r.found && r.report.is_none());
     }
 
+    fn fixture_meta() -> std::path::PathBuf {
+        std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/report/fixtures/busy/meta.json"
+        ))
+        .to_path_buf()
+    }
+
     #[test]
     fn sample_sha256_reads_meta() {
         let dir = fixture("busy");
         assert_eq!(sample_sha256(&dir).unwrap(), "ab".repeat(32));
         fs::write(dir.join("meta.json"), "not json").unwrap();
         assert!(sample_sha256(&dir).is_err());
+        // A symlinked meta.json is refused, not followed.
+        let outside = dir.with_extension("meta.json");
+        fs::copy(fixture_meta(), &outside).unwrap();
+        fs::remove_file(dir.join("meta.json")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("meta.json")).unwrap();
+        assert!(sample_sha256(&dir).is_err());
+        let _ = fs::remove_file(&outside);
         let _ = fs::remove_dir_all(&dir);
     }
 

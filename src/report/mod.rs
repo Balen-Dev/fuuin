@@ -20,18 +20,34 @@ pub const JSON_NAME: &str = "report.json";
 /// The VirusTotal result for the session's sample, when one was checked.
 pub const VT_NAME: &str = "virustotal.json";
 
-/// Writes `body` to `<dir>/<name>` through `<name>.tmp` (created new,
-/// mode 0600, so a planted `.tmp` is refused), synced and renamed into
-/// place. A symlink at `<name>` is refused with `AlreadyExists`; a regular
-/// file there is replaced. Returns the final path.
-pub fn write_private(dir: &Path, name: &str, body: &[u8]) -> io::Result<PathBuf> {
-    let tmp = dir.join(format!("{name}.tmp"));
-    let path = dir.join(name);
-    let mut f = OpenOptions::new()
+/// Opens `tmp` for writing, created new with mode 0600.
+fn create_tmp(tmp: &Path) -> io::Result<fs::File> {
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)?;
+        .open(tmp)
+}
+
+/// Writes `body` to `<dir>/<name>` through `<name>.tmp` (created new,
+/// mode 0600), synced and renamed into place. A stale regular `.tmp` left
+/// by an interrupted write is removed and the create retried once; a
+/// symlink or anything else there is refused. A symlink at `<name>` is
+/// refused with `AlreadyExists`; a regular file there is replaced.
+/// Returns the final path.
+pub fn write_private(dir: &Path, name: &str, body: &[u8]) -> io::Result<PathBuf> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let path = dir.join(name);
+    let mut f = match create_tmp(&tmp) {
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&tmp).is_ok_and(|md| md.file_type().is_file()) =>
+        {
+            fs::remove_file(&tmp)?;
+            create_tmp(&tmp)?
+        }
+        other => other?,
+    };
     let written = f.write_all(body).and_then(|()| f.sync_all());
     drop(f);
     if let Err(e) = written {
@@ -142,6 +158,20 @@ mod tests {
         symlink(&target, dir.join("report.json.tmp")).unwrap();
         assert!(write_private(&dir, JSON_NAME, b"three").is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_private_replaces_a_stale_regular_tmp() {
+        let dir = std::env::temp_dir().join(format!("fuuin-write-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("report.json.tmp"), "stale").unwrap();
+        let path = write_private(&dir, JSON_NAME, b"fresh").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fresh");
+        assert!(!dir.join("report.json.tmp").exists());
+        let md = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 

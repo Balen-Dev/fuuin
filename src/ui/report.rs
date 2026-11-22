@@ -7,18 +7,18 @@ use crate::virustotal::Report;
 
 const MAX_NAMES: usize = 3;
 
+/// Whether `c` is a control character or a bidi override/isolate
+/// character: what [`sanitize`] and the report's console cleaning replace.
+pub fn is_unsafe_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Replaces control characters and bidi override/isolate characters with
 /// U+FFFD. VirusTotal strings are attacker-controlled and must not reach the
 /// terminal raw.
 pub fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
-                '\u{FFFD}'
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c })
         .collect()
 }
 
@@ -182,6 +182,18 @@ mod tests {
                 .chars()
                 .all(|c| c != '\x1b' && c != '\u{2067}')
         );
+    }
+
+    #[test]
+    fn unsafe_chars() {
+        for c in [
+            '\0', '\x1b', '\n', '\u{7f}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}',
+        ] {
+            assert!(is_unsafe_char(c), "{c:?}");
+        }
+        for c in ['a', ' ', '\u{2028}', '\u{FFFD}', 'é'] {
+            assert!(!is_unsafe_char(c), "{c:?}");
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! The verdict over a session's signs, and `report.json`.
 
 use crate::report::folder::{Coverage, Folder};
-use crate::report::signs::{Band, Sign, Status, sample_ran, signs};
+use crate::report::signs::{Band, Sign, Status, TOO_LARGE, sample_ran, signs};
 use serde::Serialize;
+use std::collections::HashSet;
 
 /// The score above which the sum of fired signs' points is cut.
 const MAX_SCORE: u32 = 100;
@@ -64,18 +65,40 @@ fn count(n: usize, word: &str) -> String {
     }
 }
 
+/// How many evidence files were too large for a sign that did not run:
+/// the first file of each such sign, counted once.
+fn too_large_files(signs: &[Sign]) -> usize {
+    signs
+        .iter()
+        .filter(|s| {
+            s.status == Status::NotChecked
+                && s.note.as_deref().is_some_and(|n| n.starts_with(TOO_LARGE))
+        })
+        .filter_map(|s| s.evidence.first())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
 /// The verdict over `signs`: the fired signs' points capped at 100, the
 /// band for that score raised to any fired sign's floor, or Inconclusive
-/// when nothing fired and the sample was not seen to run.
+/// when nothing fired and either the sample was not seen to run or some
+/// evidence was too large to read.
 pub fn verdict(signs: &[Sign], sample_ran: bool) -> Verdict {
     let fired = signs.iter().filter(|s| s.status == Status::Fired).count();
+    let inconclusive = |summary: String| Verdict {
+        band: Band::Inconclusive,
+        score: 0,
+        inconclusive: true,
+        summary,
+    };
     if fired == 0 && !sample_ran {
-        return Verdict {
-            band: Band::Inconclusive,
-            score: 0,
-            inconclusive: true,
-            summary: INCONCLUSIVE.to_string(),
-        };
+        return inconclusive(INCONCLUSIVE.to_string());
+    }
+    let too_large = too_large_files(signs);
+    if fired == 0 && too_large > 0 {
+        return inconclusive(format!(
+            "Inconclusive: {too_large} evidence file(s) were too large to read; see the coverage list"
+        ));
     }
     let score = signs
         .iter()
@@ -237,6 +260,29 @@ mod tests {
         let v = report_of(&dir).verdict;
         assert_eq!((v.band, v.score, v.inconclusive), (Band::Medium, 20, false));
         assert!(v.summary.starts_with("Medium: 1 sign fired, "), "{v:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn too_large_evidence_is_inconclusive_not_none() {
+        let dir = fixture("clean");
+        fs::File::create(dir.join("filesystem.json"))
+            .unwrap()
+            .set_len(crate::report::folder::MAX_JSON_BYTES + 1)
+            .unwrap();
+        let r = report_of(&dir);
+        assert!(r.sample_ran);
+        assert_eq!(
+            r.verdict,
+            Verdict {
+                band: Band::Inconclusive,
+                score: 0,
+                inconclusive: true,
+                summary:
+                    "Inconclusive: 1 evidence file(s) were too large to read; see the coverage list"
+                        .to_string(),
+            }
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

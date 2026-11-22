@@ -1,6 +1,6 @@
 {
   "summary": {
-    "added": 7,
+    "added": 8,
     "modified": 2,
     "deleted": 1
   },
@@ -97,6 +97,16 @@
       "gid": 0,
       "mtime": "2026-11-21T20:30:47Z",
       "sha256": "7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e"
+    },
+    {
+      "change": "added",
+      "path": "/tmp/</script><!--\u2028\u202e\u0000x",
+      "kind": "file",
+      "size": 3,
+      "mode": "0644",
+      "uid": 1000,
+      "gid": 1000,
+      "mtime": "2026-11-21T20:30:51Z"
     },
     {
       "change": "deleted",
