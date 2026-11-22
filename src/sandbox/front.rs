@@ -439,8 +439,10 @@ fn exit_code_of(status: ExitStatus) -> ExitCode {
     }
 }
 
-fn teardown_panel(folder: Option<&str>) {
-    ui::success_panel("Session ended", &teardown_lines(folder));
+fn teardown_panel(folder: Option<&str>, report_lines: &[String]) {
+    let mut lines = teardown_lines(folder);
+    lines.extend(report_lines.iter().cloned());
+    ui::success_panel("Session ended", &lines);
 }
 
 /// The local sessions folder, created (0700) if missing.
@@ -824,7 +826,8 @@ fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
     drop(scratch);
     let evidence = save_vm_evidence(&session);
     let end = evidence.as_deref().and_then(read_end);
-    let outcome = finish(status, elapsed, evidence, end);
+    let report = evidence.as_deref().map(crate::report::generate);
+    let outcome = finish(status, elapsed, evidence, end, report);
     note("The Linux VM is left running for the next session. Stop it with: limactl stop fuuin");
     Ok(outcome)
 }
@@ -868,18 +871,46 @@ fn teardown_lines(folder: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn unexpected_text(detail: &str, folder: Option<&str>) -> (String, String) {
+/// The lines telling the analyst where the session's report went, or why
+/// it could not be written; empty when no evidence folder was saved.
+fn report_lines(r: Option<&io::Result<crate::report::Generated>>) -> Vec<String> {
+    match r {
+        Some(Ok(g)) => vec![
+            format!("Report: {}", sanitize(&g.html.display().to_string())),
+            sanitize(&g.verdict.summary),
+        ],
+        Some(Err(e)) => vec![format!(
+            "The report could not be written: {}",
+            sanitize(&e.to_string())
+        )],
+        None => Vec::new(),
+    }
+}
+
+/// The unexpected-end alert's message and hint; the report lines follow
+/// the `Saved to` line, one per line.
+fn unexpected_text(
+    detail: &str,
+    folder: Option<&str>,
+    report_lines: &[String],
+) -> (String, String) {
     let msg = format!("Session ended unexpectedly: {detail}");
-    let hint = match folder {
+    let mut hint = match folder {
         Some(f) => format!("{UNEXPECTED_HINT}\nSaved to {f}"),
         None => UNEXPECTED_HINT.to_string(),
     };
+    for l in report_lines {
+        hint.push('\n');
+        hint.push_str(l);
+    }
     (msg, hint)
 }
 
 /// The rail's closing step for a session: green with the teardown lines, or
 /// red with the unexpected-end alert or today's error message and hint.
-fn render_rail_finish(ended: &Ended, elapsed: Duration) -> String {
+/// `report_lines` follow the teardown lines or the unexpected alert's hint;
+/// a failed ending does not show them.
+fn render_rail_finish(ended: &Ended, elapsed: Duration, report_lines: &[String]) -> String {
     match ended {
         Ended::Clean { folder } => {
             let mut out = rail::header(
@@ -889,14 +920,14 @@ fn render_rail_finish(ended: &Ended, elapsed: Duration) -> String {
                 ),
                 Tone::Good,
             );
-            for l in teardown_lines(folder.as_deref()) {
+            for l in teardown_lines(folder.as_deref()).iter().chain(report_lines) {
                 out.push('\n');
-                out.push_str(&rail::note(&l));
+                out.push_str(&rail::note(l));
             }
             out
         }
         Ended::Unexpected { detail, folder } => {
-            let (msg, hint) = unexpected_text(detail, folder.as_deref());
+            let (msg, hint) = unexpected_text(detail, folder.as_deref(), report_lines);
             rail::error(&msg, &hint)
         }
         Ended::Failed { msg, hint } => rail::error(
@@ -940,14 +971,18 @@ fn ended_of(
 }
 
 /// After the runner: teardown panel on success, the unexpected-end alert
-/// (exit code 3), or an error otherwise.
+/// (exit code 3), or an error otherwise. `report` is the outcome of writing
+/// the session's report; it adds lines to the ending but never changes the
+/// exit code.
 fn finish(
     status: io::Result<ExitStatus>,
     elapsed: Duration,
     evidence: Option<PathBuf>,
     end: Option<EndMeta>,
+    report: Option<io::Result<crate::report::Generated>>,
 ) -> SandboxOutcome {
     let ended = ended_of(&status, evidence.as_deref(), end.as_ref());
+    let report_lines = report_lines(report.as_ref());
     let code = match (&ended, &status) {
         (Ended::Clean { .. }, _) => ExitCode::SUCCESS,
         (Ended::Unexpected { .. }, _) => ExitCode::from(UNEXPECTED_END_EXIT),
@@ -957,14 +992,16 @@ fn finish(
     let clean = matches!(ended, Ended::Clean { .. });
     if ui::is_rail() {
         match ended {
-            Ended::Clean { .. } => println!("{}", render_rail_finish(&ended, elapsed)),
-            _ => eprintln!("{}", render_rail_finish(&ended, elapsed)),
+            Ended::Clean { .. } => {
+                println!("{}", render_rail_finish(&ended, elapsed, &report_lines));
+            }
+            _ => eprintln!("{}", render_rail_finish(&ended, elapsed, &report_lines)),
         }
     } else {
         match ended {
-            Ended::Clean { folder } => teardown_panel(folder.as_deref()),
+            Ended::Clean { folder } => teardown_panel(folder.as_deref(), &report_lines),
             Ended::Unexpected { detail, folder } => {
-                let (msg, hint) = unexpected_text(&detail, folder.as_deref());
+                let (msg, hint) = unexpected_text(&detail, folder.as_deref(), &report_lines);
                 error_panel(msg, hint);
             }
             Ended::Failed { msg, hint } => error_panel(msg, hint),
@@ -1114,7 +1151,8 @@ fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
     let folder = sessions.join(&session);
     let evidence = folder.is_dir().then_some(folder);
     let end = evidence.as_deref().and_then(read_end);
-    Ok(finish(status, elapsed, evidence, end))
+    let report = evidence.as_deref().map(crate::report::generate);
+    Ok(finish(status, elapsed, evidence, end, report))
 }
 
 /// Writes `password` to a new 0600 `fuuin-pw-*` file under `dir`.
@@ -1444,19 +1482,64 @@ mod tests {
         assert!(q.password(Some("a\nb")).is_err());
     }
 
+    fn sample_generated() -> crate::report::Generated {
+        use crate::report::signs::Band;
+        use crate::report::verdict::Verdict;
+        crate::report::Generated {
+            html: PathBuf::from("/s/report.html"),
+            json: PathBuf::from("/s/report.json"),
+            verdict: Verdict {
+                band: Band::High,
+                score: 60,
+                inconclusive: false,
+                summary: "High: 3 signs fired, 2 checks did not run".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn report_lines_shapes() {
+        assert_eq!(
+            report_lines(Some(&Ok(sample_generated()))),
+            vec![
+                "Report: /s/report.html".to_string(),
+                "High: 3 signs fired, 2 checks did not run".to_string(),
+            ]
+        );
+        assert_eq!(
+            report_lines(Some(&Err(io::Error::other("disk full")))),
+            vec!["The report could not be written: disk full".to_string()]
+        );
+        assert!(report_lines(None).is_empty());
+    }
+
     #[test]
     fn rail_finish_clean_and_failed() {
         let clean = Ended::Clean {
             folder: Some("/h/.config/fuuin/sessions/fuuin_x_2026-11-21_10-00-00".into()),
         };
-        let ok = console::strip_ansi_codes(&render_rail_finish(&clean, Duration::from_secs(252)))
-            .to_string();
+        let ok =
+            console::strip_ansi_codes(&render_rail_finish(&clean, Duration::from_secs(252), &[]))
+                .to_string();
         assert_eq!(
             ok,
             "◇  Sandbox session ended (4m 12s · torn down cleanly)\n\
              │  The sample was never uploaded or copied out.\n\
              │  Evidence from the session was saved to /h/.config/fuuin/sessions/fuuin_x_2026-11-21_10-00-00.\n\
              │  The MicroVM and its RAM-backed session were destroyed; nothing else was kept."
+        );
+        let lines = report_lines(Some(&Ok(sample_generated())));
+        let with_report = console::strip_ansi_codes(&render_rail_finish(
+            &clean,
+            Duration::from_secs(252),
+            &lines,
+        ))
+        .to_string();
+        assert_eq!(
+            with_report,
+            format!(
+                "{ok}\n│  Report: /s/report.html\n│  High: 3 signs fired, 2 checks did not run"
+            )
         );
         let unsaved = teardown_lines(None);
         assert_eq!(unsaved[1], NOT_SAVED_LINE);
@@ -1466,6 +1549,7 @@ mod tests {
                 hint: "See the messages above.".into(),
             },
             Duration::from_secs(3),
+            &lines,
         ))
         .to_string();
         assert_eq!(
@@ -1490,21 +1574,40 @@ mod tests {
             Duration::from_secs(9),
             Some(folder.clone()),
             Some(end.clone()),
+            Some(Err(io::Error::other("disk full"))),
         );
         assert_eq!(out.code, ExitCode::from(3));
         assert!(!out.clean);
         assert_eq!(out.evidence.as_deref(), Some(folder.as_path()));
         let ended = ended_of(&Ok(ExitStatus::from_raw(3 << 8)), Some(&folder), Some(&end));
-        let text = console::strip_ansi_codes(&render_rail_finish(&ended, Duration::from_secs(9)))
-            .to_string();
+        let text =
+            console::strip_ansi_codes(&render_rail_finish(&ended, Duration::from_secs(9), &[]))
+                .to_string();
         assert_eq!(
             text,
             "■  Session ended unexpectedly: the guest shut down without a detach\n\
              │  Evidence was saved; treat this sample as hostile.\n\
              │  Saved to /home/a/.config/fuuin/sessions/fuuin_x_2026-11-21_10-00-00"
         );
+        let err_lines = report_lines(Some(&Err(io::Error::other("disk full"))));
+        let with_err = console::strip_ansi_codes(&render_rail_finish(
+            &ended,
+            Duration::from_secs(9),
+            &err_lines,
+        ))
+        .to_string();
+        assert_eq!(
+            with_err,
+            format!("{text}\n│  The report could not be written: disk full")
+        );
         // Exit 3 alone (no meta.json) is still an unexpected end.
-        let out = finish(Ok(ExitStatus::from_raw(3 << 8)), Duration::ZERO, None, None);
+        let out = finish(
+            Ok(ExitStatus::from_raw(3 << 8)),
+            Duration::ZERO,
+            None,
+            None,
+            None,
+        );
         assert_eq!(out.code, ExitCode::from(3));
         // `end.unexpected` alone too.
         let e = ended_of(&Ok(ExitStatus::from_raw(0)), None, Some(&end));
