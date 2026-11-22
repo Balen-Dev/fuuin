@@ -1,6 +1,7 @@
 //! The session report: a scored summary of an evidence folder.
 
 pub mod folder;
+pub mod signs;
 
 /// The report page written into the session folder.
 pub const HTML_NAME: &str = "report.html";
