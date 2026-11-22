@@ -161,10 +161,17 @@ failed to parse or too large; the reason is kept). A file is parsed with
 `serde_json::Value` first and read field by field with defaults, so an
 older or newer shape degrades to "unreadable field" notes, not a failure.
 
-Caps: a JSON file over 16 MiB is `unreadable: too large`; `console.log` is
-embedded up to 4 MiB (the head), with a note saying how much was cut and
-to open the file; `commands.jsonl` is embedded whole. The page's
-`<script>` block is therefore bounded by about 20 MiB.
+Caps (amended after the final review): a JSON file is read for scoring
+up to 256 MiB; above that it is `unreadable: too large`, and a too-large
+`connections.json` or `dns.json` still fires its network sign ("treated
+as network activity") while disk rules stay not-checked. The page embeds
+bounded rows per table (5,000 connections, 5,000 DNS queries, 20,000 disk
+changes, 20,000 commands, 500 findings per checkpoint) with a cut note
+naming the full file; `console.log` is embedded up to 4 MiB (the head)
+with the same kind of note. When nothing fired, the sample ran, and an
+evidence file was too large to read, the verdict is Inconclusive, not
+None. A memory log whose last completed checkpoint is the login baseline
+makes the kernel signs not-checked ("nothing was compared").
 
 ### `virustotal.json` and when it is written
 

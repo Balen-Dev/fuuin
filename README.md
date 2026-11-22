@@ -44,10 +44,13 @@ Each sandbox run leaves one folder with these files:
 | `connections.json` | JSON | Every destination the guest tried to reach (protocol, address, port, packets, bytes) and whether it ever answered. |
 | `filesystem.json` | JSON | Files added, modified and deleted on the guest's disk, with a summary; added files carry a SHA-256. |
 | `meta.json` | JSON | What ran (sample name, SHA-256, size), when, with which settings, how the session ended, and a list of the files with their format and source. |
+| `report.html` | HTML | Derived: the report page, written after the session from the files above. See [Report](#report). |
+| `report.json` | JSON | Derived: the verdict, the score and every sign, for scripts. |
+| `virustotal.json` | JSON | Derived: the VirusTotal result for the sample, only after a guided check of the same file in the same run. |
 
-Apart from the two plain-text logs and the packet capture, every file is JSON (one document, or one JSON object per line for `commands.jsonl`) with lowercase field names and RFC 3339 UTC times, so `jq`, scripts and a later HTML report can read it directly.
+Apart from the two plain-text logs, the packet capture and `report.html`, every file is JSON (one document, or one JSON object per line for `commands.jsonl`) with lowercase field names and RFC 3339 UTC times, so `jq`, scripts and the HTML report can read it directly.
 
-- **Trust.** Every file is *host-observed*: produced by the host from what crossed the console, the network interface or the disk, never reported by the guest. `meta.json` says so per file (`"source": "host-observed"`). The guest can still print misleading text to its own console, but it cannot edit these files.
+- **Trust.** Every evidence file is *host-observed*: produced by the host from what crossed the console, the network interface or the disk, never reported by the guest. `meta.json` says so per file (`"source": "host-observed"`). The guest can still print misleading text to its own console, but it cannot edit these files.
 - **`filesystem.json` is best-effort.** The disk image is read with `debugfs` after the session (it is never mounted), and writes still in the guest's page cache when it stopped are lost. `meta.json` marks it `"accuracy": "best-effort: unsynced guest writes may be missing"`.
 - **Unexpected ends.** A session that ends without a detach and without a shutdown you typed (`poweroff`, `halt`, `reboot`, `shutdown`, `init 0`, `init 6`), or because Firecracker exited with an error, is reported as `Session ended unexpectedly: ...` with `Evidence was saved; treat this sample as hostile.` `meta.json` records it in `end` (`"unexpected": true`), and `fuuin` exits with code **3**, so scripts can tell it apart from errors (1) and usage mistakes (2).
 
@@ -92,6 +95,83 @@ The memory check looks for a sample that patched the guest kernel (a rootkit hoo
 | `checkpoints[].restored` | Pages of the previous findings that are back to their login bytes. |
 | `checkpoints[].skipped` | Why the checkpoint did not run, or `null`. |
 
+## Report
+
+At the end of every sandbox run Fuuin reads the session folder and writes two files into it:
+
+- **`report.html`**: one self-contained page. Open it in any browser; it needs no server and loads nothing from the network. It has a dark theme. The evidence files are embedded in it (`console.log` up to its first 4 MiB, the packet captures by name and size only), so the page alone is enough to read the session. Long tables are cut to their first rows (5,000 connections, 5,000 DNS queries, 20,000 disk changes, 20,000 command lines, 500 findings per memory checkpoint) with a note naming the file that holds the rest; the signs still read every row.
+- **`report.json`**: the same verdict and signs, for scripts.
+
+When the run ends, the rail shows `Report: <folder>/report.html` and the verdict in one sentence, for example `High: 3 signs fired, 2 checks did not run`. A report is also written after an unexpected end. Neither file is evidence: both are derived from the evidence after the session, and `meta.json` does not list them.
+
+### Signs and the verdict
+
+A sign is a rule over the evidence. The report lists every sign, fired or not, so you can see what was checked: `fired`, `clear` (checked, nothing found), `noted` (shown, adds nothing) or `not_checked` (the file was missing or unreadable; the note says why).
+
+Each sign has a size:
+
+| Size | Points |
+|---|---|
+| strong | 40 |
+| medium | 20 |
+| weak | 10 |
+
+The score is the sum of the fired signs' points, capped at 100. It is a rough sum: **the list of fired signs is the real summary**, and the score only places it in a band.
+
+| Band | Score |
+|---|---|
+| None | 0 |
+| Low | 10 to 19 |
+| Medium | 20 to 39 |
+| High | 40 to 69 |
+| Critical | 70 and above |
+
+A changed kernel is always Critical, whatever the score.
+
+**Inconclusive** means no sign fired and no command mentioned `/sample` or the sample's name. A dormant sample is not a clean one: run it, then read the report. Listing `/sample` counts as running it; the rule only reads the transcript. Once any sign fires, the verdict stands whether or not the sample was seen to run.
+
+The twelve signs:
+
+| Sign | Fires when | Size | ATT&CK |
+|---|---|---|---|
+| Kernel code was changed | the last memory checkpoint found kernel code or read-only data changed | strong, always Critical | T1014 |
+| Kernel self-patches only | every memory finding is a kernel self-patch | noted | T1014 |
+| Final memory check was missed | the final memory check was missed and the session ended unexpectedly | medium | T1529 |
+| Session ended unexpectedly | `meta.json` records an unexpected end | medium | T1529 when the guest exited |
+| Tried to reach the outside | the guest tried a destination outside the sandbox, network on or off | medium | T1071 |
+| Looked up DNS names | the guest made any DNS query | weak | T1071.004 |
+| Added a persistence hook | a cron, systemd, init, `ld.so.preload`, SSH key, shell profile or account file was added or changed | strong | T1053.003, T1543.002, T1037, T1574.006, T1098.004, T1546.004 or T1136.001, by path |
+| Changed system programs | a file under `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin`, `/lib*`, `/usr/lib*` or `/boot` was added or changed | medium | T1554 |
+| Dropped new executables | an executable file was added elsewhere | weak | T1105 |
+| Created hidden files | a path with a component starting with `.` was added (shell dotfiles count as persistence instead) | weak | T1564.001 |
+| Deleted logs | a file under `/var/log` was deleted | medium | T1070.002 |
+| Flagged by VirusTotal | engines flag the sample: 5 or more malicious, 1 to 4 malicious, or suspicious only | strong, medium or weak | none |
+
+An evidence file over 256 MiB is not read: a too-large `connections.json` or `dns.json` fires its network sign anyway (that much traffic is itself activity), a too-large `filesystem.json` leaves the disk signs not checked, and when nothing fired because of it the verdict is Inconclusive rather than None.
+
+If only the login checkpoint was taken (with `--memory-check end`, the guest died before the final check), the kernel signs are not checked: the login checkpoint is the baseline and nothing was compared against it.
+
+A session with the memory check on that dies fires both "Final memory check was missed" and "Session ended unexpectedly": two mediums, High. The same end with the check off is Medium.
+
+**Guest housekeeping is not counted.** The guest's own boot and your shell history change a few files in every session. The disk signs skip these paths, and the page lists them:
+
+`/etc/localtime`, `/etc/timezone`, `/etc/resolv.conf`, `/etc/hostname`, `/etc/machine-id`, anything under `/run`, anything under `/var/log`, and any file named `.ash_history`, `.bash_history`, `.sh_history` or `.lesshst`.
+
+Deletions under `/var/log` still count ("Deleted logs"). Nothing else is skipped: a persistence hit under `/etc` is still a hit.
+
+**Trust.** Each sign says where its evidence came from. Every sign today is `host-observed` except "Flagged by VirusTotal" (`virustotal`). Signs from the guest helper, when it lands, will say `guest-reported`: the guest wrote them, so weigh them accordingly.
+
+### `--report` and `virustotal.json`
+
+`fuuin --report <folder>` writes the report for a saved session folder again and prints the path of `report.html`. The folder can be anywhere, as long as it holds a `meta.json`.
+
+```sh
+fuuin --report ~/.config/fuuin/sessions/fuuin_hello-elf_2026-11-21_14-02-11
+open "$(fuuin --report "$(fuuin --sessions | head -n1)")"   # macOS
+```
+
+`virustotal.json` appears only after a guided check of the same file (same SHA-256) in the same run, in either order: check then sandbox, or sandbox then check. Fuuin then writes it and rewrites the report. It is written also when VirusTotal has never seen the file; the report shows that as "not known to VirusTotal", not as a check that did not run. Plain `--check` and `--sandbox` runs never write it.
+
 ## Past sessions
 
 In guided mode, `Past sessions` lists the session folders, newest first. Choosing one leaves Fuuin and opens your shell (`$SHELL`) inside that folder, with `FUUIN_SESSION` set to its path; type `exit` to return to where you started. After a sandbox run, `Go to the session folder` under "What next?" does the same for the run that just ended.
@@ -100,6 +180,7 @@ In guided mode, `Past sessions` lists the session folders, newest first. Choosin
 fuuin --sessions      # session folder paths, newest first, one per line
 fuuin --session-dir   # the sessions folder itself
 cd "$(fuuin --sessions | head -n1)"
+fuuin --report "$(fuuin --sessions | head -n1)"   # rewrite the newest session's report
 ```
 
 ## Usage

@@ -10,6 +10,11 @@
 //! `~/.config/fuuin` is never touched. The tests take a lock and run one at
 //! a time: they share the VM, and one of them kills Firecracker there.
 //!
+//! Every run also checks the derived report: `report.json` has a verdict band
+//! and all twelve signs, and `report.html` names the session folder. The
+//! memory-check runs expect `kernel_modified` clear; the killed run expects
+//! `unexpected_end` fired.
+//!
 //! Needs the `fuuin` Lima VM set up by `scripts/install-macos.sh` (running or
 //! stopped), with the runner and `tcpdump` installed from this same source and
 //! the guest assets in the VM's cache dir (`/var/cache/fuuin` inside the VM;
@@ -471,6 +476,8 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
         "connections.json",
         "filesystem.json",
         "meta.json",
+        "report.html",
+        "report.json",
     ] {
         assert!(files.iter().any(|x| x == f), "{f} missing: {files:?}");
     }
@@ -509,7 +516,33 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
         );
         assert!(dir.join(f).is_file(), "{f} listed but not exported");
     }
+
+    let report = read_json(&dir.join("report.json"));
+    let band = report["verdict"]["band"].as_str().unwrap_or("");
+    assert!(
+        ["none", "low", "medium", "high", "critical", "inconclusive"].contains(&band),
+        "report.json verdict.band {}",
+        report["verdict"]["band"]
+    );
+    let signs = report["signs"].as_array().expect("report.json signs");
+    assert_eq!(signs.len(), 12, "report.json signs");
+    println!("verdict: {}", report["verdict"]["summary"]);
+    assert!(
+        read_text(&dir.join("report.html")).contains(name.as_str()),
+        "report.html names the session folder {name}"
+    );
     (dir, meta)
+}
+
+/// The `status` of the sign `id` in the session's `report.json`.
+fn sign_status(session: &Path, id: &str) -> String {
+    let report = read_json(&session.join("report.json"));
+    let signs = report["signs"].as_array().expect("report.json signs");
+    let sign = signs
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap_or_else(|| panic!("no sign {id} in report.json"));
+    sign["status"].as_str().unwrap_or("").to_owned()
 }
 
 /// `meta.json`'s `end.reason` and `end.unexpected`.
@@ -677,6 +710,7 @@ fn sandbox_end_to_end_no_net() {
     let cps = assert_memory_json(&session);
     assert_eq!(cps.len(), 2, "login and detach: {cps:?}");
     assert_eq!(cps[1]["trigger"], "detach", "last checkpoint");
+    assert_eq!(sign_status(&session, "kernel_modified"), "clear");
 }
 
 /// A shutdown the analyst typed is an expected end: exit 0, not 3.
@@ -764,6 +798,7 @@ fn sandbox_end_to_end_memory_check_at_shutdown() {
         "shutdown",
         "last checkpoint: {cps:?}"
     );
+    assert_eq!(sign_status(&session, "kernel_modified"), "clear");
 }
 
 /// Firecracker dying under the session is an unexpected end: exit 3.
@@ -799,13 +834,14 @@ fn sandbox_end_to_end_killed_firecracker_is_unexpected() {
     );
     assert_no_leftovers();
 
-    let (_, meta) = the_session(&home);
+    let (session, meta) = the_session(&home);
     let (reason, unexpected) = end_of(&meta);
     assert!(unexpected, "meta.json end.unexpected (reason {reason})");
     assert!(
         ["error", "guest_exited"].contains(&reason),
         "meta.json end.reason {reason}"
     );
+    assert_eq!(sign_status(&session, "unexpected_end"), "fired");
 }
 
 /// Nothing of a session is left in the VM: mounts, session dirs, VMM
