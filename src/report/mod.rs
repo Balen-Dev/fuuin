@@ -1,6 +1,7 @@
 //! The session report: a scored summary of an evidence folder.
 
 pub mod folder;
+pub mod html;
 pub mod signs;
 pub mod verdict;
 
@@ -8,6 +9,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+use verdict::Verdict;
 
 /// The report page written into the session folder.
 pub const HTML_NAME: &str = "report.html";
@@ -46,6 +49,28 @@ pub fn write_private(dir: &Path, name: &str, body: &[u8]) -> io::Result<PathBuf>
         return Err(e);
     }
     Ok(path)
+}
+
+/// What [`generate`] wrote, and the verdict it reached.
+#[derive(Debug)]
+pub struct Generated {
+    pub html: PathBuf,
+    pub json: PathBuf,
+    pub verdict: Verdict,
+}
+
+/// Reads the session folder `dir`, scores it and writes `report.json`
+/// then `report.html` into it, both mode 0600.
+pub fn generate(dir: &Path) -> io::Result<Generated> {
+    let folder = folder::read_folder(dir)?;
+    let r = verdict::build(&folder, crate::clock::now_secs());
+    let json = write_private(dir, JSON_NAME, verdict::render_json(&r).as_bytes())?;
+    let html = write_private(dir, HTML_NAME, html::render_html(&folder, &r).as_bytes())?;
+    Ok(Generated {
+        html,
+        json,
+        verdict: r.verdict,
+    })
 }
 
 /// A fresh copy of `src/report/fixtures/<name>` in its own temp dir, so
@@ -99,6 +124,45 @@ mod tests {
         symlink(&target, dir.join("report.json.tmp")).unwrap();
         assert!(write_private(&dir, JSON_NAME, b"three").is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_writes_both_files_private_and_twice() {
+        let dir = fixture("busy");
+        for _ in 0..2 {
+            let g = generate(&dir).unwrap();
+            assert_eq!(g.html, dir.join(HTML_NAME));
+            assert_eq!(g.json, dir.join(JSON_NAME));
+            assert_eq!(g.verdict.band, signs::Band::Critical);
+            for p in [&g.html, &g.json] {
+                let md = fs::symlink_metadata(p).unwrap();
+                assert!(md.is_file());
+                assert_eq!(md.permissions().mode() & 0o777, 0o600);
+            }
+        }
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(!name.to_string_lossy().ends_with(".tmp"), "{name:?}");
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(JSON_NAME)).unwrap()).unwrap();
+        assert_eq!(json["signs"].as_array().unwrap().len(), 12);
+        assert!(
+            fs::read_to_string(dir.join(HTML_NAME))
+                .unwrap()
+                .starts_with("<!doctype html>")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_without_meta_fails() {
+        let dir = std::env::temp_dir().join(format!("fuuin-generate-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(generate(&dir).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!dir.join(HTML_NAME).exists() && !dir.join(JSON_NAME).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

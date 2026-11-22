@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Fuuin report</title>
+</head>
+<body>
+<main id="app"></main>
+<script id="fuuin-data" type="application/json">/*__FUUIN_DATA__*/</script>
+<script>
+const data = JSON.parse(document.getElementById('fuuin-data').textContent);
+document.title = 'Fuuin report: ' + data.report.verdict.band;
+const h1 = document.createElement('h1');
+h1.textContent = data.report.verdict.band;
+document.getElementById('app').appendChild(h1);
+</script>
+</body>
+</html>
