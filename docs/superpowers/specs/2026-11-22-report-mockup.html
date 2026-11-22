@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>v6: dark only, calmer 3D</title>
+<style>
+  :root { --bg:#0a0b0f; --bg2:#12141a; --glass:rgba(255,255,255,.04); --edge:rgba(255,255,255,.08); --ink:#eef0f4; --muted:#8b909c; --band:#ff5a5f; --band2:#ff8a65; --shadow:0 20px 60px rgba(0,0,0,.55); }
+  * { box-sizing:border-box; }
+  html { scroll-behavior:smooth; }
+  body { margin:0; background: radial-gradient(1200px 600px at 50% -10%, #1a1420 0%, var(--bg) 60%); color:var(--ink); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif; -webkit-font-smoothing:antialiased; min-height:100vh; }
+  .bar { position:sticky; top:0; z-index:5; backdrop-filter: saturate(160%) blur(18px); background: rgba(10,11,15,.6); border-bottom:1px solid var(--edge); }
+  .bar .in { max-width:980px; margin:0 auto; padding:0 22px; height:50px; display:flex; align-items:center; justify-content:space-between; font-size:13px; }
+  .bar nav { display:flex; gap:22px; color:var(--muted); }
+  .bar nav span.on { color:var(--ink); font-weight:600; }
+  .bar .brand { font-weight:700; letter-spacing:.02em; }
+  .hero { position:relative; text-align:center; padding:120px 22px 80px; overflow:hidden; }
+  #gl { position:absolute; inset:0; width:100%; height:100%; display:block; }
+  .hero .c { position:relative; }
+  .hero .eyebrow { font-size:14px; color:var(--muted); animation: up 1.1s cubic-bezier(.2,.8,.2,1) both; }
+  .hero h1 { font-size:100px; line-height:1; font-weight:700; letter-spacing:-.04em; margin:14px 0 12px; background: linear-gradient(90deg, var(--band), var(--band2)); -webkit-background-clip:text; background-clip:text; color:transparent; animation: up 1.2s cubic-bezier(.2,.8,.2,1) .15s both; }
+  .hero p { font-size:24px; color:var(--muted); margin:0 auto; max-width:620px; animation: up 1.2s cubic-bezier(.2,.8,.2,1) .3s both; }
+  .pill { display:inline-flex; align-items:center; gap:10px; margin-top:30px; background:var(--glass); border:1px solid var(--edge); backdrop-filter: blur(10px); border-radius:999px; padding:10px 18px; font-size:15px; color:var(--muted); animation: up 1.2s cubic-bezier(.2,.8,.2,1) .45s both; }
+  .pill b { color:var(--ink); font-size:20px; font-variant-numeric: tabular-nums; }
+  @keyframes up { from { opacity:0; transform: translateY(26px); filter: blur(6px); } to { opacity:1; transform:none; filter:none; } }
+  .wrap { max-width:980px; margin:0 auto; padding:0 22px; }
+  .section { padding:48px 0; }
+  .section h2 { font-size:30px; letter-spacing:-.02em; margin:0 0 6px; }
+  .section .lead { color:var(--muted); font-size:16px; margin:0 0 22px; }
+  .reveal { opacity:0; transform: translateY(28px); transition: opacity 1s cubic-bezier(.2,.8,.2,1), transform 1s cubic-bezier(.2,.8,.2,1); }
+  .reveal.in { opacity:1; transform:none; }
+  /* signs as depth cards */
+  .signs { display:grid; gap:12px; perspective:1200px; }
+  .sign { display:grid; grid-template-columns: 1fr auto auto; gap:0 22px; align-items:center; padding:18px 22px; border-radius:16px; background:var(--glass); border:1px solid var(--edge); font-size:16px;
+          transform-style:preserve-3d; transition: transform .6s cubic-bezier(.2,.8,.2,1), background .4s, border-color .4s, box-shadow .6s; opacity:0; transform: translateY(16px); }
+  .in .sign { opacity:1; transform:none; }
+  .in .sign:nth-child(1){transition-delay:.05s}.in .sign:nth-child(2){transition-delay:.12s}.in .sign:nth-child(3){transition-delay:.19s}.in .sign:nth-child(4){transition-delay:.26s}.in .sign:nth-child(5){transition-delay:.33s}.in .sign:nth-child(6){transition-delay:.4s}
+  .sign:hover { transform: translateZ(24px) translateY(-2px) !important; background: rgba(255,255,255,.07); border-color: rgba(255,255,255,.16); box-shadow:var(--shadow); }
+  .sign b { font-weight:600; }
+  .sign small { display:block; color:var(--muted); font-size:13px; margin-top:3px; }
+  .chip { font-size:12px; font-weight:600; padding:4px 11px; border-radius:999px; background: rgba(255,90,95,.14); color:var(--band); white-space:nowrap; }
+  .att { font: 12px ui-monospace, "SF Mono", Menlo, monospace; color:var(--muted); }
+  .grey { opacity:.55; } .grey .chip { background:rgba(255,255,255,.06); color:var(--muted); }
+  /* parallax glass panel */
+  .panel { position:relative; border-radius:24px; background: linear-gradient(160deg, rgba(255,255,255,.06), rgba(255,255,255,.02)); border:1px solid var(--edge); padding:30px; transform-style:preserve-3d; transition: transform .2s ease-out; box-shadow:var(--shadow); }
+  .panel .layer { transform-style:preserve-3d; }
+  .tiles { display:grid; grid-template-columns: repeat(3,1fr); gap:18px; }
+  .tile h3 { margin:0; font-size:14px; color:var(--muted); font-weight:600; }
+  .tile .n { font-size:46px; font-weight:700; letter-spacing:-.03em; margin:6px 0 2px; transform: translateZ(40px); }
+  .tile p { margin:0; color:var(--muted); font-size:13px; }
+  .glow { position:absolute; inset:-1px; border-radius:24px; pointer-events:none; background: radial-gradient(400px 200px at var(--mx,50%) var(--my,50%), rgba(255,90,95,.12), transparent 60%); transition: opacity .3s; }
+  /* memory map, flat, tilts only on hover */
+  .map { border-radius:20px; overflow:hidden; border:1px solid var(--edge); background:var(--bg2); transition: transform .8s cubic-bezier(.2,.8,.2,1), box-shadow .8s; }
+  .mapwrap { perspective:1000px; } .mapwrap:hover .map { transform: rotateX(10deg) rotateY(-6deg); box-shadow:var(--shadow); }
+  .map canvas { width:100%; height:300px; display:block; }
+  .legend { display:flex; gap:16px; font-size:13px; color:var(--muted); margin-top:12px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:6px; vertical-align:-1px; }
+  .note { text-align:center; color:var(--muted); font-size:13px; padding:40px 0 60px; }
+  @media (prefers-reduced-motion: reduce) { .hero *, .reveal, .sign { animation:none; transition:none; opacity:1; transform:none; filter:none; } #gl { display:none; } }
+  @media (max-width:760px) { .hero h1 { font-size:64px; } .tiles { grid-template-columns:1fr; } }
+  .opts { max-width:980px; margin:0 auto 60px; padding:0 22px; display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .opt { background:var(--glass); border:2px solid var(--edge); border-radius:14px; padding:14px 16px; cursor:pointer; }
+  .opt.selected { border-color:#5b9cff; }
+  .opt h3 { margin:0 0 4px; font-size:15px; }
+  .opt p { margin:0; font-size:13px; color:var(--muted); }
+</style>
+</head>
+<body>
+<div class="bar"><div class="in">
+  <span class="brand">fuuin</span>
+  <nav><span class="on">Verdict</span><span>Session</span><span>Memory</span><span>Network</span><span>Disk</span><span>Commands</span><span>Console</span><span>Files</span></nav>
+</div></div>
+
+<div class="hero">
+  <canvas id="gl"></canvas>
+  <div class="c">
+    <div class="eyebrow">fuuin_evil.bin_2026-11-22_09-40-00 · 4m 12s · ended unexpectedly</div>
+    <h1>Critical</h1>
+    <p>11 signs fired. One check did not run.</p>
+    <div class="pill"><b id="score">0</b> score, the sum of the signs below</div>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="section reveal">
+    <h2>Signs</h2>
+    <p class="lead">What the host saw the sample do. Hover a sign: it lifts toward you.</p>
+    <div class="signs">
+      <div class="sign"><div><b>Kernel code was changed</b><small>some_function+0x40, 8 bytes · an earlier snapshot was lost</small></div><span class="chip">Strong</span><span class="att">T1014</span></div>
+      <div class="sign"><div><b>Added a persistence hook</b><small>/etc/cron.d/x · /etc/ld.so.preload</small></div><span class="chip">Strong</span><span class="att">T1053.003</span></div>
+      <div class="sign"><div><b>Tried to reach the outside</b><small>1 destination with network off</small></div><span class="chip">Medium</span><span class="att">T1071</span></div>
+      <div class="sign"><div><b>Session ended unexpectedly</b><small>the guest shut down without a detach</small></div><span class="chip">Medium</span><span class="att">T1529</span></div>
+      <div class="sign"><div><b>Dropped new executables</b><small>/tmp/.hidden/run</small></div><span class="chip">Weak</span><span class="att">T1105</span></div>
+      <div class="sign grey"><div><b>Flagged by VirusTotal</b><small>Not checked in this run</small></div><span class="chip">—</span><span class="att"></span></div>
+    </div>
+  </div>
+
+  <div class="section reveal">
+    <h2>At a glance</h2>
+    <p class="lead">One glass panel. Move the mouse across it: the numbers sit in front of the glass, and a glow follows you.</p>
+    <div class="panel" id="panel"><div class="glow"></div>
+      <div class="layer tiles">
+        <div class="tile"><h3>Memory</h3><div class="n">1</div><p>kernel finding at detach, 2 checkpoints</p></div>
+        <div class="tile"><h3>Network</h3><div class="n">1</div><p>outside destination, network off, 2 DNS names</p></div>
+        <div class="tile"><h3>Disk</h3><div class="n">10</div><p>changes, 4 ignored as housekeeping</p></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section reveal">
+    <h2>Memory</h2>
+    <p class="lead">The guest kernel as a map of pages. It lies flat and tilts only when you hover it.</p>
+    <div class="mapwrap"><div class="map"><canvas id="mem"></canvas></div></div>
+    <div class="legend"><span><i style="background:#5b9cff"></i>written</span><span><i style="background:#ff5a5f"></i>modified code</span><span><i style="background:#2a2d36"></i>untouched</span></div>
+  </div>
+  <div class="note">Dark only. Palette: near-black blue-grey, glass surfaces, coral for Critical (amber for Medium, blue for Low, green for None).</div>
+</div>
+
+<div class="opts">
+  <div class="opt" data-choice="good" onclick="toggleSelect(this)"><h3>This is the direction</h3><p>Build the real page like this.</p></div>
+  <div class="opt" data-choice="more" onclick="toggleSelect(this)"><h3>Close, but change something</h3><p>Tell me what in the terminal.</p></div>
+</div>
+
+<script>
+(function(){
+  var el=document.getElementById('score'), t0=null;
+  function f(t){ if(!t0)t0=t; var p=Math.min(1,(t-t0-500)/1200); if(p<0){requestAnimationFrame(f);return;} var e=1-Math.pow(1-p,3); el.textContent=Math.round(100*e); if(p<1)requestAnimationFrame(f);}
+  requestAnimationFrame(f);
+  var io=new IntersectionObserver(function(es){ es.forEach(function(e){ if(e.isIntersecting){ e.target.classList.add('in'); io.unobserve(e.target);} }); },{threshold:.15});
+  document.querySelectorAll('.reveal').forEach(function(n){ io.observe(n); });
+
+  var panel=document.getElementById('panel');
+  panel.addEventListener('mousemove', function(ev){ var r=panel.getBoundingClientRect(); var x=(ev.clientX-r.left)/r.width, y=(ev.clientY-r.top)/r.height;
+    panel.style.transform='rotateX('+((0.5-y)*6)+'deg) rotateY('+((x-0.5)*8)+'deg)'; panel.style.setProperty('--mx',(x*100)+'%'); panel.style.setProperty('--my',(y*100)+'%'); });
+  panel.addEventListener('mouseleave', function(){ panel.style.transform=''; });
+
+  var mc=document.getElementById('mem');
+  function drawMem(){ var dpr=Math.min(2,devicePixelRatio||1); mc.width=mc.clientWidth*dpr; mc.height=300*dpr; var g=mc.getContext('2d'); g.scale(dpr,dpr);
+    var W=mc.clientWidth,H=300, cols=64, rows=20, cw=W/cols, ch=H/rows, seed=7; function rnd(){ seed=(seed*9301+49297)%233280; return seed/233280; }
+    for(var r=0;r<rows;r++)for(var c=0;c<cols;c++){ var kernel=r<5, v=rnd(), col='#1a1d25';
+      if(kernel){ col = v<0.05?'#ff5a5f': v<0.3?'#5b9cff':'#2a2d36'; } else if(v<0.3) col='#243a5e';
+      g.fillStyle=col; g.beginPath(); g.roundRect(c*cw+1.5,r*ch+1.5,cw-3,ch-3,2); g.fill(); }
+    g.fillStyle='#8b909c'; g.font='12px -apple-system, sans-serif'; g.fillText('kernel code + rodata', 10, 5*ch-6); g.fillText('data + user space', 10, H-8); }
+  addEventListener('resize', drawMem); drawMem();
+
+  var cv=document.getElementById('gl'), gl=cv.getContext('webgl',{antialias:true,alpha:true});
+  if(!gl || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  var N=1600, base=new Float32Array(N*3);
+  for(var i=0;i<N;i++){ var u=Math.random()*2-1, th=Math.random()*6.2832, r=Math.sqrt(1-u*u); base[i*3]=r*Math.cos(th); base[i*3+1]=u; base[i*3+2]=r*Math.sin(th); }
+  var vs='attribute vec3 p;uniform float t;uniform float a;varying float d;void main(){float c=cos(t),s=sin(t);vec3 q=vec3(p.x*c-p.z*s,p.y,p.x*s+p.z*c);q.y+=0.08*sin(t*2.0+p.x*3.0);float z=q.z+2.6;gl_Position=vec4(q.x*a/z*1.6,q.y/z*1.6,0.0,1.0);gl_PointSize=(1.0+q.z)*2.4+1.0;d=(q.z+1.0)*0.5;}';
+  var fs='precision mediump float;uniform vec3 col;varying float d;void main(){vec2 c=gl_PointCoord-0.5;if(dot(c,c)>0.25)discard;gl_FragColor=vec4(col,0.06+d*0.6);}';
+  function sh(t,s){var o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);return o;}
+  var pr=gl.createProgram(); gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs)); gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs)); gl.linkProgram(pr); gl.useProgram(pr);
+  var buf=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,buf); gl.bufferData(gl.ARRAY_BUFFER,base,gl.STATIC_DRAW);
+  var lp=gl.getAttribLocation(pr,'p'); gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp,3,gl.FLOAT,false,0,0);
+  var ut=gl.getUniformLocation(pr,'t'), ua=gl.getUniformLocation(pr,'a'), uc=gl.getUniformLocation(pr,'col');
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  function size(){ var dpr=Math.min(2,devicePixelRatio||1); cv.width=cv.clientWidth*dpr; cv.height=cv.clientHeight*dpr; gl.viewport(0,0,cv.width,cv.height); }
+  addEventListener('resize',size); size();
+  function draw(t){ gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.uniform1f(ut,t*0.00012); gl.uniform1f(ua,cv.height/cv.width); gl.uniform3f(uc,1.0,0.35,0.37); gl.drawArrays(gl.POINTS,0,N); requestAnimationFrame(draw); }
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
