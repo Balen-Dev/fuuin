@@ -1,0 +1,59 @@
+{
+  "fuuin_version": "0.1.0",
+  "session_id": "3f08b6d1",
+  "name": "fuuin_report.pdf_2026-11-21_19-00-00",
+  "sample": {
+    "name": "report.pdf",
+    "sha256": "4d2f8a1c6b9e0d3f7a5c2e8b1d4f6a9c3e7b0d2f5a8c1e4b7d0f3a6c9e2b5d8f",
+    "size": 48213
+  },
+  "started": "2026-11-21T19:00:00Z",
+  "ended": "2026-11-21T19:00:31Z",
+  "settings": {
+    "net": "off",
+    "user": "alice",
+    "hostname": "db-01",
+    "lived_in": false,
+    "cpus": 2,
+    "mem_mib": 1024,
+    "disk_gib": 4
+  },
+  "end": {
+    "reason": "detached",
+    "unexpected": false,
+    "detail": ""
+  },
+  "files": {
+    "commands.jsonl": {
+      "bytes": 97,
+      "source": "host-observed",
+      "format": "jsonl",
+      "accuracy": null
+    },
+    "connections.json": {
+      "bytes": 24,
+      "source": "host-observed",
+      "format": "json",
+      "accuracy": null
+    },
+    "console.log": {
+      "bytes": 108,
+      "source": "host-observed",
+      "format": "text",
+      "accuracy": null
+    },
+    "dns.json": {
+      "bytes": 20,
+      "source": "host-observed",
+      "format": "json",
+      "accuracy": null
+    },
+    "filesystem.json": {
+      "bytes": 1114,
+      "source": "host-observed",
+      "format": "json",
+      "accuracy": "best-effort: unsynced guest writes may be missing"
+    }
+  },
+  "notes": []
+}

@@ -1,0 +1,55 @@
+{
+  "summary": {
+    "added": 3,
+    "modified": 1,
+    "deleted": 0
+  },
+  "accuracy": "best-effort: unsynced guest writes may be missing",
+  "changes": [
+    {
+      "change": "added",
+      "path": "/etc/localtime",
+      "kind": "symlink",
+      "size": 27,
+      "mode": "0777",
+      "uid": 0,
+      "gid": 0,
+      "mtime": "2026-11-21T19:00:04Z"
+    },
+    {
+      "change": "modified",
+      "path": "/etc/resolv.conf",
+      "kind": "file",
+      "size": 24,
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "mtime": "2026-11-21T19:00:05Z",
+      "changed": [
+        "size",
+        "mtime"
+      ]
+    },
+    {
+      "change": "added",
+      "path": "/etc/timezone",
+      "kind": "file",
+      "size": 4,
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "mtime": "2026-11-21T19:00:04Z",
+      "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "change": "added",
+      "path": "/run/mount",
+      "kind": "dir",
+      "size": 60,
+      "mode": "0755",
+      "uid": 0,
+      "gid": 0,
+      "mtime": "2026-11-21T19:00:04Z"
+    }
+  ]
+}

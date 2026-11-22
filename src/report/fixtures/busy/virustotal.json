@@ -1,0 +1,66 @@
+{
+  "source": "virustotal",
+  "checked": "2026-11-21T20:35:10Z",
+  "sha256": "abababababababababababababababababababababababababababababababab",
+  "found": true,
+  "report": {
+    "sha256": "abababababababababababababababababababababababababababababababab",
+    "malicious": 7,
+    "suspicious": 1,
+    "undetected": 60,
+    "total_engines": 68,
+    "type_description": "ELF",
+    "names": [
+      "evil.bin",
+      "u"
+    ],
+    "first_seen": "2026-10-02T08:14:55Z",
+    "last_seen": "2026-11-20T17:03:41Z",
+    "detections": [
+      {
+        "engine": "EngineA",
+        "label": "Linux.Trojan.Agent",
+        "category": "malicious"
+      },
+      {
+        "engine": "EngineB",
+        "label": "ELF:Backdoor-X",
+        "category": "malicious"
+      },
+      {
+        "engine": "EngineC",
+        "label": "Trojan.Linux.Generic",
+        "category": "malicious"
+      },
+      {
+        "engine": "EngineD",
+        "label": "Unix.Malware.Rootkit",
+        "category": "malicious"
+      },
+      {
+        "engine": "EngineE",
+        "label": "Linux/Agent.B",
+        "category": "malicious"
+      },
+      {
+        "engine": "EngineF",
+        "label": "HEUR:Backdoor.Linux.Agent",
+        "category": "malicious"
+      },
+      {
+        "engine": "EngineG",
+        "label": "Malicious (score: 99)",
+        "category": "malicious"
+      },
+      {
+        "engine": "EngineH",
+        "label": "Suspicious.ELF",
+        "category": "suspicious"
+      }
+    ],
+    "undetected_engines": [
+      "EngineI",
+      "EngineJ"
+    ]
+  }
+}
