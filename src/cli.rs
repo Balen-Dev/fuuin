@@ -84,6 +84,8 @@ pub enum Mode {
         memory_check: Option<MemoryCheck>,
     },
     Doctor,
+    /// `--report`: write report.html and report.json into a session folder.
+    Report(PathBuf),
     /// `--sessions`: print each saved session folder, newest first.
     Sessions,
     /// `--session-dir`: print the folder sessions are saved in.
@@ -105,7 +107,7 @@ pub enum Mode {
     long_about = "Private local malware analysis.\n\n\
         --check looks up a file's SHA-256 on VirusTotal (the file is never uploaded) and works for any file.\n\
         --sandbox opens any file inside a Linux Firecracker MicroVM.",
-    group(ArgGroup::new("mode").required(false).multiple(false).args(["check", "sandbox", "doctor", "sessions", "session_dir"])),
+    group(ArgGroup::new("mode").required(false).multiple(false).args(["check", "sandbox", "report", "doctor", "sessions", "session_dir"])),
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true
 )]
@@ -119,6 +121,9 @@ struct Cli {
     /// Open FILE in a disposable MicroVM sandbox (any file type)
     #[arg(long, value_name = "FILE")]
     sandbox: Option<PathBuf>,
+    /// Write report.html and report.json for a saved session folder
+    #[arg(long, value_name = "FOLDER")]
+    report: Option<PathBuf>,
     /// Check that the host can run the sandbox
     #[arg(long)]
     doctor: bool,
@@ -130,46 +135,46 @@ struct Cli {
     session_dir: bool,
 
     /// VirusTotal API key (with --check)
-    #[arg(long, value_name = "KEY", conflicts_with_all = ["sandbox", "doctor", "sessions", "session_dir"])]
+    #[arg(long, value_name = "KEY", conflicts_with_all = ["sandbox", "report", "doctor", "sessions", "session_dir"])]
     vt_key: Option<String>,
     /// Emit JSON output (with --check)
-    #[arg(long, conflicts_with_all = ["sandbox", "doctor", "sessions", "session_dir"])]
+    #[arg(long, conflicts_with_all = ["sandbox", "report", "doctor", "sessions", "session_dir"])]
     json: bool,
 
     /// Allow guest network access (with --sandbox)
-    #[arg(long, conflicts_with_all = ["check", "doctor", "sessions", "session_dir", "no_net"])]
+    #[arg(long, conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir", "no_net"])]
     net: bool,
     /// Deny guest network access (with --sandbox; asked if neither is given)
-    #[arg(long, conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     no_net: bool,
     /// Guest root password (with --sandbox). Visible to other users in `ps`
     /// and kept in shell history; leave it out to be prompted, which is safer
-    #[arg(long, value_name = "PW", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, value_name = "PW", conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     root_password: Option<String>,
     /// Guest user name (with --sandbox)
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     user: Option<String>,
     /// Guest hostname (with --sandbox)
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     hostname: Option<String>,
     /// Populate the guest with lived-in user artifacts (with --sandbox)
-    #[arg(long, conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     lived_in: bool,
     /// Guest vCPU count (with --sandbox)
-    #[arg(long, value_name = "N", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, value_name = "N", conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     cpus: Option<u32>,
     /// Guest memory size, e.g. 512M (with --sandbox)
-    #[arg(long, value_name = "SIZE", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, value_name = "SIZE", conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     mem: Option<String>,
     /// Guest disk size, e.g. 2G (with --sandbox)
-    #[arg(long, value_name = "SIZE", conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, value_name = "SIZE", conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     disk: Option<String>,
     /// Show the guest's full boot log, for debugging (with --sandbox)
-    #[arg(long, conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     verbose: bool,
     /// Compare guest kernel memory before and after: off, end, or every=<MINUTES>
     /// (with --sandbox)
-    #[arg(long, value_name = "MODE", value_parser = clap::value_parser!(MemoryCheck), conflicts_with_all = ["check", "doctor", "sessions", "session_dir"])]
+    #[arg(long, value_name = "MODE", value_parser = clap::value_parser!(MemoryCheck), conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     memory_check: Option<MemoryCheck>,
 }
 
@@ -224,6 +229,8 @@ impl From<Cli> for Mode {
                 verbose: c.verbose,
                 memory_check: c.memory_check,
             }
+        } else if let Some(dir) = c.report {
+            Mode::Report(dir)
         } else if c.doctor {
             Mode::Doctor
         } else if c.sessions {
@@ -418,6 +425,27 @@ mod tests {
             &["--sessions", "--sandbox", "f"],
             &["--sessions", "--json"],
             &["--session-dir", "--net"],
+        ] {
+            assert!(p(args).is_err(), "{args:?} parsed");
+        }
+    }
+
+    #[test]
+    fn report_flag() {
+        assert_eq!(
+            p(&["--report", "/x"]).unwrap(),
+            Mode::Report(PathBuf::from("/x"))
+        );
+        for args in [
+            &["--report", "/x", "--sandbox", "f"][..],
+            &["--report", "/x", "--json"],
+            &["--report", "/x", "--sessions"],
+            &["--report", "/x", "--net"],
+            &["--report", "/x", "--check", "f"],
+            &["--report", "/x", "--doctor"],
+            &["--report", "/x", "--vt-key", "k"],
+            &["--report", "/x", "--verbose"],
+            &["--report", "/x", "--memory-check", "end"],
         ] {
             assert!(p(args).is_err(), "{args:?} parsed");
         }

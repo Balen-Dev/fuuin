@@ -109,3 +109,72 @@ fn session_flags_without_home_fail() {
         assert!(out.stdout.is_empty(), "{arg}");
     }
 }
+
+fn report_scratch(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("fuuin-cli-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn report_flag_writes_the_page() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = report_scratch("report-ok");
+    std::fs::write(
+        dir.join("meta.json"),
+        include_str!("../src/report/fixtures/clean/meta.json"),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_fuuin"))
+        .arg("--report")
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let want = format!("{}\n", dir.join("report.html").display());
+    let modes: Vec<u32> = ["report.html", "report.json"]
+        .iter()
+        .map(|n| {
+            std::fs::metadata(dir.join(n))
+                .unwrap_or_else(|e| panic!("{n}: {e}"))
+                .permissions()
+                .mode()
+                & 0o777
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(stdout, want);
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(modes, [0o600, 0o600]);
+    assert!(!stdout.contains('┌'), "{stdout}");
+}
+
+#[test]
+fn report_flag_on_a_missing_folder_fails() {
+    let dir = report_scratch("report-missing");
+    let gone = dir.join("nope");
+    let out = Command::new(env!("CARGO_BIN_EXE_fuuin"))
+        .arg("--report")
+        .arg(&gone)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(out.stdout.is_empty());
+    assert!(stderr.starts_with("error: "), "{stderr}");
+    assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr}");
+}

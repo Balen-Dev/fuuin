@@ -19,6 +19,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use owo_colors::OwoColorize;
 
 use crate::check::{self, CheckResult};
+use crate::report::virustotal::{VtRecord, attach_virustotal, sample_sha256};
 use crate::sandbox::front::{self, SandboxOutcome, SandboxQuestions, SandboxRequest};
 use crate::sandbox::runner::install_stop_handlers;
 use crate::ui::rail::{self, Tone};
@@ -229,6 +230,10 @@ struct Session<'a> {
     key: Option<String>,
     checked: HashSet<PathBuf>,
     last_report: Option<Report>,
+    /// The last VirusTotal answer about a file, kept for the report.
+    last_check: Option<VtRecord>,
+    /// The last sandbox run's session folder, if evidence was saved.
+    last_evidence: Option<PathBuf>,
     last_code: Option<ExitCode>,
     /// Where saved session folders live.
     sessions_dir: PathBuf,
@@ -397,6 +402,7 @@ impl Session<'_> {
                     term_width(),
                 ));
                 self.checked.insert(file.clone());
+                self.last_check = Some(VtRecord::found(report.clone(), crate::clock::now_secs()));
                 self.last_report = Some(report);
                 self.last_code = Some(ExitCode::SUCCESS);
                 (true, false)
@@ -404,6 +410,7 @@ impl Session<'_> {
             CheckResult::Unknown { sha256, elapsed } => {
                 self.put(&vt_rail::render_unknown(&sha256, elapsed));
                 self.checked.insert(file.clone());
+                self.last_check = Some(VtRecord::unknown(&sha256, crate::clock::now_secs()));
                 self.last_report = None;
                 self.last_code = Some(ExitCode::SUCCESS);
                 (false, true)
@@ -416,6 +423,7 @@ impl Session<'_> {
                 );
                 self.put(&line);
                 self.put(&rail::note(NO_KEY));
+                self.last_check = None;
                 self.last_report = None;
                 self.last_code = Some(ExitCode::SUCCESS);
                 (false, false)
@@ -435,22 +443,46 @@ impl Session<'_> {
                     // A rejected key is forgotten, so the next check asks again.
                     self.key = None;
                 }
+                self.last_check = None;
                 self.last_report = None;
                 self.last_code = Some(ExitCode::from(1));
                 (false, false)
             }
             CheckResult::Cancelled => {
                 self.put(&rail::note("Cancelled."));
+                self.last_check = None;
                 self.last_report = None;
                 self.last_code = Some(ExitCode::SUCCESS);
                 (false, false)
             }
         };
+        self.try_attach();
         self.put(&"│".dimmed().to_string());
         Ok(State::AfterCheck {
             file,
             items: menus::next_after_check(found, unknown),
         })
+    }
+
+    /// Keeps the last VirusTotal answer with the last session's report when
+    /// both are about the same file; any other pairing is left alone.
+    fn try_attach(&mut self) {
+        let (Some(rec), Some(dir)) = (&self.last_check, &self.last_evidence) else {
+            return;
+        };
+        if sample_sha256(dir).ok().as_deref() != Some(rec.sha256.as_str()) {
+            return;
+        }
+        let line = match attach_virustotal(dir, rec) {
+            Ok(g) => rail::note(&format!(
+                "VirusTotal result added to the report: {}",
+                sanitize(&g.html.display().to_string())
+            )),
+            Err(e) => rail::warn(&sanitize(&format!(
+                "Could not add the VirusTotal result to the report: {e}"
+            ))),
+        };
+        self.put(&line);
     }
 
     fn sandbox(&mut self, req: SandboxRequest) -> Result<State, Cancel> {
@@ -470,6 +502,8 @@ impl Session<'_> {
             return Err(Cancel);
         }
         self.last_code = Some(outcome.code);
+        self.last_evidence = outcome.evidence.clone();
+        self.try_attach();
         self.put(&"│".dimmed().to_string());
         Ok(State::AfterSandbox {
             req,
@@ -499,6 +533,8 @@ pub fn run_with(
         key: non_empty(env_key.as_deref()),
         checked: HashSet::new(),
         last_report: None,
+        last_check: None,
+        last_evidence: None,
         last_code: None,
         sessions_dir,
         finished: None,
@@ -1277,6 +1313,163 @@ mod tests {
                 .ends_with("└  opening fuuin_x_2026-11-21_10-00-00"),
             "{out}"
         );
+    }
+
+    /// A temp copy of the busy fixture without its `virustotal.json`.
+    fn evidence_dir() -> PathBuf {
+        let dir = crate::report::fixture("busy");
+        std::fs::remove_file(dir.join(crate::report::VT_NAME)).unwrap();
+        dir
+    }
+
+    fn read_vt(dir: &Path) -> serde_json::Value {
+        let text = std::fs::read_to_string(dir.join(crate::report::VT_NAME)).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    const ADDED: &str = "VirusTotal result added to the report";
+
+    #[test]
+    fn check_then_sandbox_writes_virustotal_json() {
+        let dir = evidence_dir();
+        let mut a = FakeActions {
+            evidence: Some(dir.clone()),
+            ..FakeActions::default()
+        };
+        let start = Start::Check {
+            file: PathBuf::from("/tmp/s"),
+            vt_key: Some("k".into()),
+        };
+        // Unknown → Sandbox; then Settings, password, and Esc at "What next?".
+        let answers = vec![
+            Answer::Pick(0),
+            Answer::Pick(0),
+            Answer::Text("pw".into()),
+            Answer::Cancel,
+        ];
+        let (code, asked, out) = drive_in(start, answers, &mut a, None, no_sessions());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(asked, vec!["What next?", "Settings", PW, "What next?"]);
+        let vt = read_vt(&dir);
+        assert_eq!(vt["found"], false);
+        assert_eq!(vt["sha256"], "ab".repeat(32));
+        assert!(out.contains(ADDED), "{out}");
+        assert!(dir.join(crate::report::HTML_NAME).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_then_check_writes_virustotal_json() {
+        let dir = evidence_dir();
+        let mut a = FakeActions {
+            evidence: Some(dir.clone()),
+            ..FakeActions::default()
+        };
+        a.results.push_back(CheckResult::Found {
+            report: Report {
+                sha256: "ab".repeat(32),
+                malicious: 3,
+                suspicious: 0,
+                undetected: 1,
+                total_engines: 4,
+                type_description: None,
+                names: vec![],
+                first_seen: None,
+                last_seen: None,
+                detections: vec![],
+                undetected_engines: vec![],
+            },
+            facts: crate::ui::vt_rail::FileFacts {
+                name: "s".into(),
+                size: 3,
+            },
+            elapsed: Duration::from_millis(100),
+        });
+        // [GoToFolder, SandboxAgain, CheckThis, CheckAnother, Quit] → CheckThis.
+        let answers = vec![
+            Answer::Pick(0),
+            Answer::Text("pw".into()),
+            Answer::Pick(2),
+            Answer::Cancel,
+        ];
+        let (code, _, out) = drive_in(
+            Start::Sandbox(sreq("/tmp/s")),
+            answers,
+            &mut a,
+            Some("k"),
+            no_sessions(),
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(a.checks.len(), 1);
+        let vt = read_vt(&dir);
+        assert_eq!(vt["found"], true);
+        assert_eq!(vt["report"]["sha256"], "ab".repeat(32));
+        assert_eq!(vt["source"], "virustotal");
+        assert!(out.contains(ADDED), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_check_after_sandbox_writes_nothing() {
+        let dir = evidence_dir();
+        let mut a = FakeActions {
+            evidence: Some(dir.clone()),
+            ..FakeActions::default()
+        };
+        a.results.push_back(CheckResult::Failed {
+            sha256: Some("ab".repeat(32)),
+            msg: "x".into(),
+            hint: "y".into(),
+        });
+        // [GoToFolder, SandboxAgain, CheckThis, CheckAnother, Quit] → CheckThis.
+        let answers = vec![
+            Answer::Pick(0),
+            Answer::Text("pw".into()),
+            Answer::Pick(2),
+            Answer::Cancel,
+        ];
+        let (_, _, out) = drive_in(
+            Start::Sandbox(sreq("/tmp/s")),
+            answers,
+            &mut a,
+            Some("k"),
+            no_sessions(),
+        );
+        assert_eq!(a.checks.len(), 1);
+        assert!(!dir.join(crate::report::VT_NAME).exists());
+        assert!(!out.contains("added to the report"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_different_file_writes_nothing() {
+        let dir = evidence_dir();
+        let meta = dir.join("meta.json");
+        let text = std::fs::read_to_string(&meta).unwrap();
+        assert!(text.contains(&"ab".repeat(32)));
+        std::fs::write(&meta, text.replace(&"ab".repeat(32), &"cd".repeat(32))).unwrap();
+        let mut a = FakeActions {
+            evidence: Some(dir.clone()),
+            ..FakeActions::default()
+        };
+        let start = Start::Check {
+            file: PathBuf::from("/tmp/s"),
+            vt_key: Some("k".into()),
+        };
+        let answers = vec![
+            Answer::Pick(0),
+            Answer::Pick(0),
+            Answer::Text("pw".into()),
+            Answer::Cancel,
+        ];
+        let (code, _, out) = drive_in(start, answers, &mut a, None, no_sessions());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(a.sandboxes.len(), 1);
+        assert!(!dir.join(crate::report::VT_NAME).exists());
+        assert!(!dir.join(crate::report::JSON_NAME).exists());
+        assert!(!out.contains(ADDED), "{out}");
+        assert!(!out.contains("Could not add"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod folder;
 pub mod html;
 pub mod signs;
 pub mod verdict;
+pub mod virustotal;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -71,6 +72,23 @@ pub fn generate(dir: &Path) -> io::Result<Generated> {
         json,
         verdict: r.verdict,
     })
+}
+
+/// `fuuin --report <FOLDER>`: writes the report files and prints the page's
+/// path on stdout (exit 0), or `error: <e>` on stderr (exit 1).
+pub fn run_report_flag(dir: &Path) -> std::process::ExitCode {
+    let result = generate(dir).and_then(|g| {
+        let mut out = io::stdout().lock();
+        writeln!(out, "{}", g.html.display())?;
+        out.flush()
+    });
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 /// A fresh copy of `src/report/fixtures/<name>` in its own temp dir, so

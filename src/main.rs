@@ -13,6 +13,7 @@ fn main() -> std::process::ExitCode {
     match mode {
         Mode::Sessions => return fuuin::home::run_sessions_flag(true),
         Mode::SessionDir => return fuuin::home::run_sessions_flag(false),
+        Mode::Report(dir) => return fuuin::report::run_report_flag(&dir),
         _ => {}
     }
     let json = matches!(mode, Mode::Check { json: true, .. });
@@ -70,6 +71,8 @@ fn main() -> std::process::ExitCode {
         Mode::Doctor => fuuin::doctor::run_doctor(),
         Mode::RunSandbox(args) => fuuin::sandbox::runner::run_cli(&args),
         Mode::KernelSymbols(args) => fuuin::sandbox::runner::ksyms::run_cli(&args),
-        Mode::Sessions | Mode::SessionDir => unreachable!("handled before the gate"),
+        Mode::Sessions | Mode::SessionDir | Mode::Report(_) => {
+            unreachable!("handled before the gate")
+        }
     }
 }
