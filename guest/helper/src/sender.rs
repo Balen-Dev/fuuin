@@ -283,6 +283,7 @@ fn pump(outbox: &Arc<Outbox>, stream: &mut UnixStream, backoff: &mut Backoff) ->
                 if st.reader_dead && st.inbox.is_empty() {
                     return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
                 }
+                let applied = !st.inbox.is_empty();
                 while let Some(msg) = st.inbox.pop_front() {
                     match msg {
                         In::Hello { seen } if !handshaken => {
@@ -303,6 +304,13 @@ fn pump(outbox: &Arc<Outbox>, stream: &mut UnixStream, backoff: &mut Backoff) ->
                         }
                         In::Sync => sync = true,
                     }
+                }
+                // Acks change what `wait_ack`/`wait_drained` wait for. Their
+                // waiters may have woken on the reader's notify before the
+                // ack was applied here; wake them again or, with nothing to
+                // write, this loop waits below and they sleep to timeout.
+                if applied {
+                    outbox.cv.notify_all();
                 }
                 if handshaken {
                     st.connected = true;

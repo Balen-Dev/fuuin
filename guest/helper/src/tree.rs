@@ -10,7 +10,6 @@ pub const MAX_ENTRIES: usize = 32768;
 
 struct Node {
     ppid: u32,
-    #[allow(dead_code)]
     exe: String,
     sample: bool,
     alive: bool,
@@ -44,6 +43,7 @@ impl Pids {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -96,10 +96,17 @@ impl Pids {
         self.nodes.get(&pid).map(|n| n.ppid)
     }
 
+    /// The image `pid` last ran (as recorded at fork or exec).
+    pub fn exe(&self, pid: u32) -> Option<&str> {
+        self.nodes.get(&pid).map(|n| n.exe.as_str())
+    }
+
     pub fn is_sample(&self, pid: u32) -> bool {
         self.nodes.get(&pid).is_some_and(|n| n.sample)
     }
 
+    // For the file thread (a later task): a write by a sample process.
+    #[allow(dead_code)]
     pub fn set_sample(&mut self, pid: u32) {
         if let Some(n) = self.nodes.get_mut(&pid) {
             n.sample = true;

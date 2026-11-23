@@ -46,10 +46,16 @@ fn socket_path() -> PathBuf {
 }
 
 /// Flushes filesystem buffers. `sync(2)` takes no arguments and cannot fail.
-fn sync_disk() {
+#[cfg(not(test))]
+pub fn sync_disk() {
     // SAFETY: no pointers or preconditions; the call only schedules writeback.
     unsafe { libc::sync() }
 }
+
+/// Unit tests must not depend on the host disk's writeback latency (a real
+/// `sync(2)` in the Docker VM can take seconds).
+#[cfg(test)]
+pub fn sync_disk() {}
 
 fn ctl(event: &str) -> Out {
     Out::Ctl(CtlLine {

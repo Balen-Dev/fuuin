@@ -1,26 +1,37 @@
-//! `sysmond`: guest-side helper. The daemon arrives in later tasks.
+//! `sysmond`: guest-side helper. With no arguments it runs the daemon;
+//! `--flush` is the shutdown handshake client.
 
-// Wired into the daemon by later tasks; until then nothing calls them.
-#[allow(dead_code)]
+// Off Linux only the portable modules build (for their tests), so the daemon
+// does not use them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod clock;
-// `serve` is wired in by the daemon task; `flush` is already used.
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod control;
+#[cfg(target_os = "linux")]
+mod daemon;
+#[cfg(target_os = "linux")]
+mod nl;
+#[cfg(target_os = "linux")]
+mod procs;
+// The file, sys and ksym lines arrive in later tasks.
 #[allow(dead_code)]
 mod proto;
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod queue;
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod sample;
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod sender;
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod tree;
 
 fn main() {
     if std::env::args().any(|a| a == "--flush") {
         std::process::exit(control::flush());
     }
-    // The daemon proper arrives in a later task.
-    std::process::exit(0);
+    #[cfg(target_os = "linux")]
+    std::process::exit(daemon::run());
+    // The daemon needs Linux (netlink connector, vsock).
+    #[cfg(not(target_os = "linux"))]
+    std::process::exit(1);
 }
