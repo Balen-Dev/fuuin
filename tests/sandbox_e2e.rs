@@ -10,6 +10,11 @@
 //! `~/.config/fuuin` is never touched. The tests take a lock and run one at
 //! a time: they share the VM, and one of them kills Firecracker there.
 //!
+//! A plain detach run with the development guest image checks the guest
+//! helper end to end: `processes.jsonl` has the sample's start,
+//! `file_events.jsonl` a file the console created, and `guest.json` a
+//! connected, untampered channel.
+//!
 //! Every run also checks the derived report: `report.json` has a verdict band
 //! and all twelve signs, and `report.html` names the session folder. The
 //! memory-check runs expect `kernel_modified` clear; the killed run expects
@@ -27,6 +32,13 @@
 //! persona pack) in a directory inside the VM and run with its path in the
 //! environment, which the front passes on to the runner:
 //!   FUUIN_ASSET_DIR=/path/in/the/vm cargo test --test sandbox_e2e -- --ignored --nocapture
+//!
+//! The guest helper ships in a rootfs newer than the published one: until
+//! it is released, build it (`guest/build-rootfs.sh`), copy it with the
+//! kernel and persona pack into that directory, and pass its SHA-256 too
+//! (the runs then carry the `development guest image` note):
+//!   FUUIN_ASSET_DIR=/path/in/the/vm FUUIN_DEV_ROOTFS_SHA256=<sha256> \
+//!     cargo test --test sandbox_e2e -- --ignored --nocapture
 //!
 //! The front runs under a pseudo-terminal (`forkpty`) so the session sees a
 //! real TTY end to end: front, `limactl shell`, ssh, sudo, runner, bridge.
@@ -328,8 +340,21 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
-/// A plain-mode sandbox run of `sample` with `home` as `FUUIN_HOME`.
+/// `FUUIN_ASSET_DIR` and `FUUIN_DEV_ROOTFS_SHA256` from the test's own
+/// environment, to pass on to the front (see the module docs).
+fn asset_env() -> Vec<(&'static str, String)> {
+    ["FUUIN_ASSET_DIR", "FUUIN_DEV_ROOTFS_SHA256"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)))
+        .collect()
+}
+
+/// A plain-mode sandbox run of `sample` with `home` as `FUUIN_HOME`; the
+/// asset variables are passed on.
 fn spawn_plain(sample: &Path, home: &Path) -> PtyChild {
+    let assets = asset_env();
+    let mut env = vec![("FUUIN_PLAIN", "1"), ("FUUIN_HOME", s(home))];
+    env.extend(assets.iter().map(|(k, v)| (*k, v.as_str())));
     PtyChild::spawn(
         fuuin(),
         &[
@@ -341,19 +366,17 @@ fn spawn_plain(sample: &Path, home: &Path) -> PtyChild {
             "--hostname",
             "web-07",
         ],
-        &[("FUUIN_PLAIN", "1"), ("FUUIN_HOME", s(home))],
+        &env,
         &[],
     )
 }
 
-/// A plain-mode run with `--memory-check end`; `FUUIN_ASSET_DIR` from the
-/// test's own environment is passed on (see the module docs).
+/// A plain-mode run with `--memory-check end`; the asset variables are
+/// passed on.
 fn spawn_memory(sample: &Path, home: &Path) -> PtyChild {
-    let asset_dir = std::env::var("FUUIN_ASSET_DIR").ok();
+    let assets = asset_env();
     let mut env = vec![("FUUIN_PLAIN", "1"), ("FUUIN_HOME", s(home))];
-    if let Some(d) = asset_dir.as_deref() {
-        env.push(("FUUIN_ASSET_DIR", d));
-    }
+    env.extend(assets.iter().map(|(k, v)| (*k, v.as_str())));
     PtyChild::spawn(
         fuuin(),
         &[
@@ -475,6 +498,7 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
         "dns.json",
         "connections.json",
         "filesystem.json",
+        "guest.json",
         "meta.json",
         "report.html",
         "report.json",
@@ -508,7 +532,12 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
     let listed = meta["files"].as_object().expect("meta.json files");
     assert!(!listed.is_empty(), "meta.json lists no files");
     for (f, info) in listed {
-        assert_eq!(info["source"], "host-observed", "{f} source");
+        let source = if GUEST_FILES.contains(&f.as_str()) {
+            "guest-reported"
+        } else {
+            "host-observed"
+        };
+        assert_eq!(info["source"], source, "{f} source");
         assert!(
             ["text", "jsonl", "json", "pcap"].contains(&info["format"].as_str().unwrap_or("")),
             "{f} format {}",
@@ -532,6 +561,26 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
         "report.html names the session folder {name}"
     );
     (dir, meta)
+}
+
+/// Files written from what the guest helper reported (`guest-reported`).
+const GUEST_FILES: [&str; 5] = [
+    "processes.jsonl",
+    "file_events.jsonl",
+    "syscalls.jsonl",
+    "kallsyms.txt",
+    "guest.json",
+];
+
+/// The lines of a JSONL file; every line must be JSON.
+fn jsonl(path: &Path) -> Vec<Value> {
+    read_text(path)
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l)
+                .unwrap_or_else(|e| panic!("{} line {l:?}: {e}", path.display()))
+        })
+        .collect()
 }
 
 /// The `status` of the sign `id` in the session's `report.json`.
@@ -711,6 +760,135 @@ fn sandbox_end_to_end_no_net() {
     assert_eq!(cps.len(), 2, "login and detach: {cps:?}");
     assert_eq!(cps[1]["trigger"], "detach", "last checkpoint");
     assert_eq!(sign_status(&session, "kernel_modified"), "clear");
+}
+
+/// The guest helper streams the sample's process and a file the console
+/// created, over an authenticated channel. Needs a rootfs with the helper:
+/// run with `FUUIN_ASSET_DIR` and `FUUIN_DEV_ROOTFS_SHA256` until one is
+/// published (see the module docs).
+#[test]
+#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+fn sandbox_end_to_end_guest_helper() {
+    let _vm = vm_lock();
+    let scratch = Scratch::new("guest");
+    let sample = scratch.sample();
+    let home = scratch.home("guest");
+
+    let mut front = spawn_plain(&sample, &home);
+    let at = front.wait_for("web-07:~$ ", 0, Duration::from_secs(360));
+    front.send(b"/sample/hello-elf; touch /tmp/e2e-marker /dev/shm/e2e-shm; echo E2E-$((6*7))\r");
+    let at = front.wait_for("sample-ran-ok", at, Duration::from_secs(30));
+    front.wait_for("E2E-42", at, Duration::from_secs(30));
+    // Give the helper time to send the events, and a heartbeat (every 5 s),
+    // before the session ends: a detach does not wait for it. A deadline,
+    // since `pump` returns early whenever the console has output.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        front.pump(deadline.saturating_duration_since(Instant::now()));
+    }
+    front.send(b"\x1d\x1d\x1d");
+    let code = front.wait_exit(Duration::from_secs(120));
+    let transcript = strip_ansi(&front.text());
+    println!("----- guest transcript -----\n{transcript}\n----- end -----");
+
+    assert_eq!(code, 0, "front exit code");
+    assert_no_leftovers();
+    let (session, meta) = the_session(&home);
+    assert_eq!(end_of(&meta), ("detached", false), "meta.json end");
+    for f in ["processes.jsonl", "file_events.jsonl", "guest.json"] {
+        assert!(session.join(f).is_file(), "{f} missing");
+        assert_eq!(
+            meta["files"][f]["source"], "guest-reported",
+            "meta.json {f} source"
+        );
+    }
+
+    // The channel connected, authenticated and was not tampered with; a
+    // session that ran without the helper is not a pass.
+    let notes: Vec<&str> = meta["notes"]
+        .as_array()
+        .expect("meta.json notes")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    println!("notes: {notes:?}");
+    for n in &notes {
+        assert!(
+            !n.contains("guest activity capture unavailable")
+                && !n.contains("never connected")
+                && !n.contains("did not authenticate"),
+            "guest channel note: {n}"
+        );
+    }
+    if std::env::var_os("FUUIN_DEV_ROOTFS_SHA256").is_some() {
+        // Whitespace-insensitive: the note can wrap at the terminal width.
+        let flat: String = transcript.split_whitespace().collect();
+        assert!(
+            flat.contains("developmentguestimage"),
+            "development guest image note"
+        );
+    }
+    let guest = read_json(&session.join("guest.json"));
+    println!("guest.json: {guest:#}");
+    assert!(guest["connected"].is_string(), "guest.json connected");
+    assert!(guest["absent"].is_null(), "guest.json absent");
+    assert_eq!(guest["rejected"], 0, "guest.json rejected");
+    assert_eq!(guest["tamper"], serde_json::json!([]), "guest.json tamper");
+    assert!(guest["helper"]["version"].is_string(), "guest.json helper");
+    assert!(
+        guest["last_heartbeat"].is_string(),
+        "guest.json last_heartbeat"
+    );
+    assert_eq!(guest["bad_lines"], 0, "guest.json bad_lines");
+    assert_eq!(guest["gaps"], serde_json::json!([]), "guest.json gaps");
+    assert_eq!(
+        guest["unavailable"],
+        serde_json::json!([]),
+        "guest.json unavailable"
+    );
+    // On the pinned 6.1 kernel every watched mount takes a filesystem mark,
+    // tmpfs (/run, /dev/shm) included, so nothing is degraded.
+    assert_eq!(
+        guest["degraded"],
+        serde_json::json!([]),
+        "guest.json degraded"
+    );
+
+    let procs = jsonl(&session.join("processes.jsonl"));
+    let start = procs
+        .iter()
+        .find(|p| p["event"] == "start" && p["exe"] == "/sample/hello-elf")
+        .unwrap_or_else(|| panic!("no start of /sample/hello-elf: {procs:#?}"));
+    println!("processes.jsonl: {start}");
+    assert_eq!(start["sample"], true, "the sample's start is sample:true");
+    // A proc line has no `kind`; a start carries no exit status.
+    assert_eq!(
+        start["cmd"],
+        serde_json::json!(["/sample/hello-elf"]),
+        "start cmd"
+    );
+    for k in ["kind", "code", "signal"] {
+        assert!(start.get(k).is_none(), "start line has {k}: {start}");
+    }
+
+    let files = jsonl(&session.join("file_events.jsonl"));
+    let created = files
+        .iter()
+        .find(|f| f["event"] == "create" && f["path"] == "/tmp/e2e-marker")
+        .unwrap_or_else(|| panic!("no create of /tmp/e2e-marker: {files:#?}"));
+    println!("file_events.jsonl: {created}");
+    assert_eq!(created["kind"], "file", "create kind");
+    // `touch` is the shell's child, not the sample's.
+    assert_eq!(created["sample"], false, "create sample");
+
+    // /dev/shm is tmpfs and still watched in full.
+    let shm = files
+        .iter()
+        .find(|f| f["event"] == "create" && f["path"] == "/dev/shm/e2e-shm");
+    if let Some(l) = shm {
+        println!("file_events.jsonl: {l}");
+    }
+    assert!(shm.is_some(), "no create of /dev/shm/e2e-shm: {files:#?}");
 }
 
 /// A shutdown the analyst typed is an expected end: exit 0, not 3.

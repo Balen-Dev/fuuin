@@ -43,16 +43,43 @@ Each sandbox run leaves one folder with these files:
 | `dns.json` | JSON | DNS queries found in the capture: name, type, status and answers. |
 | `connections.json` | JSON | Every destination the guest tried to reach (protocol, address, port, packets, bytes) and whether it ever answered. |
 | `filesystem.json` | JSON | Files added, modified and deleted on the guest's disk, with a summary; added files carry a SHA-256. |
+| `processes.jsonl` | JSON Lines | Guest-reported: every process start and exit in the guest, and uid changes, as the guest helper saw them. See [Guest-reported evidence](#guest-reported-evidence). |
+| `file_events.jsonl` | JSON Lines | Guest-reported: every file created, written, renamed, deleted or changed in attributes in the guest, with the process that did it when the kernel says. |
+| `guest.json` | JSON | Guest-reported: the host's summary of the guest helper's channel: when it connected, line counts, drops and caps, connections that failed to authenticate, signs of tampering, and `absent` with the reason when the helper never ran. |
 | `meta.json` | JSON | What ran (sample name, SHA-256, size), when, with which settings, how the session ended, and a list of the files with their format and source. |
 | `report.html` | HTML | Derived: the report page, written after the session from the files above. See [Report](#report). |
 | `report.json` | JSON | Derived: the verdict, the score and every sign, for scripts. |
 | `virustotal.json` | JSON | Derived: the VirusTotal result for the sample, only after a guided check of the same file in the same run. |
 
-Apart from the two plain-text logs, the packet capture and `report.html`, every file is JSON (one document, or one JSON object per line for `commands.jsonl`) with lowercase field names and RFC 3339 UTC times, so `jq`, scripts and the HTML report can read it directly.
+Apart from the two plain-text logs, the packet capture and `report.html`, every file is JSON (one document, or one JSON object per line for the `.jsonl` files) with lowercase field names and RFC 3339 UTC times, so `jq`, scripts and the HTML report can read it directly.
 
-- **Trust.** Every evidence file is *host-observed*: produced by the host from what crossed the console, the network interface or the disk, never reported by the guest. `meta.json` says so per file (`"source": "host-observed"`). The guest can still print misleading text to its own console, but it cannot edit these files.
+- **Trust.** Most evidence files are *host-observed*: produced by the host from what crossed the console, the network interface or the disk, never reported by the guest. The guest can still print misleading text to its own console, but it cannot edit these files. `processes.jsonl`, `file_events.jsonl` and `guest.json` are *guest-reported*: a small helper inside the guest (it starts at boot) watches processes and files and streams what it sees to the host over a private virtio-vsock channel, and the host writes it down as it arrives. The guest wrote that evidence, so weigh it accordingly: a sample running as root can lie to the helper, feed it false events, or kill it. The host cannot prevent that, but it records what it can see in `guest.json`: connections that did not present the session's key (`rejected`, `tamper`), the helper disconnecting and not coming back, lines dropped or out of order, and a helper that never connected (`absent`). Those also appear as notes in `meta.json`. `meta.json` gives each file's source (`"source": "host-observed"` or `"guest-reported"`).
 - **`filesystem.json` is best-effort.** The disk image is read with `debugfs` after the session (it is never mounted), and writes still in the guest's page cache when it stopped are lost. `meta.json` marks it `"accuracy": "best-effort: unsynced guest writes may be missing"`.
 - **Unexpected ends.** A session that ends without a detach and without a shutdown you typed (`poweroff`, `halt`, `reboot`, `shutdown`, `init 0`, `init 6`), or because Firecracker exited with an error, is reported as `Session ended unexpectedly: ...` with `Evidence was saved; treat this sample as hostile.` `meta.json` records it in `end` (`"unexpected": true`), and `fuuin` exits with code **3**, so scripts can tell it apart from errors (1) and usage mistakes (2).
+
+### Guest-reported evidence
+
+The guest helper's lines are written one JSON object per line, in the order they arrived. Every line starts with `t` (when the host received it, RFC 3339 UTC), `guest_t` (the guest's clock, which the guest controls) and `n` (the helper's sequence number for that file; the host drops repeats and records gaps in `guest.json`). `sample` is `true` when the process runs a file that was not in the clean boot image (a file under `/sample/`, or one created or changed after boot) or descends from one that does; for a file event, when the process that caused it is such a process.
+
+`processes.jsonl`:
+
+```json
+{"t":"…","guest_t":"…","n":7,"event":"start","pid":412,"ppid":388,"uid":1000,"gid":1000,"exe":"/sample/hello-elf","cmd":["/sample/hello-elf"],"cwd":"/home/alice","sample":true}
+{"t":"…","guest_t":"…","n":8,"event":"exit","pid":412,"ppid":388,"uid":1000,"gid":1000,"exe":"/sample/hello-elf","cmd":["/sample/hello-elf"],"cwd":"/home/alice","code":0,"signal":null,"sample":true}
+```
+
+`event` is `start`, `exit` or `setuid`. An `exit` line always has `code` and `signal` (one of them `null`); a `setuid` line adds `from_uid`, the effective uid before the change, when the helper knows it. It learns a process's ids when the process forks, execs or changes uid while the helper runs, in a bounded table, so `from_uid` is missing for a process it never saw and can be missing when the table was full.
+
+`file_events.jsonl`:
+
+```json
+{"t":"…","guest_t":"…","n":1,"event":"create","path":"/tmp/x","kind":"file","pid":412,"sample":true}
+{"t":"…","guest_t":"…","n":2,"event":"rename","path":"/tmp/y","old_path":"/tmp/x","kind":"file","pid":412,"sample":true}
+```
+
+`event` is one of `create`, `modify`, `close_write`, `delete`, `rename` (with `old_path`) or `attrib`; `kind` is `file` or `dir`; `pid` is `null` when the kernel gave none.
+
+Each file has a size cap: when one is reached, later lines for that file are dropped, and `guest.json` (`capped`) and a `meta.json` note say so. Long string fields are also cut to 4096 bytes and long lists (`cmd`) to 256 items. These cuts are silent: nothing in the folder records that a line was shortened.
 
 ### Memory check
 

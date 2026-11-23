@@ -4,7 +4,7 @@
 //! Two fanotify groups. The main one reports directory handles plus names
 //! (`FAN_REPORT_DFID_NAME`) and holds a filesystem mark on each distinct
 //! filesystem under `/`, `/tmp`, `/run`, `/dev/shm` and `/home`. A
-//! filesystem whose fsid is zero (tmpfs on kernel 6.1) refuses such a
+//! filesystem whose fsid is zero (or that lacks export ops) refuses such a
 //! mark; that mount then gets a mount mark in a second, classic group
 //! (events carry an open fd, only `FAN_MODIFY | FAN_CLOSE_WRITE` are
 //! possible there) and the host is told with `ctl{event:"degraded:<mount>"}`.

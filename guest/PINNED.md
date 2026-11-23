@@ -57,6 +57,6 @@ object was downloaded (2026-11-21); there is no upstream signature check.
 
 - Helper: `sysmond` (crate `guest/helper`, 0.1.0), built in the `helper` Dockerfile stage (`rust:1.100-alpine3.22` pinned by index digest, already ships musl-dev, `cargo build --release --locked`, static musl, stripped, paths remapped). Installed at `/usr/sbin/sysmond`, mode 0755.
 - Init contract additions: init starts `/usr/sbin/sysmond &` after the clock is set (`date -s`) and the `/sample` mount, before the agetty loop. `shutdown_now` runs `timeout -k 5 25 /usr/sbin/sysmond --flush` before its first `sync`.
-- `/tmp` is no longer tmpfs (it is a plain 1777 root directory on the root fs, empty in the image): on kernel 6.1 tmpfs has fsid 0, so the helper's fanotify FID marks cannot watch it. `/run` and `/dev/shm` stay tmpfs.
+- `/tmp` is no longer tmpfs (it is a plain 1777 root directory on the root fs, empty in the image), so files a sample drops there also show in `filesystem.json`. `/run` and `/dev/shm` stay tmpfs; on kernel 6.1.155 the helper's fanotify filesystem marks work on them (checked in the guest: non-zero fsid, no degraded mounts).
 - `/etc/sysmond.key`: written by the runner into each session's rootfs copy, root 0600, per session. The helper reads it once at start and unlinks it. It must not exist in the built image (verify-rootfs checks). No key value is recorded anywhere.
 - The rootfs hash and `GUEST_RELEASE_TAG` flip to `guest-v2` only at release; `assets.rs` stays on `guest-v1` until then.
