@@ -7,6 +7,8 @@ mod clock;
 mod proto;
 #[allow(dead_code)]
 mod queue;
+#[allow(dead_code)]
+mod sender;
 
 fn main() {
     // No daemon yet: `--flush` is recognized and does nothing.

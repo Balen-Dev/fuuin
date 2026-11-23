@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Wire protocol version sent in the hello.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// The four event streams, each numbered and acked independently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stream {
@@ -262,7 +265,7 @@ mod tests {
     #[test]
     fn hello_line_shape() {
         let out = Out::Hello {
-            v: 1,
+            v: PROTOCOL_VERSION,
             helper: "0.1.0".into(),
             boot: "2026-11-23T10:00:00Z".into(),
         };
