@@ -1,0 +1,20 @@
+[package]
+name = "sysmond"
+version = "0.1.0"
+edition = "2024"
+description = "Guest-side helper that streams sandbox events to the host over vsock"
+publish = false
+
+[workspace]
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

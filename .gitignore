@@ -1,4 +1,5 @@
 /target
+guest/helper/target/
 guest/out/
 *.ext4
 vmlinux-*
