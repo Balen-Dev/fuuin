@@ -11,6 +11,8 @@ mod control;
 mod daemon;
 #[cfg(target_os = "linux")]
 mod files;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod key;
 #[cfg(target_os = "linux")]
 mod nl;
 #[cfg(target_os = "linux")]

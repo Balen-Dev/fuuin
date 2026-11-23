@@ -1,12 +1,17 @@
 //! The host end of the vsock channel: a Unix socket in the jail that
 //! Firecracker connects the guest's port 5100 to.
 //!
-//! One thread accepts and reads. A new connection replaces the current one
-//! (which is closed). The first line must be a hello: with `v == 1` the
-//! host answers with its own hello carrying the last `n` it took per
-//! stream, so the helper resends only what is missing; another version is
-//! noted and only `hb` and `ctl` lines are read from it. Stream lines go to
-//! the [`Writer`]; acks go back every [`ACK_EVERY_LINES`] lines or
+//! One thread accepts and reads. A new connection is a candidate until it
+//! proves itself: its first line, within [`AUTH_TIMEOUT`] and at most
+//! [`lines::MAX_LINE`] bytes, must be a v1 hello carrying the session key
+//! (written into the guest's rootfs for root to read). Only then does it
+//! replace the current connection (which is closed), and the host answers
+//! with its own hello carrying the last `n` it took per stream, so the
+//! helper resends only what is missing. Anything else is closed, counted in
+//! `rejected` and recorded as tamper, and the current connection never
+//! notices. Candidates are read without blocking, beside the current
+//! connection, so a stalled one delays nothing. Stream lines go to the
+//! [`Writer`]; acks go back every [`ACK_EVERY_LINES`] lines or
 //! [`ACK_EVERY`], whichever comes first. Nothing the guest sends can make
 //! the thread panic or grow without bound.
 
@@ -18,10 +23,10 @@ use super::lines::MAX_LINE;
 use super::lines::{self, Parsed, Stream};
 use super::summary::{
     Connection, GuestSummary, Heartbeat, MAX_BOOTS, MAX_CONNECTIONS, MAX_DEGRADED,
-    MAX_DEGRADED_LEN, MAX_UNKNOWN_CTL,
+    MAX_DEGRADED_LEN, MAX_TAMPER, MAX_UNKNOWN_CTL,
 };
 use super::writer::{Outcome, Writer};
-use crate::clock::now_secs;
+use crate::clock::{now_secs, rfc3339_utc};
 use crate::sandbox::runner::evidence::Evidence;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
@@ -42,10 +47,71 @@ pub const ACK_EVERY: Duration = Duration::from_secs(1);
 pub const MAX_BAD_LINES: u64 = 10_000;
 /// The only protocol version the host speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
+/// How long a new connection has to send its keyed hello.
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Most connections awaiting their hello at once. Past this the oldest is
+/// rejected, unless it is younger than [`MIN_CANDIDATE_AGE`]: then the
+/// newcomer is, so a flood cannot evict a helper mid-hello.
+const MAX_CANDIDATES: usize = 8;
+/// A candidate this young is never evicted for a newcomer (see [`admit`]).
+const MIN_CANDIDATE_AGE: Duration = Duration::from_millis(200);
 /// How long a write to the guest may stall.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Poll timeout: bounds how late a stop or an ack is.
+/// Poll timeout: bounds how late a stop, an ack or a candidate's deadline is.
 const POLL_MS: libc::c_int = 100;
+
+/// Compares two byte strings in time that depends only on their lengths:
+/// false on a length mismatch, else every byte is looked at.
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+/// How long candidates get: [`AUTH_TIMEOUT`] and [`MIN_CANDIDATE_AGE`]
+/// unless a test says otherwise.
+#[derive(Clone, Copy, Debug)]
+struct Timing {
+    /// A candidate's time to send its keyed hello.
+    auth_timeout: Duration,
+    /// A candidate this young is never evicted for a newcomer.
+    min_age: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            auth_timeout: AUTH_TIMEOUT,
+            min_age: MIN_CANDIDATE_AGE,
+        }
+    }
+}
+
+/// What to do with a newly accepted connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    /// There is room: add it.
+    Add,
+    /// Full, and the oldest has had at least `min_age`: reject the oldest,
+    /// then add it.
+    EvictOldest,
+    /// Full of candidates younger than `min_age`: reject it.
+    RejectNew,
+}
+
+/// The admission rule for a newcomer, given `len` candidates of at most
+/// `cap` and the oldest one's age.
+fn admit(len: usize, cap: usize, oldest_age: Option<Duration>, min_age: Duration) -> Admit {
+    if len < cap {
+        return Admit::Add;
+    }
+    match oldest_age {
+        Some(age) if age >= min_age => Admit::EvictOldest,
+        _ => Admit::RejectNew,
+    }
+}
 
 /// The running channel. [`GuestChannel::finish`] stops it.
 pub struct GuestChannel {
@@ -58,10 +124,24 @@ impl GuestChannel {
     /// Binds `path` (a stale socket there is removed first), makes it 0600
     /// and, with `owner`, chowns it to that uid/gid (the jail's, so the
     /// jailed Firecracker can connect), then starts the reader thread.
+    /// `key` is the session key a hello must carry; with none, every
+    /// connection is rejected.
     pub fn start(
         ev: &Evidence,
         path: &Path,
         owner: Option<(u32, u32)>,
+        key: Option<&str>,
+    ) -> io::Result<GuestChannel> {
+        Self::start_with(ev, path, owner, key, Timing::default())
+    }
+
+    /// [`GuestChannel::start`] with the candidate timing given (tests).
+    fn start_with(
+        ev: &Evidence,
+        path: &Path,
+        owner: Option<(u32, u32)>,
+        key: Option<&str>,
+        timing: Timing,
     ) -> io::Result<GuestChannel> {
         match fs::symlink_metadata(path) {
             Ok(md) if md.file_type().is_socket() => fs::remove_file(path)?,
@@ -94,6 +174,9 @@ impl GuestChannel {
             writer,
             sum: GuestSummary::default(),
             conn: None,
+            candidates: Vec::new(),
+            key: key.map(|k| k.as_bytes().to_vec()),
+            timing,
             generations: 0,
         };
         let st = Arc::clone(&stop);
@@ -138,17 +221,28 @@ impl Drop for GuestChannel {
     }
 }
 
-/// Where a connection is in its handshake.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    /// No line yet; the first must be a hello.
-    AwaitHello,
-    /// A v1 hello was answered.
-    Speaking,
-    /// Another version: only `hb` and `ctl` are read.
-    Foreign,
+/// An accepted connection that has not yet sent its keyed hello. It owns
+/// its own buffer; nothing about it touches the current connection.
+struct Candidate {
+    /// Non-blocking.
+    stream: UnixStream,
+    /// Bytes read so far (no newline yet).
+    buf: Vec<u8>,
+    accepted: Instant,
+    /// `None`: never times out (a test's "forever").
+    deadline: Option<Instant>,
 }
 
+/// What reading a candidate came to.
+enum Auth {
+    /// No full line yet; keep waiting until the deadline.
+    Pending,
+    /// A v1 hello with the right key, and the bytes that came after it.
+    Accepted(lines::Hello, Vec<u8>),
+    Rejected,
+}
+
+/// The current, authenticated connection.
 struct Conn {
     stream: UnixStream,
     /// This connection's number in the [`GuestHandle`].
@@ -157,7 +251,6 @@ struct Conn {
     buf: Vec<u8>,
     /// The current line passed [`lines::MAX_LINE`]: drop up to its newline.
     discarding: bool,
-    phase: Phase,
     bad: u64,
     /// Index in `sum.connections`, if still kept.
     slot: Option<usize>,
@@ -171,6 +264,11 @@ struct Reader {
     writer: Writer,
     sum: GuestSummary,
     conn: Option<Conn>,
+    /// Connections awaiting their hello, oldest first.
+    candidates: Vec<Candidate>,
+    /// The session key a hello must carry; `None` rejects every hello.
+    key: Option<Vec<u8>>,
+    timing: Timing,
     /// Connections accepted so far (the last generation handed out).
     generations: u64,
 }
@@ -178,19 +276,19 @@ struct Reader {
 impl Reader {
     fn run(mut self, listener: UnixListener, stop: &AtomicBool) -> GuestSummary {
         let mut chunk = vec![0u8; 16 * 1024];
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(2 + MAX_CANDIDATES);
         while !stop.load(Ordering::SeqCst) {
-            let mut pfds = [
-                libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.conn.as_ref().map_or(-1, |c| c.stream.as_raw_fd()),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
+            let pollfd = |fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            pfds.clear();
+            pfds.push(pollfd(listener.as_raw_fd()));
+            pfds.push(pollfd(
+                self.conn.as_ref().map_or(-1, |c| c.stream.as_raw_fd()),
+            ));
+            pfds.extend(self.candidates.iter().map(|c| pollfd(c.stream.as_raw_fd())));
             // SAFETY: a valid array of pollfds; a negative fd is ignored.
             let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, POLL_MS) };
             if r < 0 {
@@ -203,25 +301,65 @@ impl Reader {
             let ready = |p: &libc::pollfd| {
                 p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
             };
-            if ready(&pfds[0]) {
-                self.accept_all(&listener);
-            }
+            // The current connection first: a candidate that wins replaces
+            // it, and its fd in `pfds` would then be stale.
             if ready(&pfds[1]) && self.conn.is_some() {
                 self.read_some(&mut chunk);
+            }
+            let cand_ready: Vec<bool> = pfds[2..].iter().map(ready).collect();
+            self.check_candidates(&cand_ready, &mut chunk);
+            if ready(&pfds[0]) {
+                self.accept_some(&listener);
             }
             self.maybe_ack(false);
         }
         self.maybe_ack(true);
         self.sum.ended_connected = self.conn.is_some();
         self.close("");
+        // Candidates still waiting are closed without a verdict.
+        self.candidates.clear();
         drop(listener);
         self.into_summary()
     }
 
-    fn accept_all(&mut self, listener: &UnixListener) {
-        loop {
+    /// Accepts up to [`MAX_CANDIDATES`] connections this round (so a flood
+    /// cannot starve the current connection) as candidates.
+    fn accept_some(&mut self, listener: &UnixListener) {
+        let mut taken = 0;
+        while taken < MAX_CANDIDATES {
             match listener.accept() {
-                Ok((s, _)) => self.adopt(s),
+                Ok((s, _)) => {
+                    taken += 1;
+                    if s.set_nonblocking(true).is_err() {
+                        self.reject(s);
+                        continue;
+                    }
+                    let oldest_age = self.candidates.first().map(|c| c.accepted.elapsed());
+                    match admit(
+                        self.candidates.len(),
+                        MAX_CANDIDATES,
+                        oldest_age,
+                        self.timing.min_age,
+                    ) {
+                        Admit::Add => {}
+                        Admit::EvictOldest => {
+                            let oldest = self.candidates.remove(0);
+                            self.reject(oldest.stream);
+                        }
+                        Admit::RejectNew => {
+                            self.reject(s);
+                            continue;
+                        }
+                    }
+                    let now = Instant::now();
+                    self.candidates.push(Candidate {
+                        stream: s,
+                        buf: Vec::new(),
+                        accepted: now,
+                        // Past what `Instant` can hold: no deadline.
+                        deadline: now.checked_add(self.timing.auth_timeout),
+                    });
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 // WouldBlock, or an error on one connection attempt.
                 Err(_) => return,
@@ -229,17 +367,98 @@ impl Reader {
         }
     }
 
-    /// Makes `s` the current connection, closing the old one.
-    fn adopt(&mut self, s: UnixStream) {
-        self.close("");
+    /// Reads the candidates poll found ready (`ready[i]` for
+    /// `candidates[i]`), adopts one that authenticates, and rejects those
+    /// that fail or ran out of time.
+    fn check_candidates(&mut self, ready: &[bool], chunk: &mut [u8]) {
+        let now = Instant::now();
+        let all = std::mem::take(&mut self.candidates);
+        let mut kept = Vec::with_capacity(all.len());
+        for (i, mut c) in all.into_iter().enumerate() {
+            let verdict = if ready.get(i).copied().unwrap_or(false) {
+                self.authenticate(&mut c, chunk)
+            } else {
+                Auth::Pending
+            };
+            match verdict {
+                Auth::Accepted(h, rest) => self.adopt(c.stream, h, &rest),
+                Auth::Rejected => self.reject(c.stream),
+                Auth::Pending if c.deadline.is_some_and(|d| now >= d) => self.reject(c.stream),
+                Auth::Pending => kept.push(c),
+            }
+        }
+        self.candidates = kept;
+    }
+
+    /// Reads what `c` has sent without blocking and judges its first line.
+    fn authenticate(&self, c: &mut Candidate, chunk: &mut [u8]) -> Auth {
+        loop {
+            let n = match c.stream.read(chunk) {
+                Ok(0) => return Auth::Rejected,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Auth::Pending,
+                Err(_) => return Auth::Rejected,
+            };
+            let data = &chunk[..n];
+            if let Some(pos) = data.iter().position(|&b| b == b'\n') {
+                if c.buf.len() + pos > lines::MAX_LINE {
+                    return Auth::Rejected;
+                }
+                c.buf.extend_from_slice(&data[..pos]);
+                return match self.check_hello(&c.buf) {
+                    Some(h) => Auth::Accepted(h, data[pos + 1..].to_vec()),
+                    None => Auth::Rejected,
+                };
+            }
+            if c.buf.len() + data.len() > lines::MAX_LINE {
+                return Auth::Rejected;
+            }
+            c.buf.extend_from_slice(data);
+        }
+    }
+
+    /// `line` as a v1 hello carrying the session key, else `None`.
+    fn check_hello(&self, line: &[u8]) -> Option<lines::Hello> {
+        let expected = self.key.as_deref()?;
+        let parsed = std::str::from_utf8(line)
+            .ok()
+            .and_then(|s| lines::parse_line(s).ok())?;
+        let Parsed::Hello(h) = parsed else {
+            return None;
+        };
+        let sent = h.key.as_ref()?;
+        (h.v == PROTOCOL_VERSION && ct_eq(sent.as_bytes(), expected)).then_some(h)
+    }
+
+    /// Closes a connection that did not authenticate and records it. The
+    /// current connection is not touched.
+    fn reject(&mut self, s: UnixStream) {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        drop(s);
+        self.sum.rejected += 1;
+        if self.sum.tamper.len() < MAX_TAMPER {
+            self.sum.tamper.push(format!(
+                "unauthenticated connection at {}",
+                rfc3339_utc(now_secs())
+            ));
+        }
+    }
+
+    /// Makes the authenticated `s` the current connection, closing the old
+    /// one, answers its hello `h`, then takes the lines in `rest` that
+    /// came after the hello. If `s` cannot be set up, it is rejected and
+    /// the old connection kept.
+    fn adopt(&mut self, s: UnixStream, h: lines::Hello, rest: &[u8]) {
         let prepared = s
             .set_nonblocking(false)
             .and_then(|()| s.set_write_timeout(Some(WRITE_TIMEOUT)))
             .and_then(|()| s.set_read_timeout(Some(Duration::from_millis(POLL_MS as u64))))
             .and_then(|()| s.try_clone());
         let Ok(writer_half) = prepared else {
-            return;
+            return self.reject(s);
         };
+        self.close("");
         let now = now_secs();
         if !self.sum.connections.is_empty() || self.sum.reconnects > 0 {
             self.sum.reconnects += 1;
@@ -248,7 +467,7 @@ impl Reader {
             self.sum.connections.push(Connection {
                 connected: now,
                 disconnected: None,
-                version: None,
+                version: Some(h.v),
             });
             Some(self.sum.connections.len() - 1)
         } else {
@@ -262,13 +481,16 @@ impl Reader {
             generation,
             buf: Vec::new(),
             discarding: false,
-            phase: Phase::AwaitHello,
             bad: 0,
             slot,
             since_ack: 0,
             last_ack: Instant::now(),
             acked: Default::default(),
         });
+        self.hello(h);
+        if self.conn.is_some() && !rest.is_empty() {
+            self.feed(rest);
+        }
     }
 
     /// Closes the current connection, if any, noting `why` unless empty.
@@ -305,7 +527,11 @@ impl Reader {
             }
             Err(_) => return self.close(""),
         };
-        let mut data = &chunk[..n];
+        self.feed(&chunk[..n]);
+    }
+
+    /// Splits `data` from the current connection into lines.
+    fn feed(&mut self, mut data: &[u8]) {
         while let Some(pos) = data.iter().position(|&b| b == b'\n') {
             let Some(c) = self.conn.as_mut() else {
                 return;
@@ -343,9 +569,6 @@ impl Reader {
         let Some(c) = self.conn.as_mut() else {
             return;
         };
-        if c.phase == Phase::AwaitHello {
-            return self.close("a guest connection did not start with a hello; it was closed");
-        }
         c.bad += 1;
         if c.bad >= MAX_BAD_LINES {
             self.sum.bad_line_closes += 1;
@@ -362,27 +585,22 @@ impl Reader {
         let Some(parsed) = parsed else {
             return self.bad_line();
         };
-        let Some(phase) = self.conn.as_ref().map(|c| c.phase) else {
+        if self.conn.is_none() {
             return;
-        };
+        }
         let now = now_secs();
-        match (phase, parsed) {
-            (Phase::AwaitHello, Parsed::Hello(h)) => self.hello(h),
-            (Phase::AwaitHello, _) => {
-                self.close("a guest connection did not start with a hello; it was closed");
-            }
-            (_, Parsed::Hb(hb)) => {
+        match parsed {
+            Parsed::Hb(hb) => {
                 self.sum.last_heartbeat = Some(Heartbeat {
                     at: now,
                     uptime_s: hb.uptime_s,
                     queued: hb.queued,
                 });
             }
-            (_, Parsed::Ctl(c)) => self.ctl(c),
+            Parsed::Ctl(c) => self.ctl(c),
             // A second hello on one connection means nothing.
-            (_, Parsed::Hello(_)) => {}
-            (Phase::Foreign, _) => {}
-            (Phase::Speaking, rec) => {
+            Parsed::Hello(_) => {}
+            rec => {
                 let out = self.writer.write(now, rec);
                 if out != Outcome::NotStream {
                     self.handle.state().seen = self.writer.last_n();
@@ -403,19 +621,11 @@ impl Reader {
         }
     }
 
+    /// Records the authenticated v1 hello `h` and answers it.
     fn hello(&mut self, h: lines::Hello) {
         let Some(c) = self.conn.as_mut() else {
             return;
         };
-        if let Some(conn) = c.slot.and_then(|i| self.sum.connections.get_mut(i)) {
-            conn.version = Some(h.v);
-        }
-        // A foreign version is noted from `connections` by the summary.
-        if h.v != PROTOCOL_VERSION {
-            c.phase = Phase::Foreign;
-            return;
-        }
-        c.phase = Phase::Speaking;
         self.sum.helper = Some(h.helper.into_string());
         let boot = h.boot.into_string();
         if self.sum.boots.len() < MAX_BOOTS && !self.sum.boots.contains(&boot) {
@@ -497,9 +707,6 @@ impl Reader {
         let Some(c) = self.conn.as_mut() else {
             return;
         };
-        if c.phase != Phase::Speaking {
-            return;
-        }
         let seen = self.writer.last_n();
         if seen == c.acked || !(now || c.last_ack.elapsed() >= ACK_EVERY) {
             return;
@@ -573,6 +780,20 @@ mod tests {
         Tmp { base, ev: Some(ev) }
     }
 
+    /// The session key the tests' host expects.
+    const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER_KEY: &str = "f123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn hello_line(key: Option<&str>) -> String {
+        let mut h = serde_json::json!({
+            "s": "hello", "v": 1, "helper": "0.1.0", "boot": "2026-11-23T10:00:00Z"
+        });
+        if let Some(k) = key {
+            h["key"] = k.into();
+        }
+        h.to_string()
+    }
+
     fn sock(t: &Tmp) -> PathBuf {
         t.base.join("v.sock_5100")
     }
@@ -600,10 +821,21 @@ mod tests {
             self.r.read_line(&mut l).expect("guest read");
             serde_json::from_str(&l).unwrap_or_else(|e| panic!("bad line {l:?}: {e}"))
         }
-        /// Sends the hello and returns the host's reply.
+        /// Sends the hello with the right key and returns the host's reply.
         fn hello(&mut self) -> serde_json::Value {
-            self.say(r#"{"s":"hello","v":1,"helper":"0.1.0","boot":"2026-11-23T10:00:00Z"}"#);
+            self.say(&hello_line(Some(KEY)));
             self.read_json()
+        }
+        /// True only when the host closed this connection with no line
+        /// sent: a 0-byte read or a reset. A read timeout is false, so a
+        /// host that never closes a rejected candidate fails the test.
+        fn eof(&mut self) -> bool {
+            let mut rest = String::new();
+            match self.r.read_line(&mut rest) {
+                Ok(0) => true,
+                Err(e) => e.kind() == ErrorKind::ConnectionReset && rest.is_empty(),
+                Ok(_) => false,
+            }
         }
         fn proc(&mut self, n: u64) {
             self.say(&format!(
@@ -627,7 +859,7 @@ mod tests {
     #[test]
     fn accepts_hello_then_lines_over_a_unix_socket() {
         let t = tmp("hello");
-        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None).unwrap();
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
         let mut g = Guest::connect(&sock(&t));
         let reply = g.hello();
         assert_eq!(reply["c"], "hello");
@@ -646,9 +878,9 @@ mod tests {
     }
 
     #[test]
-    fn second_connection_replaces_the_first() {
+    fn correct_key_replaces_connection() {
         let t = tmp("replace");
-        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None).unwrap();
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
         let mut a = Guest::connect(&sock(&t));
         a.hello();
         a.proc(1);
@@ -671,7 +903,7 @@ mod tests {
     #[test]
     fn host_hello_reports_seen_after_reconnect() {
         let t = tmp("seen");
-        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None).unwrap();
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
         let mut a = Guest::connect(&sock(&t));
         a.hello();
         for n in 1..=3 {
@@ -690,11 +922,10 @@ mod tests {
     #[test]
     fn first_line_must_be_hello_and_bad_lines_are_counted() {
         let t = tmp("bad");
-        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None).unwrap();
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
         let mut a = Guest::connect(&sock(&t));
         a.proc(1);
-        let mut rest = String::new();
-        assert_eq!(a.r.read_line(&mut rest).unwrap_or(0), 0, "{rest:?}");
+        assert!(a.eof());
         let mut b = Guest::connect(&sock(&t));
         b.hello();
         b.say("garbage");
@@ -714,17 +945,14 @@ mod tests {
         assert_eq!(sum.ctl.gap.get("file"), Some(&7));
         assert_eq!(sum.ctl.unknown, ["brand-new"]);
         assert_eq!(sum.last_heartbeat.map(|h| h.uptime_s), Some(9));
-        assert!(
-            sum.notes.iter().any(|n| n.contains("hello")),
-            "{:?}",
-            sum.notes
-        );
+        // A first line that is not a hello is an unauthenticated connection.
+        assert_eq!(sum.rejected, 1);
     }
 
     #[test]
     fn acks_taken_lines_and_sync_waits_for_the_hello() {
         let t = tmp("ack");
-        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None).unwrap();
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
         let h = ch.handle();
         assert!(!h.request_sync(), "no connection yet");
         let mut g = Guest::connect(&sock(&t));
@@ -758,7 +986,7 @@ mod tests {
     #[test]
     fn acks_after_256_lines_without_waiting_for_the_timer() {
         let t = tmp("ack256");
-        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None).unwrap();
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
         let mut g = Guest::connect(&sock(&t));
         g.hello();
         let sent_at = std::time::Instant::now();
@@ -779,7 +1007,7 @@ mod tests {
     fn start_refuses_a_non_socket_at_the_path() {
         let t = tmp("notsock");
         fs::write(sock(&t), b"keep").unwrap();
-        let e = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None)
+        let e = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY))
             .err()
             .expect("a regular file must not be replaced");
         assert_eq!(e.kind(), ErrorKind::AlreadyExists);
@@ -787,7 +1015,7 @@ mod tests {
         // A stale socket, though, is replaced.
         fs::remove_file(sock(&t)).unwrap();
         drop(std::os::unix::net::UnixListener::bind(sock(&t)).unwrap());
-        GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None)
+        GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY))
             .unwrap()
             .finish();
     }
@@ -795,7 +1023,7 @@ mod tests {
     #[test]
     fn finish_without_a_guest_leaves_no_files() {
         let t = tmp("none");
-        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None).unwrap();
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
         let sum = ch.finish();
         assert!(sum.connections.is_empty());
         let names: Vec<_> = fs::read_dir(t.ev.as_ref().unwrap().dir())
@@ -805,5 +1033,208 @@ mod tests {
             .filter(|n| n != ".lock")
             .collect();
         assert!(names.is_empty(), "{names:?}");
+    }
+
+    #[test]
+    fn unauthenticated_hello_is_rejected_and_old_connection_kept() {
+        let t = tmp("unauth");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        a.proc(1);
+        wait_proc(&ch, 1);
+        let mut b = Guest::connect(&sock(&t));
+        b.say(&hello_line(Some(OTHER_KEY)));
+        // A forged line behind the hello is never written.
+        b.proc(2);
+        assert!(b.eof(), "a wrong key must be closed without a reply");
+        // The first connection keeps working, numbering included.
+        a.proc(2);
+        wait_proc(&ch, 2);
+        assert!(ch.handle().connected());
+        let sum = ch.finish();
+        assert_eq!(sum.counts.proc, 2);
+        assert_eq!(sum.rejected, 1);
+        assert_eq!(sum.reconnects, 0);
+        assert_eq!(sum.connections.len(), 1);
+        assert_eq!(sum.tamper.len(), 1);
+        assert!(
+            sum.tamper[0].starts_with("unauthenticated connection at "),
+            "{:?}",
+            sum.tamper
+        );
+        let j = sum.to_json();
+        assert_eq!(j["rejected"], 1);
+        let text = j.to_string();
+        assert!(!text.contains(KEY) && !text.contains(OTHER_KEY), "{text}");
+        let body = fs::read_to_string(t.ev.as_ref().unwrap().dir().join(PROCESSES_FILE)).unwrap();
+        assert_eq!(body.lines().count(), 2);
+    }
+
+    #[test]
+    fn missing_key_is_rejected() {
+        let t = tmp("nokey");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let mut a = Guest::connect(&sock(&t));
+        a.say(&hello_line(None));
+        assert!(a.eof());
+        // A key with the right length but different case is not the key.
+        let mut b = Guest::connect(&sock(&t));
+        b.say(&hello_line(Some(&KEY.to_uppercase())));
+        assert!(b.eof());
+        let sum = ch.finish();
+        assert_eq!(sum.rejected, 2);
+        assert!(sum.connections.is_empty());
+        assert!(
+            sum.notes()
+                .iter()
+                .any(|n| n == "2 connection(s) to the guest channel did not authenticate"),
+            "{:?}",
+            sum.notes()
+        );
+    }
+
+    #[test]
+    fn no_expected_key_rejects_every_hello() {
+        let t = tmp("failclosed");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, None).unwrap();
+        let mut a = Guest::connect(&sock(&t));
+        a.say(&hello_line(Some(KEY)));
+        assert!(a.eof());
+        let mut b = Guest::connect(&sock(&t));
+        b.say(&hello_line(None));
+        assert!(b.eof());
+        assert_eq!(ch.finish().rejected, 2);
+    }
+
+    #[test]
+    fn silent_candidate_times_out_and_old_connection_kept() {
+        let t = tmp("silent");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        let mut b = Guest::connect(&sock(&t));
+        // Half a hello, never finished: dropped after the deadline.
+        b.w.write_all(br#"{"s":"hello""#).unwrap();
+        let started = std::time::Instant::now();
+        assert!(b.eof());
+        assert!(started.elapsed() < Duration::from_secs(4));
+        // Lines on the old connection flowed while the candidate waited.
+        a.proc(1);
+        wait_proc(&ch, 1);
+        let sum = ch.finish();
+        assert_eq!(sum.rejected, 1);
+        assert_eq!(sum.connections.len(), 1);
+    }
+
+    #[test]
+    fn lines_pipelined_behind_the_hello_are_kept() {
+        let t = tmp("pipe");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let mut g = Guest::connect(&sock(&t));
+        g.say(&hello_line(Some(KEY)));
+        g.proc(1);
+        assert_eq!(g.read_json()["c"], "hello");
+        wait_proc(&ch, 1);
+        assert_eq!(ch.finish().counts.proc, 1);
+    }
+
+    #[test]
+    fn constant_time_eq_compares_whole_slices() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(KEY.as_bytes(), KEY.as_bytes()));
+        assert!(!ct_eq(KEY.as_bytes(), OTHER_KEY.as_bytes()));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"abcd"));
+        assert!(!ct_eq(b"abc", b""));
+    }
+
+    #[test]
+    fn admit_rule() {
+        let min = MIN_CANDIDATE_AGE;
+        let tick = Duration::from_nanos(1);
+        assert_eq!(admit(0, 8, None, min), Admit::Add);
+        assert_eq!(admit(7, 8, Some(Duration::ZERO), min), Admit::Add);
+        assert_eq!(admit(8, 8, Some(min - tick), min), Admit::RejectNew);
+        assert_eq!(admit(8, 8, Some(min), min), Admit::EvictOldest);
+        assert_eq!(admit(8, 8, Some(min * 10), min), Admit::EvictOldest);
+        assert_eq!(admit(9, 8, Some(min * 10), min), Admit::EvictOldest);
+        assert_eq!(admit(0, 0, None, min), Admit::RejectNew);
+    }
+
+    /// Candidates that never time out, with the given minimum age.
+    fn flood_channel(t: &Tmp, min_age: Duration) -> GuestChannel {
+        let timing = Timing {
+            auth_timeout: Duration::MAX,
+            min_age,
+        };
+        GuestChannel::start_with(t.ev.as_ref().unwrap(), &sock(t), None, Some(KEY), timing).unwrap()
+    }
+
+    #[test]
+    fn candidate_flood_turns_newcomers_away_while_candidates_are_young() {
+        let t = tmp("floody");
+        let ch = flood_channel(&t, Duration::MAX);
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        let _silent: Vec<Guest> = (0..MAX_CANDIDATES)
+            .map(|_| Guest::connect(&sock(&t)))
+            .collect();
+        // Even with the right key, every newcomer is turned away.
+        for _ in 0..3 {
+            let mut late = Guest::connect(&sock(&t));
+            // It may already be closed when it writes.
+            let _ = late
+                .w
+                .write_all(format!("{}\n", hello_line(Some(KEY))).as_bytes());
+            assert!(late.eof(), "a newcomer got in");
+        }
+        a.proc(1);
+        wait_proc(&ch, 1);
+        let sum = ch.finish();
+        // The waiting candidates are closed without a verdict at the end.
+        assert_eq!(sum.rejected, 3);
+        assert_eq!(sum.tamper.len(), 3);
+        assert_eq!(sum.connections.len(), 1);
+    }
+
+    #[test]
+    fn candidate_flood_evicts_the_oldest_once_old_enough() {
+        let t = tmp("floodo");
+        let ch = flood_channel(&t, Duration::ZERO);
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        let mut silent: Vec<Guest> = (0..MAX_CANDIDATES)
+            .map(|_| Guest::connect(&sock(&t)))
+            .collect();
+        // Accepted after all of them (in order): it evicts the oldest and,
+        // with the right key, gets in.
+        let mut b = Guest::connect(&sock(&t));
+        assert_eq!(b.hello()["c"], "hello");
+        assert!(silent[0].eof(), "the oldest was not the one evicted");
+        b.proc(1);
+        wait_proc(&ch, 1);
+        let sum = ch.finish();
+        // Only the evicted one: no candidate ever times out here.
+        assert_eq!(sum.rejected, 1);
+        assert_eq!(sum.tamper.len(), 1);
+        assert_eq!(sum.connections.len(), 2);
+    }
+
+    #[test]
+    fn over_long_candidate_line_is_rejected() {
+        let t = tmp("long");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        let mut g = Guest::connect(&sock(&t));
+        // Past the cap with no newline.
+        let _ = g.w.write_all(&vec![b'x'; MAX_LINE + 1]);
+        assert!(g.eof());
+        a.proc(1);
+        wait_proc(&ch, 1);
+        let sum = ch.finish();
+        assert_eq!(sum.rejected, 1);
+        assert_eq!(sum.connections.len(), 1);
     }
 }

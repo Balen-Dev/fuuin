@@ -222,7 +222,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<UnixStream>();
         let ob = Arc::clone(&outbox);
         thread::spawn(move || {
-            sender::run(ob, move || {
+            sender::run(ob, None, move || {
                 rx.recv()
                     .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))
             })

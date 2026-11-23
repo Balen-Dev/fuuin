@@ -727,8 +727,9 @@ fn extract_pack(root: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Personalises the rootfs copy at `img` before boot: root password, console
-/// user, hostname, fresh machine-id. With `lived_in`, the persona tar at
-/// `persona` is laid over the root as well.
+/// user, hostname, fresh machine-id and, with `helper_key`, the guest
+/// helper's session key. With `lived_in`, the persona tar at `persona` is
+/// laid over the root as well.
 pub fn prepare_rootfs(
     img: &Path,
     root_pw: &str,
@@ -736,6 +737,7 @@ pub fn prepare_rootfs(
     hostname: &str,
     lived_in: bool,
     persona: Option<&Path>,
+    helper_key: Option<&str>,
 ) -> io::Result<()> {
     if !valid_password(root_pw) {
         return Err(io::Error::other(
@@ -747,6 +749,13 @@ pub fn prepare_rootfs(
     }
     if !valid_hostname(hostname) {
         return Err(io::Error::other(format!("invalid hostname {hostname:?}")));
+    }
+    // The key must be root's alone in the guest, and only root can chown it.
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if helper_key.is_some() && unsafe { libc::geteuid() } != 0 {
+        return Err(io::Error::other(
+            "writing the guest helper key needs root (to own it as 0:0)",
+        ));
     }
     let mut mnt_name = img.as_os_str().to_owned();
     mnt_name.push(".mnt");
@@ -800,6 +809,9 @@ pub fn prepare_rootfs(
     fs::create_dir_all(etc.join("default"))?;
     fs::write(etc.join("default/console"), format!("USER={user}\n"))?;
     fs::write(etc.join("machine-id"), format!("{}\n", random_hex(32)))?;
+    if let Some(key) = helper_key {
+        write_helper_key(&root, key)?;
+    }
 
     m.unmount()?;
     // The superblock records where it was last mounted; make that the
@@ -808,6 +820,59 @@ pub fn prepare_rootfs(
         Command::new("tune2fs").args(["-M", "/"]).arg(img),
         "reset rootfs last-mounted path",
     )
+}
+
+/// Where the guest helper finds its session key, relative to the root.
+pub const HELPER_KEY_FILE: &str = "etc/sysmond.key";
+
+/// Writes `key` (64 lowercase hex characters) and a newline to
+/// `<root>/etc/sysmond.key`, 0600, owned by 0:0 when running as root. A
+/// stale regular file there is replaced; anything else (a symlink, a
+/// folder) is refused and left alone, and the new file is created with
+/// `O_EXCL | O_NOFOLLOW`, so the write never lands outside the image. The
+/// key never appears in an error.
+pub fn write_helper_key(root: &Path, key: &str) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
+    if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(io::Error::other(
+            "the guest helper key is not 64 lowercase hex characters",
+        ));
+    }
+    let etc = root.join("etc");
+    if !fs::symlink_metadata(&etc)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a folder",
+            etc.display()
+        )));
+    }
+    let path = root.join(HELPER_KEY_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(md) if md.file_type().is_file() => fs::remove_file(&path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a regular file", path.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&path)?;
+    // The umask can only narrow 0600; set it exactly anyway.
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        fchown(&f, Some(0), Some(0))?;
+    }
+    let mut line = String::with_capacity(key.len() + 1);
+    line.push_str(key);
+    line.push('\n');
+    f.write_all(line.as_bytes())
 }
 
 /// Feeds `root:<pw>` to `chpasswd -R <root> -c SHA512` over stdin.
@@ -847,6 +912,73 @@ fn set_root_password(root: &Path, pw: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_helper_key_writes_0600_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("fuuin-hkey-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let root = d.join("root");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        let key = "a1".repeat(32);
+        let path = root.join(HELPER_KEY_FILE);
+
+        write_helper_key(&root, &key).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{key}\n"));
+        let md = fs::symlink_metadata(&path).unwrap();
+        assert!(md.file_type().is_file());
+        assert_eq!(md.permissions().mode() & 0o777, 0o600);
+        // A stale regular file is replaced.
+        let key2 = "b2".repeat(32);
+        write_helper_key(&root, &key2).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{key2}\n"));
+
+        // A planted symlink is refused; its target is untouched.
+        fs::remove_file(&path).unwrap();
+        let target = d.join("target");
+        fs::write(&target, b"keep").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let e = write_helper_key(&root, &key).unwrap_err();
+        assert!(!e.to_string().contains(&key), "error shows the key: {e}");
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // A folder there is refused too; a bad key never gets written.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(write_helper_key(&root, &key).is_err());
+        fs::remove_dir(&path).unwrap();
+        for bad in [
+            "",
+            "abc",
+            &key.to_uppercase(),
+            &format!("{key}\n"),
+            &"g".repeat(64),
+        ] {
+            let e = write_helper_key(&root, bad).unwrap_err();
+            assert!(!e.to_string().contains(&key));
+            assert!(!path.exists(), "{bad:?} was written");
+        }
+        // A symlinked etc is not followed either.
+        let other = d.join("other-etc");
+        fs::create_dir(&other).unwrap();
+        let root2 = d.join("root2");
+        fs::create_dir(&root2).unwrap();
+        std::os::unix::fs::symlink(&other, root2.join("etc")).unwrap();
+        assert!(write_helper_key(&root2, &key).is_err());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn copy_sparse_keeps_bytes_and_holes() {

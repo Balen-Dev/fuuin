@@ -2,7 +2,6 @@
 //! turned into notes for `meta.json`. Plain data: counts and state only.
 
 use super::GUEST_JSON_FILE;
-use super::listener::PROTOCOL_VERSION;
 use super::writer::{Caps, Counts, Gap};
 use crate::clock::rfc3339_utc;
 use crate::sandbox::runner::evidence::Evidence;
@@ -20,6 +19,8 @@ pub const MAX_NOTES: usize = 64;
 /// Most `degraded` mounts and boot ids kept.
 pub const MAX_DEGRADED: usize = 16;
 pub const MAX_BOOTS: usize = 16;
+/// Most tamper entries kept; [`GuestSummary::rejected`] still counts all.
+pub const MAX_TAMPER: usize = 16;
 /// Longest `degraded` text kept, in bytes.
 pub const MAX_DEGRADED_LEN: usize = 256;
 /// A helper whose connection closed more than this long before the end,
@@ -107,6 +108,14 @@ pub struct GuestSummary {
     pub caps: Caps,
     /// Why the channel never ran (set up failed, vsock refused).
     pub absent: Option<String>,
+    /// Connections refused before they could replace the current one
+    /// (wrong or missing key, garbage, timed out or evicted; all of them,
+    /// past [`MAX_TAMPER`]). A restarted helper cannot re-authenticate (its
+    /// key is read once), so it shows here, with no new connection.
+    pub rejected: u64,
+    /// Signs of tampering with the channel, oldest first (at most
+    /// [`MAX_TAMPER`]); never carries guest-sent text.
+    pub tamper: Vec<String>,
 }
 
 impl GuestSummary {
@@ -137,7 +146,7 @@ impl GuestSummary {
     }
 
     /// `guest.json`, as a JSON value. Fields filled by later slices
-    /// (`tamper`, `kallsyms`, `shutdown`, `sync_at_detach`) are empty.
+    /// (`kallsyms`, `shutdown`, `sync_at_detach`) are empty.
     pub fn to_json(&self) -> serde_json::Value {
         let helper = (self.helper.is_some()
             || self.connections.iter().any(|c| c.version.is_some()))
@@ -170,7 +179,8 @@ impl GuestSummary {
             "capped": self.capped,
             "bad_lines": self.bad_lines,
             "gaps": self.gaps,
-            "tamper": [],
+            "rejected": self.rejected,
+            "tamper": self.tamper,
             "overflow": self.ctl.overflow.values().sum::<u64>(),
             "overflow_streams": self.ctl.overflow.keys().collect::<Vec<_>>(),
             "unavailable": self.ctl.unavailable,
@@ -213,15 +223,14 @@ impl GuestSummary {
                 rfc3339_utc(t)
             ));
         }
+        if self.rejected > 0 {
+            add(format!(
+                "{} connection(s) to the guest channel did not authenticate",
+                self.rejected
+            ));
+        }
         if self.boots.len() > 1 {
             add("the guest helper restarted during the session; some lines may be missing".into());
-        }
-        for v in self.connections.iter().filter_map(|c| c.version) {
-            if v != PROTOCOL_VERSION {
-                add(format!(
-                    "the guest helper speaks protocol v{v}; only heartbeats were read"
-                ));
-            }
         }
         for &s in &self.capped {
             add(match s {
@@ -337,6 +346,26 @@ mod tests {
             serde_json::json!([{"stream": "proc", "from": 2, "to": 3}])
         );
         assert_eq!(j["tamper"], serde_json::json!([]));
+        assert_eq!(j["rejected"], 0);
+        assert!(
+            !connected()
+                .notes()
+                .iter()
+                .any(|n| n.contains("did not authenticate"))
+        );
+        let mut r = connected();
+        r.rejected = 3;
+        r.tamper.push("unauthenticated connection at T".into());
+        let j = r.to_json();
+        assert_eq!(j["rejected"], 3);
+        assert_eq!(
+            j["tamper"],
+            serde_json::json!(["unauthenticated connection at T"])
+        );
+        assert!(
+            r.notes()
+                .contains(&"3 connection(s) to the guest channel did not authenticate".to_string())
+        );
         assert_eq!(j["overflow"], 3);
         assert_eq!(j["overflow_streams"], serde_json::json!(["file", "proc"]));
         assert_eq!(j["unavailable"], serde_json::json!(["sys"]));
@@ -363,7 +392,7 @@ mod tests {
             owner: None,
         })
         .unwrap();
-        let ch = GuestChannel::start(&ev, &base.join("v.sock_5100"), None).unwrap();
+        let ch = GuestChannel::start(&ev, &base.join("v.sock_5100"), None, None).unwrap();
         let sum = ch.finish();
         sum.write(&ev).unwrap();
         let text = fs::read_to_string(ev.dir().join(GUEST_JSON_FILE)).unwrap();
@@ -436,12 +465,12 @@ mod tests {
         // Closed within 15 s of the end: an ordinary shutdown.
         s.last_close = Some(T0 + 90);
         assert!(!s.notes().iter().any(|n| n.contains("did not come back")));
-        // A foreign protocol version.
+        // The channel's own notes come through.
         let mut f = GuestSummary {
             connections: vec![Connection {
                 connected: T0,
                 disconnected: None,
-                version: Some(7),
+                version: Some(1),
             }],
             ended_connected: true,
             finished: Some(T0 + 5),
@@ -449,9 +478,6 @@ mod tests {
         };
         f.note("x".into());
         let notes = f.notes();
-        assert!(notes.contains(
-            &"the guest helper speaks protocol v7; only heartbeats were read".to_string()
-        ));
         assert!(notes.contains(&"x".to_string()));
     }
 

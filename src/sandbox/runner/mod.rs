@@ -821,6 +821,12 @@ fn boot_and_attach(
             }
         },
     )?;
+    // The guest helper's per-session key: written into the rootfs copy for
+    // the helper (root, started before any login) to read and unlink, and
+    // required on its hello, so no other guest process can take over the
+    // channel. Only when the channel will run. A secret: never printed,
+    // logged or written to the evidence folder.
+    let helper_key = evidence.map(|_| crate::persona::random_hex(64));
     step(
         "Personalising guest",
         "Follow the message above; otherwise check that shadow (useradd, chpasswd) \
@@ -833,6 +839,7 @@ fn boot_and_attach(
                 hostname,
                 opts.lived_in,
                 persona.as_deref(),
+                helper_key.as_deref(),
             )
         },
     )?;
@@ -840,7 +847,8 @@ fn boot_and_attach(
     // skipped. A failure is a note and the session goes on.
     let baseline = evidence.and_then(|_| {
         disk_step("Recording disk baseline", notes, |n| {
-            evidence::fsdiff::manifest(&rootfs_img, n)
+            // The helper removes its key file at start; not a deletion.
+            evidence::fsdiff::manifest(&rootfs_img, n).map(evidence::fsdiff::forget_helper_key)
         })
     });
     let rootfs_path = rootfs_img.clone();
@@ -972,16 +980,19 @@ fn boot_and_attach(
     // runs without the vsock device (its helper retries quietly).
     // Why there is no channel, for `guest.json`.
     let mut guest_absent: Option<String> = None;
-    let guest = evidence.and_then(|ev| match start_guest_channel(ev, &jail) {
-        Ok(ch) => Some(ch),
-        Err(e) => {
-            let n = format!("guest activity capture unavailable: {e}");
-            note(&n);
-            guest_absent = Some(n.clone());
-            notes.push(n);
-            None
-        }
-    });
+    let guest =
+        evidence.and_then(
+            |ev| match start_guest_channel(ev, &jail, helper_key.as_deref()) {
+                Ok(ch) => Some(ch),
+                Err(e) => {
+                    let n = format!("guest activity capture unavailable: {e}");
+                    note(&n);
+                    guest_absent = Some(n.clone());
+                    notes.push(n);
+                    None
+                }
+            },
+        );
 
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1234,6 +1245,7 @@ fn one_line_note(e: &str) -> String {
 fn start_guest_channel(
     ev: &evidence::Evidence,
     jail: &JailSpec,
+    key: Option<&str>,
 ) -> io::Result<evidence::guest::GuestChannel> {
     use std::os::unix::fs::{PermissionsExt, lchown};
     let dir = jail.chroot_root().join(evidence::guest::VSOCK_DIR);
@@ -1250,6 +1262,7 @@ fn start_guest_channel(
         ev,
         &dir.join(evidence::guest::VSOCK_LISTEN_NAME),
         Some((jail.uid, jail.gid)),
+        key,
     )
 }
 
@@ -1547,13 +1560,13 @@ mod tests {
         let elsewhere = base.join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &vsock).unwrap();
-        assert!(start_guest_channel(&ev, &jail).is_err());
+        assert!(start_guest_channel(&ev, &jail, None).is_err());
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 
         // A regular file there.
         fs::remove_file(&vsock).unwrap();
         fs::write(&vsock, b"x").unwrap();
-        assert!(start_guest_channel(&ev, &jail).is_err());
+        assert!(start_guest_channel(&ev, &jail, None).is_err());
         assert_eq!(fs::read(&vsock).unwrap(), b"x");
 
         drop(ev);

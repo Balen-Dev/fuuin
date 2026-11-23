@@ -4,6 +4,7 @@
 use std::io;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,7 +14,7 @@ use crate::proto::Out;
 use crate::sample::Rule;
 use crate::sender::{self, Outbox};
 use crate::tree::Pids;
-use crate::{clock, control, files, procs};
+use crate::{clock, control, files, key, procs};
 
 /// The host side listens on this vsock port.
 const HOST_PORT: u32 = 5100;
@@ -77,11 +78,16 @@ pub fn run() -> i32 {
     let rule = Arc::new(Rule::new(boot_ctime));
     let stop = Arc::new(AtomicBool::new(false));
 
+    // The session key, read and removed before anything else runs: the
+    // helper starts before the console login, so no user can race it. Without
+    // it the host refuses the hello; the helper still runs and retries.
+    let key = key::take_key(Path::new(key::KEY_PATH));
+
     // The host's `sync` must reach the disk before the sender acks it.
     outbox.set_sync_handler(Box::new(control::sync_disk));
     let o = Arc::clone(&outbox);
     // Without the sender nothing reaches the host: the one fatal failure.
-    if spawn("sender", move || sender::run(o, connect_host)).is_err() {
+    if spawn("sender", move || sender::run(o, key, connect_host)).is_err() {
         return 1;
     }
 

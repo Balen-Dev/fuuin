@@ -167,6 +167,18 @@ pub struct CtlLine {
     pub at: String,
 }
 
+/// The hello's session key. Serialized as the plain string; its `Debug`
+/// never shows it.
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+pub struct HelloKey(pub String);
+
+impl std::fmt::Debug for HelloKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// Helper to host.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "s", rename_all = "lowercase")]
@@ -175,6 +187,9 @@ pub enum Out {
         v: u32,
         helper: String,
         boot: String,
+        /// The session key from the rootfs; omitted when there is none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        key: Option<HelloKey>,
     },
     Proc(ProcLine),
     File(FileLine),
@@ -268,6 +283,24 @@ mod tests {
             v: PROTOCOL_VERSION,
             helper: "0.1.0".into(),
             boot: "2026-11-23T10:00:00Z".into(),
+            key: Some(HelloKey("ab12".into())),
+        };
+        assert_eq!(
+            encode(&out),
+            "{\"s\":\"hello\",\"v\":1,\"helper\":\"0.1.0\",\"boot\":\"2026-11-23T10:00:00Z\",\"key\":\"ab12\"}\n"
+        );
+        let shown = format!("{out:?}");
+        assert!(!shown.contains("ab12"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+    }
+
+    #[test]
+    fn hello_line_shape_without_key() {
+        let out = Out::Hello {
+            v: PROTOCOL_VERSION,
+            helper: "0.1.0".into(),
+            boot: "2026-11-23T10:00:00Z".into(),
+            key: None,
         };
         assert_eq!(
             encode(&out),

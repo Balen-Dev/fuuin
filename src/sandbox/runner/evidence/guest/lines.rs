@@ -147,6 +147,26 @@ pub struct Hello {
     pub helper: Str,
     #[serde(default)]
     pub boot: Str,
+    /// The session key the helper read from its rootfs; `None` if absent.
+    #[serde(default)]
+    pub key: Option<HelloKey>,
+}
+
+/// A hello's `key`: a secret, so its `Debug` never shows it.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct HelloKey(Str);
+
+impl HelloKey {
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_str().as_bytes()
+    }
+}
+
+impl fmt::Debug for HelloKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HelloKey(..)")
+    }
 }
 
 /// A process event (`proc`).
@@ -396,6 +416,18 @@ mod tests {
             panic!("not hello")
         };
         assert_eq!(h.v, 1);
+        assert!(h.key.is_none());
+        let Ok(Parsed::Hello(h)) =
+            parse_line(r#"{"s":"hello","v":1,"helper":"0.1.0","boot":"B","key":"abc123"}"#)
+        else {
+            panic!("not hello")
+        };
+        let key = h.key.expect("key");
+        assert_eq!(key.as_bytes(), b"abc123");
+        assert!(
+            !format!("{key:?}").contains("abc123"),
+            "Debug shows the key"
+        );
     }
 
     #[test]

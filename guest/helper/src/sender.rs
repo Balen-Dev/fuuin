@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::clock;
-use crate::proto::{CtlLine, In, Out, PROTOCOL_VERSION, Seen, Stream, decode, encode};
+use crate::proto::{CtlLine, HelloKey, In, Out, PROTOCOL_VERSION, Seen, Stream, decode, encode};
 use crate::queue::StreamQueue;
 
 const STREAMS: [Stream; 4] = [Stream::Proc, Stream::File, Stream::Sys, Stream::Ksym];
@@ -200,13 +200,17 @@ impl Outbox {
 
 /// The sender loop. Never returns: any IO error drops the connection, waits
 /// out the backoff and reconnects.
-pub fn run(outbox: Arc<Outbox>, mut connect: impl FnMut() -> io::Result<UnixStream>) {
+pub fn run(
+    outbox: Arc<Outbox>,
+    key: Option<String>,
+    mut connect: impl FnMut() -> io::Result<UnixStream>,
+) {
     let boot = clock::guest_now();
     let mut backoff = Backoff::new();
     loop {
         if let Ok(stream) = connect() {
             // Result is only informational: every error means reconnect.
-            let _ = session(&outbox, stream, &boot, &mut backoff);
+            let _ = session(&outbox, stream, &boot, key.as_deref(), &mut backoff);
             let mut st = outbox.lock();
             st.connected = false;
             drop(st);
@@ -243,6 +247,7 @@ fn session(
     outbox: &Arc<Outbox>,
     mut stream: UnixStream,
     boot: &str,
+    key: Option<&str>,
     backoff: &mut Backoff,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -250,6 +255,7 @@ fn session(
         v: PROTOCOL_VERSION,
         helper: env!("CARGO_PKG_VERSION").into(),
         boot: boot.into(),
+        key: key.map(|k| HelloKey(k.to_string())),
     };
     stream.write_all(encode(&hello).as_bytes())?;
     stream.flush()?;
@@ -427,6 +433,8 @@ mod tests {
         encode(&Out::Proc(l)).trim_end().to_string()
     }
 
+    const TEST_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     struct Rig {
         outbox: Arc<Outbox>,
         inject: mpsc::Sender<UnixStream>,
@@ -437,7 +445,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<UnixStream>();
         let ob = Arc::clone(&outbox);
         thread::spawn(move || {
-            run(ob, move || {
+            run(ob, Some(TEST_KEY.into()), move || {
                 rx.recv()
                     .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))
             })
@@ -487,6 +495,7 @@ mod tests {
         assert_eq!(hello["s"], "hello");
         assert_eq!(hello["v"], PROTOCOL_VERSION);
         assert!(hello["boot"].is_string());
+        assert_eq!(hello["key"], TEST_KEY);
     }
 
     #[test]
@@ -621,7 +630,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<UnixStream>();
         let ob = Arc::clone(&outbox);
         thread::spawn(move || {
-            run(ob, move || {
+            run(ob, Some(TEST_KEY.into()), move || {
                 rx.recv()
                     .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))
             })
