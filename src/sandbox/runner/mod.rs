@@ -984,6 +984,19 @@ fn boot_and_attach(
         }
     });
     let memory_on = snap.is_some();
+    // The guest helper's channel: a socket in the jail that Firecracker
+    // connects the guest's vsock port to. Only with an evidence folder to
+    // write into; one that cannot be set up is a note, and the guest then
+    // runs without the vsock device (its helper retries quietly).
+    let guest = evidence.and_then(|ev| match start_guest_channel(ev, &jail) {
+        Ok(ch) => Some(ch),
+        Err(e) => {
+            let n = format!("guest activity capture unavailable: {e}");
+            note(&n);
+            notes.push(n);
+            None
+        }
+    });
 
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1008,6 +1021,10 @@ fn boot_and_attach(
             tap: netdev.tap().to_string(),
             mac: netdev.mac().to_string(),
         }),
+        vsock: guest.as_ref().map(|_| firecracker::VsockSpec {
+            guest_cid: evidence::guest::GUEST_CID,
+            uds_path: evidence::guest::VSOCK_UDS.into(),
+        }),
     };
     let mut fc = step(
         "Starting MicroVM",
@@ -1018,6 +1035,18 @@ fn boot_and_attach(
             Ok(fc)
         },
     )?;
+    // Firecracker refused the vsock device: the VM runs without it, so the
+    // channel has nothing to listen for.
+    let guest = match (guest, fc.vsock_error()) {
+        (Some(ch), Some(e)) => {
+            let n = format!("guest activity capture unavailable: {}", one_line_note(e));
+            note(&n);
+            notes.push(n);
+            let _ = ch.finish();
+            None
+        }
+        (guest, _) => guest,
+    };
 
     // The checkpointer holds its own API handle, so the console bridge can
     // hold `&mut fc` meanwhile.
@@ -1086,6 +1115,8 @@ fn boot_and_attach(
         ),
     };
     let hooked = hooks.map(|h| h.finish()).unwrap_or_default();
+    // What the guest helper reported; `guest.json` is written from it.
+    let _guest = guest.map(evidence::guest::GuestChannel::finish);
     notes.extend(hooked.notes);
     // Lines whose echo came without a trailing newline (a `poweroff` the
     // guest acted on at once) are settled now, before the last command is
@@ -1175,6 +1206,52 @@ fn boot_and_attach(
             Err(())
         }
     }
+}
+
+/// An error for a note: its first line, without control or bidi
+/// characters (Firecracker's log tail can quote guest-influenced text),
+/// at most 300 characters.
+fn one_line_note(e: &str) -> String {
+    let first = e.lines().next().unwrap_or("").trim();
+    let mut s: String = crate::ui::report::sanitize(first)
+        .chars()
+        .take(300)
+        .collect();
+    if first.chars().count() > 300 {
+        s.push('…');
+    }
+    s
+}
+
+/// Binds the guest channel's socket where the jailed Firecracker will look
+/// for it (`<chroot>/vsock/v.sock_5100`), owned by the jail's uid/gid, 0600.
+///
+/// The `vsock` folder exists because Firecracker, running as the jail uid,
+/// creates its own listener at `uds_path` (`/vsock/v.sock`): that needs a
+/// folder the jail uid can write to, and the chroot root's owner is the
+/// jailer's business. So the folder is the jail uid's (0700); the runner,
+/// as root, binds the host listener in it. Made before the jailer starts;
+/// the snapshot tmpfs goes at `<chroot>/snap`, so it never hides it.
+fn start_guest_channel(
+    ev: &evidence::Evidence,
+    jail: &JailSpec,
+) -> io::Result<evidence::guest::GuestChannel> {
+    use std::os::unix::fs::{PermissionsExt, lchown};
+    let dir = jail.chroot_root().join(evidence::guest::VSOCK_DIR);
+    fs::create_dir_all(&dir)?;
+    if !fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a folder",
+            dir.display()
+        )));
+    }
+    lchown(&dir, Some(jail.uid), Some(jail.gid))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    evidence::guest::GuestChannel::start(
+        ev,
+        &dir.join(evidence::guest::VSOCK_LISTEN_NAME),
+        Some((jail.uid, jail.gid)),
+    )
 }
 
 /// A memory check that cannot run at all: a yellow line, a note, and (with
@@ -1442,6 +1519,58 @@ fn wait_for_exit(fc: &mut Firecracker, stop: &AtomicBool) -> ExitReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refusals come before any chown, so this runs unprivileged; the
+    /// chown to the jail uid on success needs root and is not tested here.
+    #[test]
+    fn guest_channel_refuses_a_planted_vsock_folder() {
+        let base = std::env::temp_dir().join(format!("fg-jail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ev = evidence::Evidence::create(&evidence::EvidenceSpec {
+            dir: base.join("ev"),
+            name: "s".into(),
+            owner: None,
+        })
+        .unwrap();
+        let jail = JailSpec {
+            id: "x".into(),
+            chroot_base: base.join("jail"),
+            uid: firecracker::JAIL_UID,
+            gid: firecracker::JAIL_GID,
+            jailer_bin: PathBuf::from("/nonexistent"),
+            firecracker_bin: PathBuf::from("/nonexistent"),
+        };
+        let root = jail.chroot_root();
+        fs::create_dir_all(&root).unwrap();
+        let vsock = root.join(evidence::guest::VSOCK_DIR);
+
+        // A symlink to a folder elsewhere: never followed into.
+        let elsewhere = base.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &vsock).unwrap();
+        assert!(start_guest_channel(&ev, &jail).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        // A regular file there.
+        fs::remove_file(&vsock).unwrap();
+        fs::write(&vsock, b"x").unwrap();
+        assert!(start_guest_channel(&ev, &jail).is_err());
+        assert_eq!(fs::read(&vsock).unwrap(), b"x");
+
+        drop(ev);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_line_note_is_one_clean_line() {
+        assert_eq!(
+            one_line_note("bind failed\nFirecracker log:\nmore"),
+            "bind failed"
+        );
+        assert_eq!(one_line_note("a\u{1b}[2Jb"), "a\u{fffd}[2Jb");
+        let long = one_line_note(&"y".repeat(1000));
+        assert_eq!(long.chars().count(), 301);
+    }
 
     #[test]
     fn no_symbols_console_note_carries_the_sanitized_reason() {

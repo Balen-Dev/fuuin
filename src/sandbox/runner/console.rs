@@ -83,6 +83,12 @@ pub trait ConsoleHooks {
     fn on_enter(&mut self) -> Vec<u8> {
         Vec::new()
     }
+    /// Once per bridge loop iteration (at most every poll timeout, sooner
+    /// when there is console traffic), for work driven from outside the
+    /// console, such as requests from the guest helper. Must not block.
+    fn on_poll(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// Hooks that do nothing.
@@ -829,6 +835,15 @@ impl HookState<'_> {
         Some((last + every).saturating_duration_since(now))
     }
 
+    /// Runs the per-iteration poll hook.
+    fn poll(&mut self) -> Vec<u8> {
+        let Some(h) = self.hooks.as_deref_mut() else {
+            return Vec::new();
+        };
+        let out = h.on_poll();
+        self.framed(out)
+    }
+
     /// Runs the shutdown hook if the sink says the line is one, else the
     /// Enter hook.
     fn shutdown(&mut self, sink: Option<&dyn ConsoleSink>) -> Vec<u8> {
@@ -913,6 +928,8 @@ fn shuttle(
     let mut watch = LoginWatch::new(Instant::now());
 
     loop {
+        let polled = hk.poll();
+        write_all_host(fds.host_out, &polled, give_up)?;
         if stop.load(Ordering::SeqCst) {
             return Ok(ExitReason::Signal);
         }
@@ -1434,6 +1451,9 @@ mod tests {
         shutdowns: usize,
         enters: usize,
         shutdown_out: Vec<u8>,
+        polls: usize,
+        /// Returned by the first poll only.
+        poll_out: Vec<u8>,
     }
 
     impl ConsoleHooks for FakeHooks {
@@ -1455,6 +1475,10 @@ mod tests {
         fn on_enter(&mut self) -> Vec<u8> {
             self.enters += 1;
             Vec::new()
+        }
+        fn on_poll(&mut self) -> Vec<u8> {
+            self.polls += 1;
+            std::mem::take(&mut self.poll_out)
         }
     }
 
@@ -1551,6 +1575,31 @@ mod tests {
         assert_eq!(hooks.logins, 1);
         let shown = String::from_utf8(read_avail(hout_r)).unwrap();
         assert_eq!(shown, " login)\r\nLOGIN\r\n\r\n(automatic login)\r\n");
+        close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
+    }
+
+    #[test]
+    fn poll_hook_runs_every_loop_and_its_output_is_shown() {
+        let (fds, [hin_w, hout_r, gin_r, gout_w]) = pipes();
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let mut hooks = FakeHooks {
+                poll_out: b"POLL\r\n".to_vec(),
+                ..FakeHooks::default()
+            };
+            let r = shuttle(fds, &STOP, None, None, Some(&mut hooks), || Ok(false));
+            (r, hooks)
+        });
+        write_fd(gout_w, b"partial").unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        STOP.store(true, Ordering::SeqCst);
+        let (r, hooks) = t.join().unwrap();
+        assert_eq!(r.unwrap(), ExitReason::Signal);
+        // Before login too: polling does not wait for the guest.
+        assert_eq!(hooks.logins, 0);
+        assert!(hooks.polls >= 3, "{} polls", hooks.polls);
+        let shown = String::from_utf8(read_avail(hout_r)).unwrap();
+        assert_eq!(shown.matches("POLL").count(), 1, "{shown:?}");
         close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
     }
 

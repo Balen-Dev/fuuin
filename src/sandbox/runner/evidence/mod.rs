@@ -9,6 +9,7 @@
 
 pub mod dns;
 pub mod fsdiff;
+pub mod guest;
 pub mod memory;
 pub mod meta;
 pub mod pcap;
@@ -104,14 +105,17 @@ impl Evidence {
     /// Creates `name` (0600) in the folder, as the owner. A symlink planted
     /// at `name` is refused (`O_NOFOLLOW`), never written through.
     pub fn create_file(&self, name: &str) -> io::Result<File> {
-        let _as = AsOwner::enter(self.owner)?;
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.dir.join(name))
+        create_in(&self.dir, self.owner, name)
+    }
+
+    /// A handle that can create files in the folder from another thread
+    /// (the guest listener). It holds no lock: use it only while this
+    /// [`Evidence`] lives.
+    pub fn folder(&self) -> Folder {
+        Folder {
+            dir: self.dir.clone(),
+            owner: self.owner,
+        }
     }
 
     /// Makes a file someone else wrote into the folder (tcpdump's
@@ -180,6 +184,36 @@ impl Drop for Evidence {
         let _as = AsOwner::enter(self.owner);
         let _ = self.lock.release();
     }
+}
+
+/// Where an open [`Evidence`] folder is, and as whom to write in it.
+#[derive(Debug, Clone)]
+pub struct Folder {
+    dir: PathBuf,
+    owner: Option<(u32, u32)>,
+}
+
+impl Folder {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// As [`Evidence::create_file`].
+    pub fn create_file(&self, name: &str) -> io::Result<File> {
+        create_in(&self.dir, self.owner, name)
+    }
+}
+
+/// Creates `dir/name` (0600) as `owner`, never through a symlink.
+fn create_in(dir: &Path, owner: Option<(u32, u32)>, name: &str) -> io::Result<File> {
+    let _as = AsOwner::enter(owner)?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(name))
 }
 
 /// Opens `path` for reading without following a final symlink or blocking
