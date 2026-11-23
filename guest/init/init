@@ -9,7 +9,6 @@ mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts -o gid=5,mode=620 2>/dev/null
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null
 mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null
-mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
 [ -e /dev/ptmx ] || ln -s pts/ptmx /dev/ptmx
 mount -o remount,rw / 2>/dev/null
 
@@ -47,6 +46,10 @@ if [ -b /dev/vdb ]; then
     mount -t ext4 -o ro,nosuid,nodev /dev/vdb /sample 2>/dev/null
 fi
 
+# Guest helper: after the clock is set (it records boot time) and the /sample
+# mount, before any console login (it reads and deletes its key file at start).
+/usr/sbin/sysmond &
+
 # Console user (USER=<name> in /etc/default/console, written by the runner)
 U=ubuntu
 if [ -r /etc/default/console ]; then
@@ -56,6 +59,7 @@ fi
 
 # Ctrl-Alt-Del (SIGINT to PID 1) and TERM: clean reboot
 shutdown_now() {
+    timeout -k 5 25 /usr/sbin/sysmond --flush
     sync
     umount -a -r 2>/dev/null
     sync
