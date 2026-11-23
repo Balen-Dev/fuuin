@@ -11,7 +11,11 @@ mod proto;
 #[allow(dead_code)]
 mod queue;
 #[allow(dead_code)]
+mod sample;
+#[allow(dead_code)]
 mod sender;
+#[allow(dead_code)]
+mod tree;
 
 fn main() {
     if std::env::args().any(|a| a == "--flush") {
