@@ -573,11 +573,21 @@ fn save_vm_evidence(name: &str) -> Option<PathBuf> {
 }
 
 /// `sudo` flag that keeps the analyst's plain-output choice for the runner.
-const PRESERVE_ENV: &str = "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,XDG_CACHE_HOME";
+const PRESERVE_ENV: &str =
+    "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME";
 
 /// Why a `FUUIN_ASSET_DIR` the front cannot pass into the VM is refused.
 const ASSET_DIR_ERROR: &str =
     "FUUIN_ASSET_DIR must be an absolute path of plain characters (letters, digits, . _ / -)";
+
+/// Why a `FUUIN_DEV_ROOTFS_SHA256` the front cannot pass into the VM is refused.
+const DEV_ROOTFS_ERROR: &str =
+    "FUUIN_DEV_ROOTFS_SHA256 must be 64 lowercase hexadecimal characters (a SHA-256)";
+
+/// Whether `h` is a SHA-256 in lowercase hex, safe on a remote command line.
+fn plain_sha256(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// Whether `dir` can be placed on the remote shell's command line as is:
 /// absolute, and only `[A-Za-z0-9._/-]`.
@@ -592,12 +602,14 @@ fn plain_asset_dir(dir: &str) -> bool {
 /// carry the Mac's environment, so the plain-output variables that are set
 /// here are re-set with `env` (fixed values only), and the Mac's
 /// `FUUIN_ASSET_DIR` is passed on when it is a plain absolute path, before
-/// `sudo` keeps them. Any other `FUUIN_ASSET_DIR` is an error: the command
-/// line is interpreted by a remote shell.
+/// `sudo` keeps them, as is `FUUIN_DEV_ROOTFS_SHA256` when it is 64
+/// lowercase hex. Any other value of either is an error: the command line is
+/// interpreted by a remote shell.
 fn vm_runner_prefix(
     no_color: bool,
     plain: Option<&str>,
     asset_dir: Option<&str>,
+    dev_rootfs_sha256: Option<&str>,
 ) -> Result<Vec<String>, &'static str> {
     let mut env: Vec<String> = Vec::new();
     if no_color {
@@ -611,6 +623,12 @@ fn vm_runner_prefix(
             return Err(ASSET_DIR_ERROR);
         }
         env.push(format!("FUUIN_ASSET_DIR={dir}"));
+    }
+    if let Some(hash) = dev_rootfs_sha256 {
+        if !plain_sha256(hash) {
+            return Err(DEV_ROOTFS_ERROR);
+        }
+        env.push(format!("FUUIN_DEV_ROOTFS_SHA256={hash}"));
     }
     let mut v: Vec<String> = Vec::new();
     if !env.is_empty() {
@@ -678,15 +696,19 @@ fn phase<T>(label: &str, what_to_do: &str, f: impl FnOnce() -> io::Result<T>) ->
 
 fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<SandboxOutcome, ()> {
     let asset_dir = std::env::var_os("FUUIN_ASSET_DIR").map(|d| d.to_string_lossy().into_owned());
+    let dev_rootfs =
+        std::env::var_os("FUUIN_DEV_ROOTFS_SHA256").map(|d| d.to_string_lossy().into_owned());
     let prefix = vm_runner_prefix(
         std::env::var_os("NO_COLOR").is_some(),
         std::env::var("FUUIN_PLAIN").ok().as_deref(),
         asset_dir.as_deref(),
+        dev_rootfs.as_deref(),
     )
     .map_err(|e| {
         error_panel(
             e,
-            "Unset FUUIN_ASSET_DIR, or set it to the artifacts directory's path inside the Linux VM.",
+            "Unset FUUIN_ASSET_DIR, or set it to the artifacts directory's path inside the Linux VM; \
+             set FUUIN_DEV_ROOTFS_SHA256 to the image's SHA-256 in lowercase hex, or unset it.",
         )
     })?;
     let sample = prepare_sample(req)?;
@@ -1184,19 +1206,19 @@ mod tests {
     #[test]
     fn vm_runner_prefix_forwards_plain_choice() {
         assert_eq!(
-            vm_runner_prefix(false, None, None).unwrap(),
+            vm_runner_prefix(false, None, None, None).unwrap(),
             ["sudo", PRESERVE_ENV]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("1"), None).unwrap(),
+            vm_runner_prefix(true, Some("1"), None, None).unwrap(),
             ["env", "NO_COLOR=1", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("$(evil)"), None).unwrap(),
+            vm_runner_prefix(true, Some("$(evil)"), None, None).unwrap(),
             ["env", "NO_COLOR=1", "sudo", PRESERVE_ENV]
         );
         assert_eq!(
-            vm_runner_prefix(false, Some("1"), None).unwrap(),
+            vm_runner_prefix(false, Some("1"), None, None).unwrap(),
             ["env", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
         );
     }
@@ -1204,7 +1226,7 @@ mod tests {
     #[test]
     fn vm_runner_prefix_forwards_a_plain_asset_dir() {
         assert_eq!(
-            vm_runner_prefix(false, None, Some("/home/u.guest/guest-assets_1")).unwrap(),
+            vm_runner_prefix(false, None, Some("/home/u.guest/guest-assets_1"), None).unwrap(),
             [
                 "env",
                 "FUUIN_ASSET_DIR=/home/u.guest/guest-assets_1",
@@ -1213,7 +1235,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("1"), Some("/a")).unwrap(),
+            vm_runner_prefix(true, Some("1"), Some("/a"), None).unwrap(),
             [
                 "env",
                 "NO_COLOR=1",
@@ -1238,8 +1260,41 @@ mod tests {
             "/tmp/'a'",
             "/tmp/a\nb",
         ] {
-            let e = vm_runner_prefix(false, None, Some(bad)).unwrap_err();
+            let e = vm_runner_prefix(false, None, Some(bad), None).unwrap_err();
             assert_eq!(e, ASSET_DIR_ERROR, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn dev_rootfs_sha256_is_passed_through() {
+        let h = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            vm_runner_prefix(false, None, Some("/a"), Some(&h)).unwrap(),
+            [
+                "env",
+                "FUUIN_ASSET_DIR=/a",
+                &format!("FUUIN_DEV_ROOTFS_SHA256={h}"),
+                "sudo",
+                PRESERVE_ENV
+            ]
+        );
+    }
+
+    #[test]
+    fn non_hex_dev_hash_is_refused() {
+        let long = "a".repeat(65);
+        let upper = "A".repeat(64);
+        for bad in [
+            "",
+            "abc",
+            "$(x)",
+            "g".repeat(64).as_str(),
+            long.as_str(),
+            upper.as_str(),
+            "a b",
+        ] {
+            let e = vm_runner_prefix(false, None, Some("/a"), Some(bad)).unwrap_err();
+            assert_eq!(e, DEV_ROOTFS_ERROR, "{bad:?}");
         }
     }
 
@@ -1372,7 +1427,7 @@ mod tests {
         );
         assert_eq!(
             PRESERVE_ENV,
-            "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,XDG_CACHE_HOME"
+            "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME"
         );
     }
 

@@ -69,6 +69,54 @@ pub struct Assets {
     /// What happened to the old cache, for the user: moved artifacts, or why
     /// they could not be moved.
     pub notes: Vec<String>,
+    /// True when `rootfs_sha256` is the development override
+    /// (`FUUIN_DEV_ROOTFS_SHA256`) rather than the manifest's hash.
+    pub dev_rootfs: bool,
+}
+
+/// The development rootfs-hash override as the caller found it in the
+/// environment. It only takes effect when `asset_dir_set`: a download is
+/// always verified against the manifest.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DevRootfs<'a> {
+    /// `FUUIN_ASSET_DIR` is set (artifacts come from a local directory).
+    pub asset_dir_set: bool,
+    /// The value of `FUUIN_DEV_ROOTFS_SHA256`, if set.
+    pub sha256: Option<&'a std::ffi::OsStr>,
+}
+
+impl DevRootfs<'_> {
+    /// The hash to verify the rootfs against instead of the manifest's, and
+    /// a note when the variable was set but ignored.
+    fn resolve(&self) -> io::Result<(Option<&'static str>, Option<String>)> {
+        let Some(hash) = self.sha256 else {
+            return Ok((None, None));
+        };
+        if !self.asset_dir_set {
+            return Ok((
+                None,
+                Some(
+                    "FUUIN_DEV_ROOTFS_SHA256 is ignored because FUUIN_ASSET_DIR is not set; \
+                     the rootfs is checked against the release's hash"
+                        .to_string(),
+                ),
+            ));
+        }
+        let Some(hash) = hash.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FUUIN_DEV_ROOTFS_SHA256 must be 64 lowercase hexadecimal characters (a SHA-256)",
+            ));
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FUUIN_DEV_ROOTFS_SHA256 must be 64 lowercase hexadecimal characters (a SHA-256)",
+            ));
+        }
+        // One short string per process run; the pinned hashes are 'static too.
+        Ok((Some(Box::leak(hash.to_owned().into_boxed_str())), None))
+    }
 }
 
 /// Fetches a named artifact to `dest`. No progress hook for now.
@@ -242,10 +290,17 @@ pub fn ensure_assets(
     let manifest = manifest_for(arch).ok_or_else(|| {
         io::Error::other(format!("no guest artifacts are published for {arch} yet"))
     })?;
-    ensure_assets_with(manifest, need_persona, cache_dir, legacy, owner, dl)
+    let asset_dir_set = std::env::var_os("FUUIN_ASSET_DIR").is_some();
+    let dev_hash = std::env::var_os("FUUIN_DEV_ROOTFS_SHA256");
+    let dev = DevRootfs {
+        asset_dir_set,
+        sha256: dev_hash.as_deref(),
+    };
+    ensure_assets_with(manifest, need_persona, cache_dir, legacy, owner, dl, dev)
 }
 
-/// Core of [`ensure_assets`] with an injectable manifest.
+/// Core of [`ensure_assets`] with an injectable manifest and the development
+/// override (see [`DevRootfs`]); only the rootfs is affected.
 pub fn ensure_assets_with(
     manifest: &Manifest,
     need_persona: bool,
@@ -253,55 +308,110 @@ pub fn ensure_assets_with(
     legacy: Option<&Path>,
     owner: Option<(u32, u32)>,
     dl: &dyn Downloader,
+    dev: DevRootfs<'_>,
 ) -> io::Result<Assets> {
-    let persona_spec = if need_persona {
-        Some(
-            manifest
-                .persona
-                .as_ref()
-                .ok_or_else(|| io::Error::other("persona pack is not available for this build"))?,
-        )
-    } else {
-        None
-    };
-    let lacks = {
+    let (dev_hash, dev_note) = dev.resolve()?;
+    let run = || -> io::Result<Assets> {
+        let persona_spec =
+            if need_persona {
+                Some(manifest.persona.as_ref().ok_or_else(|| {
+                    io::Error::other("persona pack is not available for this build")
+                })?)
+            } else {
+                None
+            };
+        let lacks = {
+            let _as = AsOwner::enter(owner)?;
+            fs::create_dir_all(cache_dir)?;
+            artifacts(manifest).any(|a| fs::symlink_metadata(cache_dir.join(a.name)).is_err())
+        };
+        let mut notes: Vec<String> = dev_note.into_iter().collect();
+        if lacks && let Some(old) = legacy.filter(|o| *o != cache_dir && o.is_dir()) {
+            match migrate_cache(old, cache_dir, manifest, owner) {
+                Ok(moved) => notes.extend(moved.into_iter().map(|name| {
+                    format!(
+                        "moved {name} from {} to {}",
+                        old.display(),
+                        cache_dir.display()
+                    )
+                })),
+                Err(e) => notes.push(format!(
+                    "could not move the old guest-image cache {}: {e}; downloading instead",
+                    old.display()
+                )),
+            }
+        }
         let _as = AsOwner::enter(owner)?;
-        fs::create_dir_all(cache_dir)?;
-        artifacts(manifest).any(|a| fs::symlink_metadata(cache_dir.join(a.name)).is_err())
+        let kernel = ensure_one(&manifest.kernel, manifest.kernel.name, false, cache_dir, dl)?;
+        let rootfs_spec = ArtifactSpec {
+            name: manifest.rootfs.name,
+            sha256: dev_hash.unwrap_or(manifest.rootfs.sha256),
+        };
+        // A development image is cached under its own name, so it never replaces
+        // or is mistaken for the release image, and a rebuilt image gets a new one.
+        let rootfs_cache_name = match dev_hash {
+            Some(h) => format!("{}.dev-{}", rootfs_spec.name, &h[..12]),
+            None => rootfs_spec.name.to_string(),
+        };
+        let rootfs = ensure_one(
+            &rootfs_spec,
+            &rootfs_cache_name,
+            dev_hash.is_some(),
+            cache_dir,
+            dl,
+        )?;
+        if dev_hash.is_some() {
+            prune_dev_siblings(cache_dir, rootfs_spec.name, &rootfs_cache_name);
+            notes.push("development guest image".to_string());
+        }
+        let persona = match persona_spec {
+            Some(spec) => Some(ensure_one(spec, spec.name, false, cache_dir, dl)?),
+            None => None,
+        };
+        Ok(Assets {
+            kernel,
+            rootfs,
+            persona,
+            kernel_sha256: manifest.kernel.sha256,
+            rootfs_sha256: rootfs_spec.sha256,
+            persona_sha256: persona_spec.map(|s| s.sha256),
+            owner,
+            notes,
+            dev_rootfs: dev_hash.is_some(),
+        })
     };
-    let mut notes = Vec::new();
-    if lacks && let Some(old) = legacy.filter(|o| *o != cache_dir && o.is_dir()) {
-        match migrate_cache(old, cache_dir, manifest, owner) {
-            Ok(moved) => notes.extend(moved.into_iter().map(|name| {
+    run().map_err(|e| {
+        if dev_hash.is_some() {
+            io::Error::new(
+                e.kind(),
                 format!(
-                    "moved {name} from {} to {}",
-                    old.display(),
-                    cache_dir.display()
-                )
-            })),
-            Err(e) => notes.push(format!(
-                "could not move the old guest-image cache {}: {e}; downloading instead",
-                old.display()
-            )),
+                    "{e} (a development guest image was in use: FUUIN_DEV_ROOTFS_SHA256 with FUUIN_ASSET_DIR)"
+                ),
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// Removes the regular files `<name>.dev-*` in `cache_dir` other than `keep`
+/// (older development images). Never touches `name` itself. Best effort.
+fn prune_dev_siblings(cache_dir: &Path, name: &str, keep: &str) {
+    let prefix = format!("{name}.dev-");
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let file = e.file_name();
+        let Some(f) = file.to_str() else { continue };
+        if f.starts_with(&prefix)
+            && f != keep
+            && !f.starts_with(&format!("{keep}."))
+            && fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = fs::remove_file(e.path());
         }
     }
-    let _as = AsOwner::enter(owner)?;
-    let kernel = ensure_one(&manifest.kernel, cache_dir, dl)?;
-    let rootfs = ensure_one(&manifest.rootfs, cache_dir, dl)?;
-    let persona = match persona_spec {
-        Some(spec) => Some(ensure_one(spec, cache_dir, dl)?),
-        None => None,
-    };
-    Ok(Assets {
-        kernel,
-        rootfs,
-        persona,
-        kernel_sha256: manifest.kernel.sha256,
-        rootfs_sha256: manifest.rootfs.sha256,
-        persona_sha256: persona_spec.map(|s| s.sha256),
-        owner,
-        notes,
-    })
 }
 
 fn artifacts(manifest: &Manifest) -> impl Iterator<Item = &ArtifactSpec> {
@@ -407,14 +517,20 @@ pub fn verify_file(path: &Path, sha256: &str) -> io::Result<()> {
 }
 
 /// One artifact into the cache. Runs under the caller's [`AsOwner`] guard.
-fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io::Result<PathBuf> {
-    if !valid_name(spec.name) {
+fn ensure_one(
+    spec: &ArtifactSpec,
+    cache_name: &str,
+    dev: bool,
+    cache_dir: &Path,
+    dl: &dyn Downloader,
+) -> io::Result<PathBuf> {
+    if !valid_name(spec.name) || !valid_name(cache_name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid artifact name {:?}", spec.name),
         ));
     }
-    let final_path = cache_dir.join(spec.name);
+    let final_path = cache_dir.join(cache_name);
     match fs::symlink_metadata(&final_path) {
         Ok(_) => {
             let actual = sha256_reader(open_regular(&final_path)?)?;
@@ -422,8 +538,13 @@ fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io:
                 return Ok(final_path);
             }
             fs::remove_file(&final_path)?;
+            let again = if dev {
+                "run again to copy the development image from FUUIN_ASSET_DIR"
+            } else {
+                "run again to download a fresh copy"
+            };
             return Err(io::Error::other(format!(
-                "cached file {} was removed: expected sha256 {}, got {}; run again to download a fresh copy",
+                "cached file {} was removed: expected sha256 {}, got {}; {again}",
                 final_path.display(),
                 spec.sha256,
                 actual
@@ -432,7 +553,7 @@ fn ensure_one(spec: &ArtifactSpec, cache_dir: &Path, dl: &dyn Downloader) -> io:
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let part = cache_dir.join(format!("{}.part", spec.name));
+    let part = cache_dir.join(format!("{cache_name}.part"));
     drop(fresh_part(&part)?);
     if let Err(e) = dl.fetch(spec.name, &part) {
         let _ = fs::remove_file(&part);
@@ -696,7 +817,16 @@ mod tests {
         fs::write(old.join("k"), b"kernel").unwrap();
         fs::write(old.join("r"), b"rootfs").unwrap();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &new, Some(&old), None, &f).unwrap();
+        let a = ensure_assets_with(
+            &manifest(),
+            false,
+            &new,
+            Some(&old),
+            None,
+            &f,
+            DevRootfs::default(),
+        )
+        .unwrap();
         assert_eq!(f.calls.get(), 0);
         assert_eq!(a.kernel, new.join("k"));
         assert!(!old.join("k").exists() && !old.join("r").exists());
@@ -720,7 +850,8 @@ mod tests {
         fs::write(&victim, b"keep").unwrap();
         std::os::unix::fs::symlink(&victim, d.join("k.part")).unwrap();
         let f = fake(false);
-        let err = ensure_assets_with(&manifest(), false, &d, None, me(), &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, &d, None, me(), &f, DevRootfs::default())
+            .unwrap_err();
         assert!(err.to_string().contains("k.part"), "{err}");
         assert_eq!(f.calls.get(), 0);
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
@@ -740,7 +871,8 @@ mod tests {
         fs::write(&target, b"kernel").unwrap();
         std::os::unix::fs::symlink(&target, d.join("k")).unwrap();
         let f = fake(false);
-        let err = ensure_assets_with(&manifest(), false, &d, None, me(), &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, &d, None, me(), &f, DevRootfs::default())
+            .unwrap_err();
         assert!(err.to_string().contains("symbolic link"), "{err}");
         assert_eq!(f.calls.get(), 0);
         assert_eq!(fs::read(&target).unwrap(), b"kernel");
@@ -789,7 +921,15 @@ mod tests {
         // A read-only old cache: the copy works, removing the old file fails.
         fs::set_permissions(&old, fs::Permissions::from_mode(0o555)).unwrap();
         let f = fake(false);
-        let r = ensure_assets_with(&manifest(), false, &new, Some(&old), None, &f);
+        let r = ensure_assets_with(
+            &manifest(),
+            false,
+            &new,
+            Some(&old),
+            None,
+            &f,
+            DevRootfs::default(),
+        );
         fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
         let a = r.unwrap();
         assert_eq!(a.notes.len(), 1, "{:?}", a.notes);
@@ -805,7 +945,16 @@ mod tests {
         let new = tmp();
         fs::write(old.join("k"), b"kernel").unwrap();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &new, Some(&old), None, &f).unwrap();
+        let a = ensure_assets_with(
+            &manifest(),
+            false,
+            &new,
+            Some(&old),
+            None,
+            &f,
+            DevRootfs::default(),
+        )
+        .unwrap();
         assert_eq!(f.calls.get(), 1, "only the rootfs is downloaded");
         assert_eq!(a.notes.len(), 1);
         assert!(a.notes[0].contains('k'), "{:?}", a.notes);
@@ -896,7 +1045,8 @@ mod tests {
         fs::write(d.join("k"), b"kernel").unwrap();
         fs::write(d.join("r"), b"rootfs").unwrap();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap();
+        let a = ensure_assets_with(&manifest(), false, &d, None, None, &f, DevRootfs::default())
+            .unwrap();
         assert_eq!(a.kernel, d.join("k"));
         assert!(a.persona.is_none());
         assert_eq!(f.calls.get(), 0);
@@ -907,7 +1057,8 @@ mod tests {
         let d = tmp();
         fs::write(d.join("k"), b"corrupt").unwrap();
         let f = fake(false);
-        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f, DevRootfs::default())
+            .unwrap_err();
         let msg = err.to_string();
         let path = d.join("k");
         assert!(msg.contains(&path.display().to_string()), "{msg}");
@@ -922,7 +1073,8 @@ mod tests {
     fn missing_file_is_downloaded_verified_and_no_part_left() {
         let d = tmp();
         let f = fake(false);
-        let a = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap();
+        let a = ensure_assets_with(&manifest(), false, &d, None, None, &f, DevRootfs::default())
+            .unwrap();
         assert_eq!(f.calls.get(), 2);
         assert_eq!(sha256_file(&a.kernel).unwrap(), hex(b"kernel"));
         assert!(!d.join("k.part").exists());
@@ -933,11 +1085,279 @@ mod tests {
     fn download_with_wrong_bytes_is_rejected_cleanly() {
         let d = tmp();
         let f = fake(true);
-        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f).unwrap_err();
+        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f, DevRootfs::default())
+            .unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"));
         assert!(!d.join("k.part").exists());
         assert!(!d.join("k").exists());
         assert_eq!(f.calls.get(), 1);
+    }
+
+    fn dev(asset_dir_set: bool, sha256: Option<&str>) -> DevRootfs<'_> {
+        DevRootfs {
+            asset_dir_set,
+            sha256: sha256.map(std::ffi::OsStr::new),
+        }
+    }
+
+    #[test]
+    fn dev_hash_overrides_rootfs_only_with_asset_dir() {
+        let custom = hex(b"dev rootfs");
+        struct F;
+        impl Downloader for F {
+            fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+                fs::write(
+                    dest,
+                    if name == "k" {
+                        &b"kernel"[..]
+                    } else {
+                        b"dev rootfs"
+                    },
+                )
+            }
+        }
+        // Both set: the rootfs is verified against the dev hash; the kernel
+        // keeps the manifest's.
+        let d = tmp();
+        let a = ensure_assets_with(
+            &manifest(),
+            false,
+            &d,
+            None,
+            None,
+            &F,
+            dev(true, Some(custom)),
+        )
+        .unwrap();
+        assert!(a.dev_rootfs);
+        assert_eq!(a.rootfs_sha256, custom);
+        assert_eq!(a.kernel_sha256, hex(b"kernel"));
+        assert!(a.notes.iter().any(|n| n == "development guest image"));
+        // Only the hash: ignored, with a note; the manifest hash applies.
+        let d = tmp();
+        let err = ensure_assets_with(
+            &manifest(),
+            false,
+            &d,
+            None,
+            None,
+            &F,
+            dev(false, Some(custom)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        let d = tmp();
+        let f = fake(false);
+        let a = ensure_assets_with(
+            &manifest(),
+            false,
+            &d,
+            None,
+            None,
+            &f,
+            dev(false, Some(custom)),
+        )
+        .unwrap();
+        assert!(!a.dev_rootfs);
+        assert_eq!(a.rootfs_sha256, hex(b"rootfs"));
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("FUUIN_DEV_ROOTFS_SHA256") && n.contains("ignored")),
+            "{:?}",
+            a.notes
+        );
+        assert!(!a.notes.iter().any(|n| n == "development guest image"));
+        // Asset dir only: nothing changes.
+        let d = tmp();
+        let a =
+            ensure_assets_with(&manifest(), false, &d, None, None, &f, dev(true, None)).unwrap();
+        assert!(!a.dev_rootfs && a.notes.is_empty());
+    }
+
+    struct DevF;
+    impl Downloader for DevF {
+        fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+            fs::write(
+                dest,
+                if name == "k" {
+                    &b"kernel"[..]
+                } else {
+                    b"dev rootfs"
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn official_cached_file_survives_a_dev_run_and_release_run_reuses_it() {
+        let d = tmp();
+        fs::write(d.join("k"), b"kernel").unwrap();
+        fs::write(d.join("r"), b"rootfs").unwrap();
+        let custom = hex(b"dev rootfs");
+        let a = ensure_assets_with(
+            &manifest(),
+            false,
+            &d,
+            None,
+            None,
+            &DevF,
+            dev(true, Some(custom)),
+        )
+        .unwrap();
+        assert_eq!(a.rootfs, d.join(format!("r.dev-{}", &custom[..12])));
+        assert_eq!(fs::read(d.join("r")).unwrap(), b"rootfs");
+        assert_eq!(fs::read(&a.rootfs).unwrap(), b"dev rootfs");
+        // Back to release: the official file is used as is, no fetch.
+        let f = fake(false);
+        let b =
+            ensure_assets_with(&manifest(), false, &d, None, None, &f, dev(false, None)).unwrap();
+        assert_eq!(b.rootfs, d.join("r"));
+        assert_eq!(f.calls.get(), 0);
+        assert!(!b.dev_rootfs);
+        assert_eq!(fs::read(d.join("r")).unwrap(), b"rootfs");
+    }
+
+    #[test]
+    fn a_second_dev_hash_gets_a_new_file_and_prunes_the_old_one() {
+        let d = tmp();
+        fs::write(d.join("r"), b"rootfs").unwrap();
+        let h1 = hex(b"dev rootfs");
+        let h2 = hex(b"dev rootfs 2");
+        struct F2;
+        impl Downloader for F2 {
+            fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+                fs::write(
+                    dest,
+                    if name == "k" {
+                        &b"kernel"[..]
+                    } else {
+                        b"dev rootfs 2"
+                    },
+                )
+            }
+        }
+        let a = ensure_assets_with(
+            &manifest(),
+            false,
+            &d,
+            None,
+            None,
+            &DevF,
+            dev(true, Some(h1)),
+        )
+        .unwrap();
+        assert!(a.rootfs.exists());
+        let b = ensure_assets_with(&manifest(), false, &d, None, None, &F2, dev(true, Some(h2)))
+            .unwrap();
+        assert_ne!(a.rootfs, b.rootfs);
+        assert!(b.rootfs.exists());
+        assert!(!a.rootfs.exists(), "old dev image is pruned");
+        assert_eq!(
+            fs::read(d.join("r")).unwrap(),
+            b"rootfs",
+            "official untouched"
+        );
+    }
+
+    #[test]
+    fn dev_hash_equal_to_manifest_hash_still_uses_the_dev_name() {
+        let d = tmp();
+        let same = hex(b"rootfs");
+        let f = fake(false);
+        let a = ensure_assets_with(
+            &manifest(),
+            false,
+            &d,
+            None,
+            None,
+            &f,
+            dev(true, Some(same)),
+        )
+        .unwrap();
+        assert!(a.dev_rootfs);
+        assert_eq!(a.rootfs, d.join(format!("r.dev-{}", &same[..12])));
+        assert!(a.rootfs.exists());
+        assert!(!d.join("r").exists());
+    }
+
+    #[test]
+    fn corrupt_dev_cache_file_gives_a_dev_aware_error() {
+        let d = tmp();
+        let custom = hex(b"dev rootfs");
+        fs::write(d.join(format!("r.dev-{}", &custom[..12])), b"corrupt").unwrap();
+        let err = ensure_assets_with(
+            &manifest(),
+            false,
+            &d,
+            None,
+            None,
+            &DevF,
+            dev(true, Some(custom)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("development"), "{err}");
+        assert!(!err.contains("download a fresh copy"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_dev_hash_is_an_error_with_asset_dir_and_a_note_without() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = std::ffi::OsStr::from_bytes(b"\xff\xfe");
+        let d = tmp();
+        let with = DevRootfs {
+            asset_dir_set: true,
+            sha256: Some(bad),
+        };
+        let err =
+            ensure_assets_with(&manifest(), false, &d, None, None, &fake(false), with).unwrap_err();
+        assert!(err.to_string().contains("FUUIN_DEV_ROOTFS_SHA256"), "{err}");
+        let d = tmp();
+        let without = DevRootfs {
+            asset_dir_set: false,
+            sha256: Some(bad),
+        };
+        let a =
+            ensure_assets_with(&manifest(), false, &d, None, None, &fake(false), without).unwrap();
+        assert!(a.notes.iter().any(|n| n.contains("ignored")));
+    }
+
+    #[test]
+    fn dev_mode_failures_say_a_development_image_was_in_use() {
+        let d = tmp();
+        let f = fake(true);
+        let err = ensure_assets_with(
+            &manifest(),
+            false,
+            &d,
+            None,
+            None,
+            &f,
+            dev(true, Some(hex(b"x"))),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("development guest image"), "{err}");
+    }
+
+    #[test]
+    fn dev_hash_must_be_hex() {
+        let f = fake(false);
+        let long = "a".repeat(65);
+        let upper = "A".repeat(64);
+        for bad in ["", "abc", "zz", long.as_str(), upper.as_str(), "../x"] {
+            let d = tmp();
+            let err =
+                ensure_assets_with(&manifest(), false, &d, None, None, &f, dev(true, Some(bad)))
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("FUUIN_DEV_ROOTFS_SHA256"),
+                "{bad:?}: {err}"
+            );
+            assert_eq!(f.calls.get(), 0);
+        }
     }
 
     #[test]
@@ -946,7 +1366,8 @@ mod tests {
         let f = fake(false);
         let mut m = manifest();
         m.persona = None;
-        let err = ensure_assets_with(&m, true, &d, None, None, &f).unwrap_err();
+        let err =
+            ensure_assets_with(&m, true, &d, None, None, &f, DevRootfs::default()).unwrap_err();
         assert!(err.to_string().contains("persona"));
         assert_eq!(f.calls.get(), 0);
     }
@@ -987,10 +1408,10 @@ mod tests {
             }
         }
         let f = F(Cell::new(vec![]));
-        let a = ensure_assets_with(&m, false, &d, None, None, &f).unwrap();
+        let a = ensure_assets_with(&m, false, &d, None, None, &f, DevRootfs::default()).unwrap();
         assert!(a.persona.is_none());
         assert!(!f.0.take().contains(&"p".to_string()));
-        let a = ensure_assets_with(&m, true, &d, None, None, &f).unwrap();
+        let a = ensure_assets_with(&m, true, &d, None, None, &f, DevRootfs::default()).unwrap();
         assert_eq!(a.persona, Some(d.join("p")));
         assert_eq!(f.0.take(), vec!["p".to_string()]);
     }
@@ -1000,7 +1421,16 @@ mod tests {
         let d = tmp();
         let mut m = manifest();
         m.kernel.name = "../k";
-        let err = ensure_assets_with(&m, false, &d, None, None, &fake(false)).unwrap_err();
+        let err = ensure_assets_with(
+            &m,
+            false,
+            &d,
+            None,
+            None,
+            &fake(false),
+            DevRootfs::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
