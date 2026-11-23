@@ -3,6 +3,9 @@
 // Wired into the daemon by later tasks; until then nothing calls them.
 #[allow(dead_code)]
 mod clock;
+// `serve` is wired in by the daemon task; `flush` is already used.
+#[allow(dead_code)]
+mod control;
 #[allow(dead_code)]
 mod proto;
 #[allow(dead_code)]
@@ -11,7 +14,9 @@ mod queue;
 mod sender;
 
 fn main() {
-    // No daemon yet: `--flush` is recognized and does nothing.
-    let _flush = std::env::args().any(|a| a == "--flush");
+    if std::env::args().any(|a| a == "--flush") {
+        std::process::exit(control::flush());
+    }
+    // The daemon proper arrives in a later task.
     std::process::exit(0);
 }
