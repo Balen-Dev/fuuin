@@ -269,6 +269,11 @@ impl Writer {
         self.bad_lines += 1;
     }
 
+    /// The per-file limits.
+    pub fn caps(&self) -> Caps {
+        self.caps
+    }
+
     /// Lines written per stream.
     pub fn counts(&self) -> Counts {
         Counts::from_array(self.written)

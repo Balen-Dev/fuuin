@@ -747,25 +747,7 @@ fn session_main(
     if let Some((ev, mut m)) = evidence {
         m.ended = Some(crate::clock::rfc3339_utc(crate::clock::now_secs()));
         m.notes.extend(notes);
-        m.files = ev
-            .file_sizes()
-            .into_iter()
-            .filter(|(n, _)| n != "meta.json" && !n.ends_with(".tmp"))
-            .map(|(n, bytes)| {
-                let format = evidence::meta::format_of(&n).to_string();
-                let accuracy = (n == evidence::fsdiff::FILE_NAME)
-                    .then(|| evidence::fsdiff::ACCURACY.to_string());
-                (
-                    n,
-                    evidence::meta::FileMeta {
-                        bytes,
-                        source: evidence::meta::HOST_OBSERVED.to_string(),
-                        format,
-                        accuracy,
-                    },
-                )
-            })
-            .collect();
+        m.files = evidence::meta::files_meta(ev.file_sizes());
         m.end = Some(end.clone().unwrap_or_else(|| EndMeta {
             reason: "error".to_string(),
             unexpected: false,
@@ -988,11 +970,14 @@ fn boot_and_attach(
     // connects the guest's vsock port to. Only with an evidence folder to
     // write into; one that cannot be set up is a note, and the guest then
     // runs without the vsock device (its helper retries quietly).
+    // Why there is no channel, for `guest.json`.
+    let mut guest_absent: Option<String> = None;
     let guest = evidence.and_then(|ev| match start_guest_channel(ev, &jail) {
         Ok(ch) => Some(ch),
         Err(e) => {
             let n = format!("guest activity capture unavailable: {e}");
             note(&n);
+            guest_absent = Some(n.clone());
             notes.push(n);
             None
         }
@@ -1041,6 +1026,7 @@ fn boot_and_attach(
         (Some(ch), Some(e)) => {
             let n = format!("guest activity capture unavailable: {}", one_line_note(e));
             note(&n);
+            guest_absent = Some(n.clone());
             notes.push(n);
             let _ = ch.finish();
             None
@@ -1115,8 +1101,21 @@ fn boot_and_attach(
         ),
     };
     let hooked = hooks.map(|h| h.finish()).unwrap_or_default();
-    // What the guest helper reported; `guest.json` is written from it.
-    let _guest = guest.map(evidence::guest::GuestChannel::finish);
+    // What the guest helper reported, written as `guest.json`; with no
+    // channel, why. Its notes go into `meta.json`; failing to write it is
+    // only a note.
+    let guest_summary = match guest {
+        Some(ch) => Some(ch.finish()),
+        None => guest_absent.map(evidence::guest::GuestSummary::absent),
+    };
+    if let (Some(ev), Some(sum)) = (evidence, &guest_summary) {
+        notes.extend(sum.notes().iter().map(|n| one_line_note(n)));
+        if let Err(e) = sum.write(ev) {
+            let n = format!("could not write guest.json: {e}");
+            note(&n);
+            notes.push(n);
+        }
+    }
     notes.extend(hooked.notes);
     // Lines whose echo came without a trailing newline (a `poweroff` the
     // guest acted on at once) are settled now, before the last command is

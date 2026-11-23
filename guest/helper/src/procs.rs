@@ -283,7 +283,7 @@ pub fn read_proc(pid: u32) -> Snapshot {
 }
 
 /// `pid` is the helper or descends from it, as far as the tree knows.
-fn is_ours(pids: &Pids, pid: u32, self_pid: u32) -> bool {
+pub(crate) fn is_ours(pids: &Pids, pid: u32, self_pid: u32) -> bool {
     let mut cur = pid;
     for _ in 0..MAX_DEPTH {
         if cur == self_pid {
@@ -497,7 +497,7 @@ fn listen_message() -> Vec<u8> {
 /// overflow the default ~200 KiB.
 const RCVBUF_BYTES: usize = 4 * 1024 * 1024;
 /// How long a dead connector waits for a host to tell.
-const UNAVAILABLE_REPORT_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const UNAVAILABLE_REPORT_WINDOW: Duration = Duration::from_secs(60);
 
 fn subscribe() -> io::Result<nl::Socket> {
     let sock = nl::Socket::open(NETLINK_CONNECTOR)?;
@@ -509,20 +509,26 @@ fn subscribe() -> io::Result<nl::Socket> {
     Ok(sock)
 }
 
-fn ctl(event: &str) -> Out {
+/// A `ctl` line about `stream`.
+pub(crate) fn ctl(event: &str, stream: Stream) -> Out {
     Out::Ctl(CtlLine {
         event: event.into(),
-        stream: Some(Stream::Proc.name().into()),
+        stream: Some(stream.name().into()),
         count: None,
         at: clock::guest_now(),
     })
 }
 
-/// Tells the host process capture is dead. `send_raw` drops lines while
+/// Tells the host `stream`'s capture is dead. `send_raw` drops lines while
 /// disconnected and the sender keeps no state for this one-off, so this
 /// thread (which has nothing else left to do) waits for a connection,
 /// bounded, then sends it once.
-fn report_unavailable(outbox: &Outbox, stop: &AtomicBool, window: Duration) {
+pub(crate) fn report_unavailable(
+    outbox: &Outbox,
+    stop: &AtomicBool,
+    window: Duration,
+    stream: Stream,
+) {
     let deadline = std::time::Instant::now() + window;
     while !outbox.connected() {
         if stop.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
@@ -530,7 +536,7 @@ fn report_unavailable(outbox: &Outbox, stop: &AtomicBool, window: Duration) {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    outbox.send_raw(ctl("unavailable"));
+    outbox.send_raw(ctl("unavailable", stream));
 }
 
 /// The process thread. If the connector cannot be opened or subscribed (no
@@ -544,7 +550,7 @@ pub fn run(
     stop: Arc<AtomicBool>,
 ) {
     let Ok(sock) = subscribe() else {
-        report_unavailable(&outbox, &stop, UNAVAILABLE_REPORT_WINDOW);
+        report_unavailable(&outbox, &stop, UNAVAILABLE_REPORT_WINDOW, Stream::Proc);
         return;
     };
     let mut creds = Creds::new();
@@ -555,7 +561,7 @@ pub fn run(
             Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
                 // The kernel dropped events on this socket (not the sender's
                 // ring, which reports `gap`); how many is unknown.
-                outbox.send_raw(ctl("overflow"));
+                outbox.send_raw(ctl("overflow", Stream::Proc));
                 continue;
             }
             Err(e)
@@ -816,7 +822,7 @@ mod tests {
         let outbox = Outbox::new();
         let stop = AtomicBool::new(false);
         let t = std::time::Instant::now();
-        report_unavailable(&outbox, &stop, Duration::from_millis(300));
+        report_unavailable(&outbox, &stop, Duration::from_millis(300), Stream::Proc);
         assert!(t.elapsed() < Duration::from_secs(2));
         assert_eq!(outbox.queued(), 0, "a ctl line is never queued");
     }

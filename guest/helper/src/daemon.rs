@@ -1,5 +1,5 @@
-//! Daemon start-up: shared state plus the sender, control, heartbeat and
-//! process threads. The daemon has no console; it never prints.
+//! Daemon start-up: shared state plus the sender, control, heartbeat,
+//! process and file threads. The daemon has no console; it never prints.
 
 use std::io;
 use std::os::fd::FromRawFd;
@@ -13,7 +13,7 @@ use crate::proto::Out;
 use crate::sample::Rule;
 use crate::sender::{self, Outbox};
 use crate::tree::Pids;
-use crate::{clock, control, procs};
+use crate::{clock, control, files, procs};
 
 /// The host side listens on this vsock port.
 const HOST_PORT: u32 = 5100;
@@ -103,8 +103,11 @@ pub fn run() -> i32 {
         }
     });
 
+    let (o, p, s) = (Arc::clone(&outbox), Arc::clone(&pids), Arc::clone(&stop));
+    let _ = spawn("procs", move || procs::run(o, p, rule, self_pid, s));
+
     let o = Arc::clone(&outbox);
-    let _ = spawn("procs", move || procs::run(o, pids, rule, self_pid, stop));
+    let _ = spawn("files", move || files::run(o, pids, self_pid, stop));
 
     loop {
         thread::park();

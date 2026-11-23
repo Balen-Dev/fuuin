@@ -41,6 +41,17 @@ pub const PROCESSES_FILE: &str = "processes.jsonl";
 pub const FILE_EVENTS_FILE: &str = "file_events.jsonl";
 /// Traced syscalls (`sys` lines).
 pub const SYSCALLS_FILE: &str = "syscalls.jsonl";
+/// The channel's own summary (`GuestSummary`).
+pub const GUEST_JSON_FILE: &str = "guest.json";
+/// Every file written from the guest's lines or about them: these are
+/// [`GUEST_REPORTED`] in `meta.json`.
+pub const GUEST_FILES: [&str; 5] = [
+    PROCESSES_FILE,
+    FILE_EVENTS_FILE,
+    SYSCALLS_FILE,
+    KALLSYMS_FILE,
+    GUEST_JSON_FILE,
+];
 /// The guest's `/proc/kallsyms` text (`ksym` lines), not JSON: the
 /// chunks' bytes, concatenated as sent.
 pub const KALLSYMS_FILE: &str = "kallsyms.txt";

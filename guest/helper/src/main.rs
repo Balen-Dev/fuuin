@@ -10,6 +10,8 @@ mod control;
 #[cfg(target_os = "linux")]
 mod daemon;
 #[cfg(target_os = "linux")]
+mod files;
+#[cfg(target_os = "linux")]
 mod nl;
 #[cfg(target_os = "linux")]
 mod procs;

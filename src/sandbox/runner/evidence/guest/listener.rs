@@ -16,7 +16,10 @@ use super::hooks::GuestHandle;
 #[cfg(test)]
 use super::lines::MAX_LINE;
 use super::lines::{self, Parsed, Stream};
-use super::summary::{Connection, GuestSummary, Heartbeat, MAX_CONNECTIONS, MAX_UNKNOWN_CTL};
+use super::summary::{
+    Connection, GuestSummary, Heartbeat, MAX_BOOTS, MAX_CONNECTIONS, MAX_DEGRADED,
+    MAX_DEGRADED_LEN, MAX_UNKNOWN_CTL,
+};
 use super::writer::{Outcome, Writer};
 use crate::clock::now_secs;
 use crate::sandbox::runner::evidence::Evidence;
@@ -209,6 +212,7 @@ impl Reader {
             self.maybe_ack(false);
         }
         self.maybe_ack(true);
+        self.sum.ended_connected = self.conn.is_some();
         self.close("");
         drop(listener);
         self.into_summary()
@@ -274,8 +278,10 @@ impl Reader {
         };
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
         self.handle.install(0, None);
+        let now = now_secs();
+        self.sum.last_close = Some(now);
         if let Some(conn) = c.slot.and_then(|i| self.sum.connections.get_mut(i)) {
-            conn.disconnected = Some(now_secs());
+            conn.disconnected = Some(now);
         }
         if !why.is_empty() {
             self.sum.note(why.to_string());
@@ -404,18 +410,18 @@ impl Reader {
         if let Some(conn) = c.slot.and_then(|i| self.sum.connections.get_mut(i)) {
             conn.version = Some(h.v);
         }
+        // A foreign version is noted from `connections` by the summary.
         if h.v != PROTOCOL_VERSION {
             c.phase = Phase::Foreign;
-            self.sum.note(format!(
-                "the guest helper speaks protocol version {}, not {PROTOCOL_VERSION}; \
-                 only its heartbeats and control lines were read",
-                h.v
-            ));
             return;
         }
         c.phase = Phase::Speaking;
         self.sum.helper = Some(h.helper.into_string());
-        self.sum.boot = Some(h.boot.into_string());
+        let boot = h.boot.into_string();
+        if self.sum.boots.len() < MAX_BOOTS && !self.sum.boots.contains(&boot) {
+            self.sum.boots.push(boot.clone());
+        }
+        self.sum.boot = Some(boot);
         let seen = self.writer.last_n();
         let reply = serde_json::json!({ "c": "hello", "seen": seen }).to_string();
         let generation = c.generation;
@@ -465,6 +471,18 @@ impl Reader {
                     ctl.unavailable.push(stream);
                 }
             }
+            // `degraded:<mount>` (the helper has no field for the mount).
+            e if e == "degraded" || e.starts_with("degraded:") => {
+                let what = e.strip_prefix("degraded:").unwrap_or(&stream);
+                let mut end = what.len().min(MAX_DEGRADED_LEN);
+                while !what.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let what = what[..end].to_string();
+                if ctl.degraded.len() < MAX_DEGRADED && !ctl.degraded.contains(&what) {
+                    ctl.degraded.push(what);
+                }
+            }
             other => {
                 if ctl.unknown.len() < MAX_UNKNOWN_CTL && !ctl.unknown.iter().any(|u| u == other) {
                     ctl.unknown.push(other.to_string());
@@ -511,6 +529,8 @@ impl Reader {
         s.failed_lines = w.failed_lines();
         s.write_error = w.error().map(String::from);
         s.ksym_done = w.ksym_done();
+        s.caps = w.caps();
+        s.finished = Some(now_secs());
         if let Some(e) = &s.write_error {
             s.note(format!("guest-reported evidence is incomplete: {e}"));
         }
