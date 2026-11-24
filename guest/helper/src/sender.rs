@@ -190,6 +190,38 @@ impl Outbox {
         }
     }
 
+    /// Waits until `stream`'s replay ring can take a `send` body of
+    /// `body_len` bytes (with its `"n":0` placeholder) without dropping an
+    /// unacknowledged line (see `StreamQueue::has_room`). The room is
+    /// checked for the line as `send` stores it, with the placeholder's `0`
+    /// replaced by the next number. Exact for a stream with one producer.
+    /// For a producer that would rather wait for the host than lose lines.
+    pub fn wait_room(&self, stream: Stream, body_len: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.lock();
+        loop {
+            let q = &st.queues[idx(stream)];
+            let stored = body_len.saturating_sub(1) + q.next_n().to_string().len();
+            if q.has_room(stored) {
+                return true;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            st = self
+                .cv
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Ring drops not yet reported to the host, all streams.
+    #[cfg(test)]
+    pub fn pending_gaps(&self) -> u64 {
+        self.lock().gaps.iter().sum()
+    }
+
     /// Runs `f` (on the sender thread) when the host sends `sync`; the sender
     /// then emits `ctl{event:"synced"}`. The handler may `send`/`send_raw` but
     /// must not call the Outbox's blocking methods (`wait_ack`, `wait_drained`).
@@ -644,6 +676,30 @@ mod tests {
         assert_eq!(ctl["event"], "gap");
         assert_eq!(ctl["stream"], "proc");
         assert!(ctl["count"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn wait_room_counts_the_line_number_the_queue_writes() {
+        // Nine lines of `len` bytes (n 1..9 is as long as the `"n":0`
+        // placeholder), then room for exactly one more `len`-byte line:
+        // line 10 is stored as `"n":10`, one byte longer, so it does not fit.
+        let body = "{\"n\":0,\"a\":1}".to_string();
+        let len = body.len();
+        let outbox = Outbox::with_capacity(len * 10);
+        for _ in 0..9 {
+            outbox.send(Stream::Ksym, body.clone());
+        }
+        let short = Duration::from_millis(50);
+        assert!(!outbox.wait_room(Stream::Ksym, len, short));
+        // A ring one byte larger takes it.
+        let outbox = Outbox::with_capacity(len * 10 + 1);
+        for _ in 0..9 {
+            outbox.send(Stream::Ksym, body.clone());
+        }
+        assert!(outbox.wait_room(Stream::Ksym, len, short));
+        outbox.send(Stream::Ksym, body);
+        assert_eq!(outbox.pending_gaps(), 0);
+        assert_eq!(outbox.queued(), 10);
     }
 
     #[test]

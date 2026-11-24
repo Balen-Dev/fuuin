@@ -45,6 +45,7 @@ Each sandbox run leaves one folder with these files:
 | `filesystem.json` | JSON | Files added, modified and deleted on the guest's disk, with a summary; added files carry a SHA-256. |
 | `processes.jsonl` | JSON Lines | Guest-reported: every process start and exit in the guest, and uid changes, as the guest helper saw them. See [Guest-reported evidence](#guest-reported-evidence). |
 | `file_events.jsonl` | JSON Lines | Guest-reported: every file created, written, renamed, deleted or changed in attributes in the guest, with the process that did it when the kernel says. |
+| `kallsyms.txt` | text | Guest-reported: the guest's `/proc/kallsyms` as the helper read it at boot, as root, byte for byte as received (capped at 8 MiB). `guest.json` (`kallsyms`) says how it compares with the kernel map built into `fuuin`. |
 | `guest.json` | JSON | Guest-reported: the host's summary of the guest helper's channel: when it connected, line counts, drops and caps, connections that failed to authenticate, signs of tampering, and `absent` with the reason when the helper never ran. |
 | `meta.json` | JSON | What ran (sample name, SHA-256, size), when, with which settings, how the session ended, and a list of the files with their format and source. |
 | `report.html` | HTML | Derived: the report page, written after the session from the files above. See [Report](#report). |
@@ -53,7 +54,7 @@ Each sandbox run leaves one folder with these files:
 
 Apart from the two plain-text logs, the packet capture and `report.html`, every file is JSON (one document, or one JSON object per line for the `.jsonl` files) with lowercase field names and RFC 3339 UTC times, so `jq`, scripts and the HTML report can read it directly.
 
-- **Trust.** Most evidence files are *host-observed*: produced by the host from what crossed the console, the network interface or the disk, never reported by the guest. The guest can still print misleading text to its own console, but it cannot edit these files. `processes.jsonl`, `file_events.jsonl` and `guest.json` are *guest-reported*: a small helper inside the guest (it starts at boot) watches processes and files and streams what it sees to the host over a private virtio-vsock channel, and the host writes it down as it arrives. The guest wrote that evidence, so weigh it accordingly: a sample running as root can lie to the helper, feed it false events, or kill it. The host cannot prevent that, but it records what it can see in `guest.json`: connections that did not present the session's key (`rejected`, `tamper`), the helper disconnecting and not coming back, lines dropped or out of order, and a helper that never connected (`absent`). Those also appear as notes in `meta.json`. `meta.json` gives each file's source (`"source": "host-observed"` or `"guest-reported"`).
+- **Trust.** Most evidence files are *host-observed*: produced by the host from what crossed the console, the network interface or the disk, never reported by the guest. The guest can still print misleading text to its own console, but it cannot edit these files. `processes.jsonl`, `file_events.jsonl`, `kallsyms.txt` and `guest.json` are *guest-reported*: a small helper inside the guest (it starts at boot) watches processes and files and streams what it sees to the host over a private virtio-vsock channel, and the host writes it down as it arrives. The guest wrote that evidence, so weigh it accordingly: a sample running as root can lie to the helper, feed it false events, or kill it. The host cannot prevent that, but it records what it can see in `guest.json`: connections that did not present the session's key (`rejected`, `tamper`), the helper disconnecting and not coming back, lines dropped or out of order, and a helper that never connected (`absent`). Those also appear as notes in `meta.json`. `meta.json` gives each file's source (`"source": "host-observed"` or `"guest-reported"`).
 - **`filesystem.json` is best-effort.** The disk image is read with `debugfs` after the session (it is never mounted), and writes still in the guest's page cache when it stopped are lost. `meta.json` marks it `"accuracy": "best-effort: unsynced guest writes may be missing"`.
 - **Unexpected ends.** A session that ends without a detach and without a shutdown you typed (`poweroff`, `halt`, `reboot`, `shutdown`, `init 0`, `init 6`), or because Firecracker exited with an error, is reported as `Session ended unexpectedly: ...` with `Evidence was saved; treat this sample as hostile.` `meta.json` records it in `end` (`"unexpected": true`), and `fuuin` exits with code **3**, so scripts can tell it apart from errors (1) and usage mistakes (2).
 
@@ -78,6 +79,24 @@ The guest helper's lines are written one JSON object per line, in the order they
 ```
 
 `event` is one of `create`, `modify`, `close_write`, `delete`, `rename` (with `old_path`) or `attrib`; `kind` is `file` or `dir`; `pid` is `null` when the kernel gave none.
+
+`kallsyms.txt` is plain text, not JSON: the helper reads `/proc/kallsyms` once at boot, before the console login, and sends it in chunks that the host appends as they arrive. The host compares it with the map of the pinned guest kernel built into `fuuin` and records the result in `guest.json` as `kallsyms`:
+
+```json
+"kallsyms": {"status": "mismatch", "symbols": 42707, "mismatched": 1,
+             "examples": [{"name": "do_sys_openat2", "embedded": "0xffff8000082a1b40", "guest": "0xffff800009000000"}]}
+```
+
+`symbols` is the number of kallsyms lines received. `mismatched` is how many code symbols of the built-in map the guest does not list at the same address. `examples` shows the first 20 of them, with the map's address and, when the symbol moved, the guest's (`null` when it is missing). `status` is one of:
+
+- `match`: every code symbol of the built-in map is in the guest at the same address. This is the kernel `fuuin` expects, unmodified as far as its symbol table shows.
+- `mismatch`: some are missing or moved: a different kernel, or one whose symbol table was changed (a rootkit).
+- `hidden`: every address was zero (`kptr_restrict`, or a reader without the privilege to see them).
+- `missing`: no kallsyms text arrived.
+- `unparsed`: text arrived, but none of it is kallsyms lines.
+- `incomplete`: the dump is not whole (no end marker, a hole in its line numbers, the 8 MiB cap, or a second helper start), so it is not judged `match` or `mismatch`. `mismatched` still counts what the part that arrived shows.
+
+When the helper never connected, the status is `missing` and the never-connected note explains it; any other status but `match` adds a `meta.json` note (`guest kallsyms: …`).
 
 Each file has a size cap: when one is reached, later lines for that file are dropped, and `guest.json` (`capped`) and a `meta.json` note say so. Long string fields are also cut to 4096 bytes and long lists (`cmd`) to 256 items. These cuts are silent: nothing in the folder records that a line was shortened.
 

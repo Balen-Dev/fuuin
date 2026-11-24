@@ -15,19 +15,22 @@
 //! [`ACK_EVERY`], whichever comes first. Nothing the guest sends can make
 //! the thread panic or grow without bound.
 
-#[cfg(test)]
-use super::PROCESSES_FILE;
 use super::hooks::GuestHandle;
 #[cfg(test)]
 use super::lines::MAX_LINE;
 use super::lines::{self, Parsed, Stream};
+#[cfg(test)]
+use super::summary::KallsymsStatus;
 use super::summary::{
     Connection, GuestSummary, Heartbeat, MAX_BOOTS, MAX_CONNECTIONS, MAX_DEGRADED,
     MAX_DEGRADED_LEN, MAX_TAMPER, MAX_UNKNOWN_CTL,
 };
 use super::writer::{Outcome, Writer};
+#[cfg(test)]
+use super::{KALLSYMS_FILE, PROCESSES_FILE};
 use crate::clock::{now_secs, rfc3339_utc};
 use crate::sandbox::runner::evidence::Evidence;
+use crate::sandbox::runner::evidence::memory::symbols;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::AsRawFd;
@@ -737,6 +740,12 @@ impl Reader {
         s.write_error = w.error().map(String::from);
         s.ksym_done = w.ksym_done();
         s.caps = w.caps();
+        // The embedded map is pinned and unit-tested; failing to parse it
+        // only skips the comparison.
+        match symbols::embedded() {
+            Ok(map) => s.judge_kallsyms(w.ksym_text(), &map),
+            Err(e) => s.note(format!("guest kallsyms not compared: {e}")),
+        }
         s.finished = Some(now_secs());
         if let Some(e) = &s.write_error {
             s.note(format!("guest-reported evidence is incomplete: {e}"));
@@ -875,6 +884,94 @@ mod tests {
         assert_eq!(sum.connections.len(), 1);
         let body = fs::read_to_string(t.ev.as_ref().unwrap().dir().join(PROCESSES_FILE)).unwrap();
         assert_eq!(body.lines().count(), 2);
+    }
+
+    /// The pinned kernel's kallsyms text, as its guest dumps it.
+    fn embedded_dump() -> &'static str {
+        symbols::EMBEDDED.split_once("# kallsyms\n").unwrap().1
+    }
+
+    /// `dump` in 32 KiB chunks cut at line ends, as the helper sends it.
+    fn ksym_chunks(dump: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = dump;
+        while !rest.is_empty() {
+            let cut = match rest.len() {
+                l if l <= 32 * 1024 => l,
+                _ => rest[..32 * 1024].rfind('\n').unwrap() + 1,
+            };
+            let (chunk, tail) = rest.split_at(cut);
+            out.push(chunk);
+            rest = tail;
+        }
+        out
+    }
+
+    /// Sends `chunks` as `ksym` lines numbered from 1, except the numbers
+    /// in `skip` (their chunks are not sent), then the `done` line when
+    /// `done`; waits until the host took the last; returns the summary.
+    fn send_ksyms(tag: &str, chunks: &[&str], skip: &[u64], done: bool) -> GuestSummary {
+        let t = tmp(tag);
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let mut g = Guest::connect(&sock(&t));
+        g.hello();
+        let mut n = 0;
+        for chunk in chunks {
+            n += 1;
+            if skip.contains(&n) {
+                continue;
+            }
+            let line = serde_json::json!({"s": "ksym", "guest_t": "T", "n": n, "text": chunk, "done": false});
+            g.say(&line.to_string());
+        }
+        if done {
+            n += 1;
+            g.say(&format!(
+                r#"{{"s":"ksym","guest_t":"T","n":{n},"done":true}}"#
+            ));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ch.handle().seen().ksym < n {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "host never took ksym {n}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sum = ch.finish();
+        if skip.is_empty() {
+            let file = t.ev.as_ref().unwrap().dir().join(KALLSYMS_FILE);
+            assert_eq!(fs::read_to_string(file).unwrap(), chunks.concat());
+        }
+        sum
+    }
+
+    #[test]
+    fn kallsyms_are_compared_with_the_embedded_map_at_finish() {
+        let dump = embedded_dump();
+        let sum = send_ksyms("ksym", &ksym_chunks(dump), &[], true);
+        let k = sum.kallsyms.clone().unwrap();
+        assert_eq!(k.status, KallsymsStatus::Match, "{k:?}");
+        assert_eq!(k.symbols, dump.lines().count() as u64);
+        assert!(!sum.notes().iter().any(|n| n.contains("kallsyms")));
+    }
+
+    #[test]
+    fn kallsyms_without_done_or_with_a_hole_are_incomplete() {
+        let chunks = ksym_chunks(embedded_dump());
+        assert!(chunks.len() > 3);
+        // Every chunk, but no end marker.
+        let sum = send_ksyms("ksym-nd", &chunks, &[], false);
+        let k = sum.kallsyms.clone().unwrap();
+        assert_eq!(k.status, KallsymsStatus::Incomplete, "{k:?}");
+        assert_eq!(k.mismatched, 0);
+        // Line 2 never arrives; the end marker does. The hole is a gap,
+        // so the missing symbols do not read as a whole `mismatch`.
+        let sum = send_ksyms("ksym-gap", &chunks, &[2], true);
+        let k = sum.kallsyms.clone().unwrap();
+        assert_eq!(k.status, KallsymsStatus::Incomplete, "{k:?}");
+        assert!(k.mismatched > 0);
+        assert!(sum.ksym_done);
     }
 
     #[test]

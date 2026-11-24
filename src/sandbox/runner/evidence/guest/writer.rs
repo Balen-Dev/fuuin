@@ -88,7 +88,9 @@ pub struct Writer {
     /// Last `n` taken (written, capped or failed) per stream.
     last: [u64; 4],
     written: [u64; 4],
-    ksym_bytes: u64,
+    /// The `ksym` text taken, at most `caps.ksym_bytes`: kept for the
+    /// kallsyms comparison, and what the cap counts.
+    ksym_text: String,
     /// The kallsyms cap was reached; every later text is refused.
     ksym_capped: bool,
     ksym_done: bool,
@@ -132,7 +134,7 @@ impl Writer {
             files: [None, None, None, None],
             last: [0; 4],
             written: [0; 4],
-            ksym_bytes: 0,
+            ksym_text: String::new(),
             ksym_capped: false,
             ksym_done: false,
             duplicates: 0,
@@ -184,9 +186,6 @@ impl Writer {
         match self.append(stream, &body) {
             Ok(()) => {
                 self.written[i] += 1;
-                if stream == Stream::Ksym {
-                    self.ksym_bytes += body.len() as u64;
-                }
                 Outcome::Written
             }
             Err(e) => {
@@ -216,10 +215,14 @@ impl Writer {
                 };
                 // Once full, always full: a smaller later chunk would
                 // otherwise leave a hole in the middle of the text.
-                if self.ksym_capped || self.ksym_bytes + text.len() as u64 > self.caps.ksym_bytes {
+                let taken = (self.ksym_text.len() + text.len()) as u64;
+                if self.ksym_capped || taken > self.caps.ksym_bytes {
                     self.ksym_capped = true;
                     return None;
                 }
+                // Kept even if the file write below fails: the comparison
+                // judges what the guest sent, the write error has its note.
+                self.ksym_text.push_str(text);
                 text.as_bytes().to_vec()
             }
         };
@@ -319,6 +322,12 @@ impl Writer {
     /// The first create or write error.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// The `ksym` text taken so far (what `kallsyms.txt` holds unless a
+    /// write failed), for the comparison at the end.
+    pub fn ksym_text(&self) -> &str {
+        &self.ksym_text
     }
 
     /// Whether a `ksym` line marked the end of a dump.
@@ -475,7 +484,25 @@ mod tests {
         assert_eq!(w.write(0, end), Outcome::Written);
         let body = fs::read_to_string(t.ev.as_ref().unwrap().dir().join(KALLSYMS_FILE)).unwrap();
         assert_eq!(body, format!("{a}{b}"));
+        // Kept for the comparison too.
+        assert_eq!(w.ksym_text(), format!("{a}{b}"));
         assert!(w.ksym_done());
+        assert_eq!(w.counts().ksym, 3);
+    }
+
+    #[test]
+    fn replayed_ksym_lines_are_not_kept_twice() {
+        let t = tmp("ksym-replay");
+        let mut w = Writer::open(t.ev.as_ref().unwrap()).unwrap();
+        assert_eq!(w.write(0, ksym_line(1, "a\n")), Outcome::Written);
+        assert_eq!(w.write(0, ksym_line(2, "b\n")), Outcome::Written);
+        // A reconnect resends from the host's last ack.
+        assert_eq!(w.write(0, ksym_line(1, "a\n")), Outcome::Duplicate);
+        assert_eq!(w.write(0, ksym_line(2, "b\n")), Outcome::Duplicate);
+        assert_eq!(w.write(0, ksym_line(3, "c\n")), Outcome::Written);
+        assert_eq!(w.ksym_text(), "a\nb\nc\n");
+        let body = fs::read_to_string(t.ev.as_ref().unwrap().dir().join(KALLSYMS_FILE)).unwrap();
+        assert_eq!(body, "a\nb\nc\n");
         assert_eq!(w.counts().ksym, 3);
     }
 
@@ -496,6 +523,7 @@ mod tests {
         assert_eq!(w.write(0, ksym_line(3, "x")), Outcome::Capped);
         let body = fs::read_to_string(t.ev.as_ref().unwrap().dir().join(KALLSYMS_FILE)).unwrap();
         assert_eq!(body, "12345678");
+        assert_eq!(w.ksym_text(), "12345678");
         assert_eq!(w.capped(), ["ksym"]);
         assert_eq!(w.capped_lines(), 2);
         assert_eq!(w.last_n().ksym, 3);

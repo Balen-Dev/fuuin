@@ -73,6 +73,12 @@ impl StreamQueue {
     pub fn pending(&self) -> usize {
         self.lines.len()
     }
+
+    /// Whether a line of `len` bytes fits without dropping an older one.
+    /// A line longer than the whole ring never fits; it is always "room".
+    pub fn has_room(&self, len: usize) -> bool {
+        len > self.cap_bytes || self.bytes + len <= self.cap_bytes
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +107,19 @@ mod tests {
         assert_eq!(q.unacked_from(0), vec![(3, "c"), (4, "d")]);
         assert_eq!(q.unacked_from(3), vec![(4, "d")]);
         assert!(q.unacked_from(4).is_empty());
+    }
+
+    #[test]
+    fn has_room_until_full_and_after_ack() {
+        let mut q = StreamQueue::new(4);
+        assert!(q.has_room(4));
+        q.push("aaa".into());
+        assert!(q.has_room(1));
+        assert!(!q.has_room(2));
+        // Longer than the ring: waiting would never help.
+        assert!(q.has_room(5));
+        q.ack(1);
+        assert!(q.has_room(4));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Daemon start-up: shared state plus the sender, control, heartbeat,
-//! process and file threads. The daemon has no console; it never prints.
+//! kallsyms, process and file threads. The daemon has no console; it never prints.
 
 use std::io;
 use std::os::fd::FromRawFd;
@@ -14,7 +14,7 @@ use crate::proto::Out;
 use crate::sample::Rule;
 use crate::sender::{self, Outbox};
 use crate::tree::Pids;
-use crate::{clock, control, files, key, procs};
+use crate::{clock, control, files, key, ksyms, procs};
 
 /// The host side listens on this vsock port.
 const HOST_PORT: u32 = 5100;
@@ -108,6 +108,10 @@ pub fn run() -> i32 {
             });
         }
     });
+
+    // Kernel symbols first: read once, before the console login.
+    let (o, s) = (Arc::clone(&outbox), Arc::clone(&stop));
+    let _ = spawn("ksyms", move || ksyms::run(o, s));
 
     let (o, p, s) = (Arc::clone(&outbox), Arc::clone(&pids), Arc::clone(&stop));
     let _ = spawn("procs", move || procs::run(o, p, rule, self_pid, s));

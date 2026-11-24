@@ -258,7 +258,7 @@ The sender owns the vsock connection: `AF_VSOCK` to CID 2, port 5100
 {"proc":N,"file":N,"sys":N,"ksym":N}}` with the last sequence number it
 has written per stream (all zero on the first connection). Delivery is
 at-least-once: every line carries a per-stream sequence number `n`, the
-helper keeps every sent line in a bounded replay ring (4 MiB per stream)
+helper keeps every sent line in a bounded replay ring (8 MiB per stream)
 until the host acknowledges it (`{"c":"ack","seen":{…}}`, sent after every
 256 lines or every second), and after a reconnect it resends from the
 host's `seen` onward. The host drops any line whose `n` it has already

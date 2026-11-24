@@ -13,6 +13,8 @@ mod daemon;
 mod files;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod key;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod ksyms;
 #[cfg(target_os = "linux")]
 mod nl;
 #[cfg(target_os = "linux")]

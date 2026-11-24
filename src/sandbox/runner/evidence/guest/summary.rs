@@ -5,8 +5,10 @@ use super::GUEST_JSON_FILE;
 use super::writer::{Caps, Counts, Gap};
 use crate::clock::rfc3339_utc;
 use crate::sandbox::runner::evidence::Evidence;
+use crate::sandbox::runner::evidence::memory::symbols::{KernelMap, parse_kallsyms_line};
+use serde::Serialize;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 /// Most connections kept in detail; [`GuestSummary::reconnects`] still
@@ -26,6 +28,139 @@ pub const MAX_DEGRADED_LEN: usize = 256;
 /// A helper whose connection closed more than this long before the end,
 /// with no reconnect, died (a shutdown closes it only just before).
 pub const DEATH_GRACE_S: i64 = 15;
+
+/// Most mismatched symbols listed in `guest.json.kallsyms.examples`.
+pub const MAX_KSYM_EXAMPLES: usize = 20;
+
+/// How the guest's `/proc/kallsyms` compares with the embedded kernel map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KallsymsStatus {
+    /// Every embedded code symbol is in the guest at the same address.
+    Match,
+    /// Some embedded code symbol is absent or at another address.
+    Mismatch,
+    /// Every guest address is zero (`kptr_restrict`, or a non-root reader).
+    Hidden,
+    /// No kallsyms text arrived.
+    Missing,
+    /// Text arrived, but not one line of it is a kallsyms line.
+    Unparsed,
+    /// The dump has a hole or no end: no `done` line, a gap in its line
+    /// numbers, or the host's size cap was hit.
+    Incomplete,
+}
+
+/// One embedded symbol the guest does not have where the map says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KsymExample {
+    /// From the embedded map, never from the guest.
+    pub name: String,
+    /// `0x…` address in the embedded map.
+    pub embedded: String,
+    /// Where the guest has the name instead: its first address for the
+    /// name that is not one of the name's embedded addresses. `None` when
+    /// it is simply missing (no such address; a name the map lists at
+    /// several addresses may still sit at another of them).
+    pub guest: Option<String>,
+}
+
+/// `guest.json.kallsyms`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Kallsyms {
+    pub status: KallsymsStatus,
+    /// Kallsyms lines received (every type, not only code).
+    pub symbols: u64,
+    /// Embedded code symbols the guest lacks at their address.
+    pub mismatched: u64,
+    /// The first [`MAX_KSYM_EXAMPLES`] of them, in address order.
+    pub examples: Vec<KsymExample>,
+}
+
+/// Compares the guest's kallsyms text with `embedded`: for every code
+/// symbol in the embedded map, whether the guest lists the same name at
+/// the same address. Says nothing about completeness (see
+/// [`GuestSummary::judge_kallsyms`]).
+pub fn compare_kallsyms(guest_text: &str, embedded: &KernelMap) -> Kallsyms {
+    let mut k = Kallsyms {
+        status: KallsymsStatus::Missing,
+        symbols: 0,
+        mismatched: 0,
+        examples: Vec::new(),
+    };
+    if guest_text.trim().is_empty() {
+        return k;
+    }
+    // The text is at most the writer's kallsyms cap, so these stay bounded.
+    let mut at: HashSet<(u64, &str)> = HashSet::new();
+    // Every guest address per name, in text order.
+    let mut by_name: HashMap<&str, Vec<u64>> = HashMap::new();
+    let mut nonzero = false;
+    for line in guest_text.lines() {
+        let Some((addr, _, name)) = parse_kallsyms_line(line) else {
+            continue;
+        };
+        k.symbols += 1;
+        nonzero |= addr != 0;
+        at.insert((addr, name));
+        by_name.entry(name).or_default().push(addr);
+    }
+    if k.symbols == 0 {
+        k.status = KallsymsStatus::Unparsed;
+        return k;
+    }
+    if !nonzero {
+        k.status = KallsymsStatus::Hidden;
+        return k;
+    }
+    let embedded_at: HashSet<(u64, &str)> = embedded
+        .symbols()
+        .iter()
+        .map(|(a, n)| (*a, n.as_str()))
+        .collect();
+    for (addr, name) in embedded.symbols() {
+        if at.contains(&(*addr, name.as_str())) {
+            continue;
+        }
+        k.mismatched += 1;
+        if k.examples.len() < MAX_KSYM_EXAMPLES {
+            k.examples.push(KsymExample {
+                name: name.clone(),
+                embedded: format!("{addr:#018x}"),
+                guest: moved_to(&by_name, &embedded_at, name).map(|a| format!("{a:#018x}")),
+            });
+        }
+    }
+    k.status = if k.mismatched == 0 {
+        KallsymsStatus::Match
+    } else {
+        KallsymsStatus::Mismatch
+    };
+    k
+}
+
+/// The first address the guest gives `name` that is not one of the name's
+/// embedded addresses (see [`KsymExample::guest`]).
+fn moved_to(
+    by_name: &HashMap<&str, Vec<u64>>,
+    embedded_at: &HashSet<(u64, &str)>,
+    name: &str,
+) -> Option<u64> {
+    by_name
+        .get(name)?
+        .iter()
+        .copied()
+        .find(|&a| !embedded_at.contains(&(a, name)))
+}
+
+/// "1 symbol", "N symbols".
+fn symbols_n(n: u64) -> String {
+    if n == 1 {
+        "1 symbol".into()
+    } else {
+        format!("{n} symbols")
+    }
+}
 
 /// One accepted connection on the vsock socket (unix seconds).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,6 +226,8 @@ pub struct GuestSummary {
     /// The first create or write error in the evidence folder.
     pub write_error: Option<String>,
     pub ksym_done: bool,
+    /// The kallsyms comparison; `None` when it never ran.
+    pub kallsyms: Option<Kallsyms>,
     pub ctl: CtlCounts,
     /// Things worth telling the analyst (wrong version, closed connections).
     pub notes: Vec<String>,
@@ -133,6 +270,32 @@ impl GuestSummary {
         }
     }
 
+    /// Sets [`GuestSummary::kallsyms`] from the `ksym` text received:
+    /// [`compare_kallsyms`], then `incomplete` instead of `match` or
+    /// `mismatch` when the dump has a hole or no end.
+    pub fn judge_kallsyms(&mut self, text: &str, embedded: &KernelMap) {
+        let mut k = compare_kallsyms(text, embedded);
+        if matches!(k.status, KallsymsStatus::Match | KallsymsStatus::Mismatch)
+            && !self.ksym_whole()
+        {
+            k.status = KallsymsStatus::Incomplete;
+        }
+        self.kallsyms = Some(k);
+    }
+
+    /// The `ksym` dump ended (`done`) with no hole: one helper boot only
+    /// (a second boot's numbering restarts, so its tail would splice onto
+    /// the first dump), not capped, no gap in its line numbers (a dropped
+    /// gap record may have been one), no ring drop reported by the helper.
+    fn ksym_whole(&self) -> bool {
+        self.ksym_done
+            && self.boots.len() <= 1
+            && !self.capped.contains(&"ksym")
+            && !self.gaps.iter().any(|g| g.stream == "ksym")
+            && self.gaps_dropped == 0
+            && self.ctl.gap.get("ksym").copied().unwrap_or(0) == 0
+    }
+
     fn never_connected(&self) -> bool {
         self.connections.is_empty() && self.reconnects == 0
     }
@@ -146,7 +309,7 @@ impl GuestSummary {
     }
 
     /// `guest.json`, as a JSON value. Fields filled by later slices
-    /// (`kallsyms`, `shutdown`, `sync_at_detach`) are empty.
+    /// (`shutdown`, `sync_at_detach`) are empty.
     pub fn to_json(&self) -> serde_json::Value {
         let helper = (self.helper.is_some()
             || self.connections.iter().any(|c| c.version.is_some()))
@@ -175,7 +338,7 @@ impl GuestSummary {
                 "file_events": self.counts.file,
                 "syscalls": self.counts.sys,
             },
-            "dropped": { "proc": gap("proc"), "file": gap("file"), "sys": gap("sys") },
+            "dropped": { "proc": gap("proc"), "file": gap("file"), "sys": gap("sys"), "ksym": gap("ksym") },
             "capped": self.capped,
             "bad_lines": self.bad_lines,
             "gaps": self.gaps,
@@ -185,7 +348,7 @@ impl GuestSummary {
             "overflow_streams": self.ctl.overflow.keys().collect::<Vec<_>>(),
             "unavailable": self.ctl.unavailable,
             "degraded": self.ctl.degraded,
-            "kallsyms": null,
+            "kallsyms": self.kallsyms,
             "shutdown": null,
             "sync_at_detach": null,
             "absent": absent,
@@ -239,6 +402,26 @@ impl GuestSummary {
                 "sys" => format!("guest sys lines capped at {}", self.caps.sys),
                 _ => format!("guest kallsyms capped at {} bytes", self.caps.ksym_bytes),
             });
+        }
+        // A helper that never connected already has its note.
+        if let Some(k) = self.kallsyms.as_ref().filter(|_| !self.never_connected()) {
+            let n = k.mismatched;
+            match k.status {
+                KallsymsStatus::Match => {}
+                KallsymsStatus::Mismatch => {
+                    add(format!("guest kallsyms: mismatch at {}", symbols_n(n)))
+                }
+                KallsymsStatus::Hidden => {
+                    add("guest kallsyms: hidden (every address is zero)".into())
+                }
+                KallsymsStatus::Missing => add("guest kallsyms: missing".into()),
+                KallsymsStatus::Unparsed => add("guest kallsyms: unparsed".into()),
+                KallsymsStatus::Incomplete if n > 0 => add(format!(
+                    "guest kallsyms: incomplete (mismatch at {} in what arrived)",
+                    symbols_n(n)
+                )),
+                KallsymsStatus::Incomplete => add("guest kallsyms: incomplete".into()),
+            }
         }
         for n in &self.notes {
             add(n.clone());
@@ -337,7 +520,7 @@ mod tests {
         );
         assert_eq!(
             j["dropped"],
-            serde_json::json!({"proc": 1, "file": 4, "sys": 0})
+            serde_json::json!({"proc": 1, "file": 4, "sys": 0, "ksym": 0})
         );
         assert_eq!(j["capped"], serde_json::json!(["file"]));
         assert_eq!(j["bad_lines"], 2);
@@ -479,6 +662,221 @@ mod tests {
         f.note("x".into());
         let notes = f.notes();
         assert!(notes.contains(&"x".to_string()));
+    }
+
+    /// An arm64-style map: three code symbols.
+    const KMAP: &str = "# iomem\n\
+  80200000-813bffff : Kernel code\n\
+  816a0000-8185ffff : Kernel data\n\
+# kallsyms\n\
+ffff800008010000 T _stext\n\
+ffff800008010040 t foo\n\
+ffff800008010100 T bar\n";
+
+    /// The same kernel's kallsyms as the guest shows it, data symbol and
+    /// all.
+    const GUEST_KSYMS: &str = "ffff800008010000 T _stext\n\
+ffff800008010040 t foo\n\
+ffff800008010100 T bar\n\
+ffff800009000000 D some_data\n";
+
+    fn kmap() -> KernelMap {
+        KernelMap::parse(KMAP).unwrap()
+    }
+
+    /// A summary whose `ksym` stream ended cleanly.
+    fn ksym_complete() -> GuestSummary {
+        let mut s = connected();
+        s.seen.ksym = 3;
+        s.counts.ksym = 3;
+        s.ksym_done = true;
+        s
+    }
+
+    #[test]
+    fn kallsyms_match() {
+        let k = compare_kallsyms(GUEST_KSYMS, &kmap());
+        assert_eq!(k.status, KallsymsStatus::Match);
+        assert_eq!(k.symbols, 4);
+        assert_eq!(k.mismatched, 0);
+        assert!(k.examples.is_empty());
+
+        let mut s = ksym_complete();
+        s.judge_kallsyms(GUEST_KSYMS, &kmap());
+        let j = s.to_json();
+        assert_eq!(
+            j["kallsyms"],
+            serde_json::json!({"status": "match", "symbols": 4, "mismatched": 0, "examples": []})
+        );
+        assert!(!s.notes().iter().any(|n| n.contains("kallsyms")));
+    }
+
+    #[test]
+    fn kallsyms_mismatch_lists_examples() {
+        // `bar` moved, `foo` gone.
+        let guest = "ffff800008010000 T _stext\nffff800008010200 T bar\n";
+        let k = compare_kallsyms(guest, &kmap());
+        assert_eq!(k.status, KallsymsStatus::Mismatch);
+        assert_eq!(k.symbols, 2);
+        assert_eq!(k.mismatched, 2);
+        assert_eq!(
+            k.examples,
+            [
+                KsymExample {
+                    name: "foo".into(),
+                    embedded: "0xffff800008010040".into(),
+                    guest: None,
+                },
+                KsymExample {
+                    name: "bar".into(),
+                    embedded: "0xffff800008010100".into(),
+                    guest: Some("0xffff800008010200".into()),
+                },
+            ]
+        );
+        let mut s = ksym_complete();
+        s.judge_kallsyms(guest, &kmap());
+        assert_eq!(s.to_json()["kallsyms"]["status"], "mismatch");
+        assert!(
+            s.notes()
+                .contains(&"guest kallsyms: mismatch at 2 symbols".to_string())
+        );
+
+        // A whole other kernel: every symbol slid; examples stop at 20.
+        let mut map = String::from(KMAP);
+        let mut slid = String::new();
+        for i in 0..30u64 {
+            let a = 0xffff_8000_0801_1000 + i * 0x10;
+            map.push_str(&format!("{a:016x} t f{i}\n"));
+            slid.push_str(&format!("{:016x} t f{i}\n", a + 0x20_0000));
+        }
+        let k = compare_kallsyms(&slid, &KernelMap::parse(&map).unwrap());
+        assert_eq!(k.status, KallsymsStatus::Mismatch);
+        assert_eq!(k.mismatched, 33);
+        assert_eq!(k.examples.len(), MAX_KSYM_EXAMPLES);
+        assert_eq!(k.examples[0].name, "_stext");
+    }
+
+    #[test]
+    fn kallsyms_example_shows_a_move_not_a_twin() {
+        // `show` sits at two addresses in the map (two static functions).
+        let map = format!("{KMAP}ffff800008010200 t show\nffff800008010300 t show\n");
+        let map = KernelMap::parse(&map).unwrap();
+        let base = "ffff800008010000 T _stext\nffff800008010040 t foo\nffff800008010100 T bar\n";
+        // The guest has only the first: the second is missing, not moved.
+        let k = compare_kallsyms(&format!("{base}ffff800008010200 t show\n"), &map);
+        assert_eq!(k.mismatched, 1);
+        assert_eq!(k.examples[0].embedded, "0xffff800008010300");
+        assert_eq!(k.examples[0].guest, None);
+        // The first, plus one elsewhere: that one is where it moved.
+        let guest = format!("{base}ffff800008010200 t show\nffff800008090000 t show\n");
+        let k = compare_kallsyms(&guest, &map);
+        assert_eq!(k.mismatched, 1);
+        assert_eq!(k.examples[0].guest.as_deref(), Some("0xffff800008090000"));
+        // One mismatch: singular.
+        let mut s = ksym_complete();
+        s.judge_kallsyms(&guest, &map);
+        assert!(
+            s.notes()
+                .contains(&"guest kallsyms: mismatch at 1 symbol".to_string())
+        );
+    }
+
+    #[test]
+    fn kallsyms_hidden_when_all_zero() {
+        let hidden: String = GUEST_KSYMS
+            .lines()
+            .map(|l| format!("0000000000000000{}\n", &l[16..]))
+            .collect();
+        assert!(hidden.starts_with("0000000000000000 T _stext"));
+        let k = compare_kallsyms(&hidden, &kmap());
+        assert_eq!(k.status, KallsymsStatus::Hidden);
+        assert_eq!(k.symbols, 4);
+        let mut s = ksym_complete();
+        s.judge_kallsyms(&hidden, &kmap());
+        assert_eq!(s.to_json()["kallsyms"]["status"], "hidden");
+        assert!(
+            s.notes()
+                .iter()
+                .any(|n| n.starts_with("guest kallsyms: hidden"))
+        );
+    }
+
+    #[test]
+    fn kallsyms_incomplete_without_done() {
+        let judged = |s: &mut GuestSummary| {
+            s.judge_kallsyms(GUEST_KSYMS, &kmap());
+            s.kallsyms.clone().unwrap().status
+        };
+        let mut s = ksym_complete();
+        assert_eq!(judged(&mut s), KallsymsStatus::Match);
+        // No `done`.
+        let mut s = ksym_complete();
+        s.ksym_done = false;
+        assert_eq!(judged(&mut s), KallsymsStatus::Incomplete);
+        assert!(
+            s.notes()
+                .contains(&"guest kallsyms: incomplete".to_string())
+        );
+        // Capped.
+        let mut s = ksym_complete();
+        s.capped.push("ksym");
+        assert_eq!(judged(&mut s), KallsymsStatus::Incomplete);
+        // A hole in the line numbers, seen by the host or reported by the
+        // helper's ring.
+        let mut s = ksym_complete();
+        s.gaps.push(Gap {
+            stream: "ksym",
+            from: 2,
+            to: 2,
+        });
+        assert_eq!(judged(&mut s), KallsymsStatus::Incomplete);
+        let mut s = ksym_complete();
+        s.ctl.gap.insert("ksym".into(), 1);
+        assert_eq!(judged(&mut s), KallsymsStatus::Incomplete);
+        let mut s = ksym_complete();
+        s.gaps_dropped = 1;
+        assert_eq!(judged(&mut s), KallsymsStatus::Incomplete);
+        // A second helper boot: its lines restart at 1, so a whole-looking
+        // stream may be two reads spliced together.
+        let mut s = ksym_complete();
+        s.boots.push("2026-11-23T10:05:00Z".into());
+        assert_eq!(judged(&mut s), KallsymsStatus::Incomplete);
+        // A ring drop shows in `dropped` too.
+        let mut s = ksym_complete();
+        s.ctl.gap.insert("ksym".into(), 2);
+        assert_eq!(s.to_json()["dropped"]["ksym"], 2);
+        // Mismatches in a partial dump still count, and the note says so.
+        let mut s = ksym_complete();
+        s.ksym_done = false;
+        s.judge_kallsyms("ffff800008010000 T _stext\n", &kmap());
+        let k = s.kallsyms.clone().unwrap();
+        assert_eq!(k.status, KallsymsStatus::Incomplete);
+        assert_eq!(k.mismatched, 2);
+        assert!(s.notes().contains(
+            &"guest kallsyms: incomplete (mismatch at 2 symbols in what arrived)".to_string()
+        ));
+    }
+
+    #[test]
+    fn kallsyms_missing_and_unparsed() {
+        // Nothing on the stream.
+        let mut s = connected();
+        s.judge_kallsyms("", &kmap());
+        assert_eq!(s.kallsyms.clone().unwrap().status, KallsymsStatus::Missing);
+        assert!(s.notes().contains(&"guest kallsyms: missing".to_string()));
+        // Text that is not kallsyms.
+        let k = compare_kallsyms("hello\nworld wide web\n", &kmap());
+        assert_eq!(k.status, KallsymsStatus::Unparsed);
+        assert_eq!(k.symbols, 0);
+        let mut s = ksym_complete();
+        s.judge_kallsyms("hello\n", &kmap());
+        assert!(s.notes().contains(&"guest kallsyms: unparsed".to_string()));
+        // A helper that never connected has its own note, not this one.
+        let mut s = GuestSummary::default();
+        s.judge_kallsyms("", &kmap());
+        assert_eq!(s.to_json()["kallsyms"]["status"], "missing");
+        assert_eq!(s.notes(), ["the guest helper never connected"]);
     }
 
     #[test]
