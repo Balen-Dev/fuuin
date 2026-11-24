@@ -15,19 +15,27 @@ pub const NLMSG_HDRLEN: usize = 16;
 pub const NLMSG_NOOP: u16 = 1;
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
+/// `nlmsg_flags` bits (netlink.h).
+pub const NLM_F_REQUEST: u16 = 0x1;
+pub const NLM_F_ACK: u16 = 0x4;
 
 /// `NLMSG_ALIGN`: rounds up to a multiple of four.
 pub fn align(len: usize) -> usize {
     (len + 3) & !3
 }
 
-/// Frames `payload` in one `nlmsghdr` of type `ty` from `pid`.
+/// Frames `payload` in one `nlmsghdr` of type `ty` from `pid`, no flags.
 pub fn message(ty: u16, seq: u32, pid: u32, payload: &[u8]) -> Vec<u8> {
+    message_with_flags(ty, 0, seq, pid, payload)
+}
+
+/// Frames `payload` in one `nlmsghdr` of type `ty` with `flags` from `pid`.
+pub fn message_with_flags(ty: u16, flags: u16, seq: u32, pid: u32, payload: &[u8]) -> Vec<u8> {
     let len = NLMSG_HDRLEN + payload.len();
     let mut buf = Vec::with_capacity(align(len));
     buf.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_ne_bytes());
     buf.extend_from_slice(&ty.to_ne_bytes());
-    buf.extend_from_slice(&0u16.to_ne_bytes());
+    buf.extend_from_slice(&flags.to_ne_bytes());
     buf.extend_from_slice(&seq.to_ne_bytes());
     buf.extend_from_slice(&pid.to_ne_bytes());
     buf.extend_from_slice(payload);

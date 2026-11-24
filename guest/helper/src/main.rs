@@ -3,6 +3,8 @@
 
 // Off Linux only the portable modules build (for their tests), so the daemon
 // does not use them.
+#[cfg(target_os = "linux")]
+mod audit;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod clock;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

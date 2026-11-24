@@ -3,10 +3,27 @@
 //! A removed pid that still has live children stays as a dead entry so the
 //! children's ancestry remains walkable; it is pruned (along with any dead
 //! ancestors it was holding up) when its last child goes.
-use std::collections::{BTreeSet, HashMap};
+//!
+//! Every exit also leaves a short-lived record ([`Pids::exited`]) for the
+//! audit thread, whose events lag the process connector: a sample that runs
+//! for a few ms is gone from the tree before its syscalls are decided. These
+//! records never change what the tree itself answers.
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 /// Maximum entries kept.
 pub const MAX_ENTRIES: usize = 32768;
+/// How long, and how many, exited processes stay visible to [`Pids::exited`].
+pub const EXITED_TTL: Duration = Duration::from_secs(3);
+pub const MAX_EXITED: usize = 4096;
+
+/// What the tree knew about a process when it exited.
+pub struct Exited {
+    pub ppid: u32,
+    pub exe: String,
+    pub sample: bool,
+    at: Instant,
+}
 
 struct Node {
     ppid: u32,
@@ -26,6 +43,10 @@ pub struct Pids {
     order: BTreeSet<(u64, u32)>,
     next_seq: u64,
     cap: usize,
+    exited: HashMap<u32, Exited>,
+    /// Exit records by age; an entry whose time no longer matches the map
+    /// (the pid exited again) is stale and skipped.
+    exited_order: VecDeque<(Instant, u32)>,
 }
 
 impl Pids {
@@ -40,6 +61,8 @@ impl Pids {
             order: BTreeSet::new(),
             next_seq: 0,
             cap: cap.max(1),
+            exited: HashMap::new(),
+            exited_order: VecDeque::new(),
         }
     }
 
@@ -49,6 +72,8 @@ impl Pids {
     }
 
     pub fn insert(&mut self, pid: u32, ppid: u32, exe: String, sample: bool) {
+        // A live entry is authoritative again (pid reuse).
+        self.exited.remove(&pid);
         // Pid reuse: forget the old entry's place but keep its children link.
         let mut children = 0;
         if let Some(old) = self.nodes.remove(&pid) {
@@ -81,6 +106,23 @@ impl Pids {
     /// Mark `pid` exited. It is dropped now if childless, otherwise it lingers
     /// as a dead entry until its last child is removed.
     pub fn remove(&mut self, pid: u32) {
+        self.remove_at(pid, Instant::now());
+    }
+
+    /// [`Pids::remove`] at `now` (the exit record's time).
+    pub fn remove_at(&mut self, pid: u32, now: Instant) {
+        let Some(n) = self.nodes.get_mut(&pid) else {
+            return;
+        };
+        if n.alive {
+            let e = Exited {
+                ppid: n.ppid,
+                exe: n.exe.clone(),
+                sample: n.sample,
+                at: now,
+            };
+            self.record_exit(pid, e);
+        }
         let Some(n) = self.nodes.get_mut(&pid) else {
             return;
         };
@@ -90,6 +132,32 @@ impl Pids {
             n.alive = false;
             self.dead.insert((n.seq, pid));
         }
+    }
+
+    /// The exit record of `pid` if it exited less than [`EXITED_TTL`]
+    /// before `now` and was not seen again since.
+    pub fn exited(&self, pid: u32, now: Instant) -> Option<&Exited> {
+        self.exited
+            .get(&pid)
+            .filter(|e| now.saturating_duration_since(e.at) < EXITED_TTL)
+    }
+
+    fn record_exit(&mut self, pid: u32, e: Exited) {
+        let now = e.at;
+        // Age out, then make room: oldest first.
+        while let Some(&(at, p)) = self.exited_order.front() {
+            let stale = self.exited.get(&p).is_none_or(|x| x.at != at);
+            let old = now.saturating_duration_since(at) >= EXITED_TTL;
+            if !(stale || old || self.exited.len() >= MAX_EXITED) {
+                break;
+            }
+            self.exited_order.pop_front();
+            if !stale {
+                self.exited.remove(&p);
+            }
+        }
+        self.exited_order.push_back((now, pid));
+        self.exited.insert(pid, e);
     }
 
     pub fn parent(&self, pid: u32) -> Option<u32> {
@@ -199,6 +267,45 @@ mod tests {
         assert_eq!(t.parent(11), None);
         assert_eq!(t.parent(10), None);
         assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn exits_stay_visible_for_a_while() {
+        let t0 = Instant::now();
+        let mut t = Pids::new();
+        t.insert(10, 1, "/bin/sh".into(), false);
+        t.insert(11, 10, "/sample/a".into(), true);
+        t.remove_at(11, t0);
+        // The tree itself forgets at once (the process stream is unchanged).
+        assert!(!t.is_sample(11));
+        assert_eq!(t.exe(11), None);
+        let e = t
+            .exited(11, t0 + Duration::from_secs(2))
+            .expect("recent exit");
+        assert!(e.sample);
+        assert_eq!((e.ppid, e.exe.as_str()), (10, "/sample/a"));
+        assert!(t.exited(11, t0 + EXITED_TTL).is_none(), "aged out");
+        assert!(t.exited(10, t0).is_none(), "still alive");
+        // A dead entry lingering for its children has its exit recorded once.
+        t.insert(12, 10, "/bin/ls".into(), false);
+        t.remove_at(10, t0);
+        assert!(!t.exited(10, t0).unwrap().sample);
+        // A reused pid is live again: its old exit no longer answers.
+        t.insert(11, 1, "/bin/cat".into(), false);
+        assert!(t.exited(11, t0).is_none());
+        // Bounded: old records give way to new ones.
+        let mut t = Pids::new();
+        for pid in 0..(MAX_EXITED as u32 + 10) {
+            t.insert(pid + 100, 1, "x".into(), true);
+            t.remove_at(pid + 100, t0);
+        }
+        assert_eq!(t.exited.len(), MAX_EXITED);
+        assert!(t.exited(100, t0).is_none());
+        assert!(t.exited(MAX_EXITED as u32 + 109, t0).is_some());
+        // Aged-out records are purged on the next exit.
+        t.insert(5, 1, "y".into(), false);
+        t.remove_at(5, t0 + EXITED_TTL);
+        assert_eq!(t.exited.len(), 1);
     }
 
     #[test]
