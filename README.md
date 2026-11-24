@@ -100,6 +100,8 @@ When the helper never connected, the status is `missing` and the never-connected
 
 Each file has a size cap: when one is reached, later lines for that file are dropped, and `guest.json` (`capped`) and a `meta.json` note say so. Long string fields are also cut to 4096 bytes and long lists (`cmd`) to 256 items. These cuts are silent: nothing in the folder records that a line was shortened.
 
+When the guest shuts down from inside (`poweroff`, `reboot`, or a sample that does), init asks the helper to flush, and the helper asks the host for a last memory checkpoint first (`guest_shutdown` in `memory.json`); `guest.json` (`shutdown`) records when it asked and whether that checkpoint was `done`, `skipped: …` or `not needed` (memory check off). At detach, the host asks the helper to sync the guest disk and send what it still holds, and waits up to 5 s (`Syncing guest disk`); `guest.json` (`sync_at_detach`) says `done`, `timed out` (also a `meta.json` note) or `not connected`. If the helper's last heartbeat is more than 15 s old at detach and the end of `console.log` shows `Kernel panic`, a `meta.json` note says the guest stopped responding.
+
 ### Memory check
 
 The memory check looks for a sample that patched the guest kernel (a rootkit hooking the kernel's code or read-only data). It compares the kernel's memory with its state at login, using Firecracker's diff snapshots, and writes `memory.json`.
@@ -133,7 +135,7 @@ The memory check looks for a sample that patched the guest kernel (a rootkit hoo
 | `final_check` | `done`, or the `missed: ...` reason (also when the final checkpoint was skipped). |
 | `tracking_gap` | `true` when a checkpoint after login failed once the guest was paused (other than for lack of space): its pages may never have been analysed, so later "unchanged" lines are yellow. |
 | `skipped` | Present only when the check did not run at all (for example on a piped console): the reason, with no checkpoints. |
-| `checkpoints[].trigger` | `login`, `interval`, `detach` or `shutdown`. |
+| `checkpoints[].trigger` | `login`, `interval`, `detach`, `shutdown` (a typed shutdown command) or `guest_shutdown` (the guest helper asked, from init's shutdown path). |
 | `checkpoints[].pages` | Pages written since the previous checkpoint, by region. |
 | `checkpoints[].kernel_modified` | Kernel code or read-only data differs from login (self-patches excepted). |
 | `checkpoints[].findings[].class` | `modified` (red), or `self_patch` (yellow): a NOP/branch flip as above. |

@@ -1,6 +1,7 @@
 //! The runner's side of the guest channel: what console hooks use to talk
-//! to the helper. Slice 2's `GuestHooks` drives it; nothing calls the send
-//! path yet.
+//! to the helper. [`GuestHooks`] answers the helper's `shutdown` request
+//! from the console bridge; [`GuestHandle::sync_at_detach`] asks it to
+//! sync before the session stops.
 //!
 //! Two locks. [`State`] (connection state, `seen`, events) is only ever
 //! held for a few field reads or writes, never across socket IO, so
@@ -11,11 +12,29 @@
 //! tell that the connection it checked is the one it writes to.
 
 use super::writer::Counts;
+use crate::sandbox::runner::console::ConsoleHooks;
+use crate::sandbox::runner::evidence::memory::checkpoint::{HooksOutcome, MemoryHooks};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Longest the host waits for the helper's `synced` at detach.
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the detach sync looks for `synced`.
+const SYNC_POLL: Duration = Duration::from_millis(20);
+/// `guest.json.shutdown.checkpoint` when the memory check is off.
+pub const CHECKPOINT_NOT_NEEDED: &str = "not needed";
+/// `guest.json.shutdown.checkpoint` for a repeat request with no Enter or
+/// tick since the last shutdown checkpoint.
+pub const CHECKPOINT_ALREADY_TAKEN: &str = "skipped: shutdown checkpoint already taken";
+/// `guest.json.shutdown.checkpoint` when Firecracker is gone.
+pub const CHECKPOINT_NO_VM: &str = "skipped: Firecracker is not running";
+/// `guest.json.shutdown.checkpoint` for a request that came in while the
+/// session was detaching (the detach checkpoint follows).
+pub const CHECKPOINT_AT_DETACH: &str = "skipped: requested while detaching";
 
 /// Most `ctl` events held for [`GuestHandle::take_events`].
 const MAX_EVENTS: usize = 64;
@@ -31,6 +50,8 @@ pub(crate) struct State {
     pub(crate) seen: Counts,
     /// `shutdown` and `synced` events, oldest first.
     pub(crate) events: VecDeque<String>,
+    /// A `shutdown` was acked by [`GuestHandle::sync_at_detach`].
+    pub(crate) detach_shutdown: bool,
 }
 
 impl State {
@@ -124,6 +145,50 @@ impl GuestHandle {
         self.send_after_hello(r#"{"c":"sync"}"#)
     }
 
+    /// Asks the helper to sync (`{"c":"sync"}`) and waits up to `timeout`
+    /// for its `synced`: the listener writes lines in the order they
+    /// arrive, so every line the helper sent before it is written by then.
+    /// `synced` answers left from before do not count. A `shutdown` request
+    /// seen meanwhile is acked at once (no checkpoint: the detach one
+    /// follows) and kept for [`GuestHandle::take_shutdown_seen`].
+    pub fn sync_at_detach(&self, timeout: Duration) -> SyncOutcome {
+        self.drain_for_sync();
+        if !self.request_sync() {
+            return SyncOutcome::NotConnected;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.drain_for_sync() {
+                return SyncOutcome::Done;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return SyncOutcome::TimedOut;
+            };
+            std::thread::sleep(left.min(SYNC_POLL));
+        }
+    }
+
+    /// Drains events: true if one was `synced`; a `shutdown` is acked.
+    fn drain_for_sync(&self) -> bool {
+        let mut synced = false;
+        for e in self.take_events() {
+            match e.as_str() {
+                "synced" => synced = true,
+                "shutdown" => {
+                    self.ack_shutdown();
+                    self.state().detach_shutdown = true;
+                }
+                _ => {}
+            }
+        }
+        synced
+    }
+
+    /// Whether [`GuestHandle::sync_at_detach`] acked a `shutdown` (once).
+    pub fn take_shutdown_seen(&self) -> bool {
+        std::mem::take(&mut self.state().detach_shutdown)
+    }
+
     /// Sends on the current connection only if its hello went out. The
     /// generation check in [`GuestHandle::send_on`] stops the line from
     /// reaching a newer connection that has not had its hello yet.
@@ -136,5 +201,247 @@ impl GuestHandle {
             st.generation
         };
         self.send_on(generation, line)
+    }
+}
+
+/// How the sync at detach went (`guest.json.sync_at_detach`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// The helper answered `synced`.
+    Done,
+    /// No `synced` within the wait.
+    TimedOut,
+    /// No helper connection to ask (or the VM was already gone).
+    NotConnected,
+}
+
+impl SyncOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyncOutcome::Done => "done",
+            SyncOutcome::TimedOut => "timed out",
+            SyncOutcome::NotConnected => "not connected",
+        }
+    }
+}
+
+/// What became of the helper's `shutdown` request (`guest.json.shutdown`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShutdownRecord {
+    /// When the request was taken (unix seconds, host clock).
+    pub requested: i64,
+    /// `done`, `skipped: <why>` or `not needed` (memory check off).
+    pub checkpoint: String,
+}
+
+/// What [`GuestHooks::finish`] leaves for the runner.
+#[derive(Debug, Default)]
+pub struct GuestOutcome {
+    /// The memory hooks' outcome (default without a memory check).
+    pub memory: HooksOutcome,
+    /// The first `shutdown` request, if one came.
+    pub shutdown: Option<ShutdownRecord>,
+}
+
+/// The console hooks of a session: the memory check's (when on), plus the
+/// guest helper's requests, drained once per bridge loop
+/// ([`ConsoleHooks::on_poll`]). A `shutdown` request gets a
+/// `guest_shutdown` checkpoint (see [`MemoryHooks::guest_shutdown`]) and
+/// then the ack; with no memory check, or with Firecracker gone, the ack is
+/// immediate. Stray `synced` answers are dropped. Nothing here waits on
+/// the guest: the helper's own 20 s wait bounds a slow checkpoint.
+pub struct GuestHooks<'c, 'a> {
+    memory: Option<MemoryHooks<'c, 'a>>,
+    guest: GuestHandle,
+    /// Whether Firecracker is still running.
+    alive: Box<dyn FnMut() -> bool + 'c>,
+    clock: fn() -> i64,
+    shutdown: Option<ShutdownRecord>,
+}
+
+impl<'c, 'a> GuestHooks<'c, 'a> {
+    pub fn new(
+        memory: Option<MemoryHooks<'c, 'a>>,
+        guest: GuestHandle,
+        alive: Box<dyn FnMut() -> bool + 'c>,
+    ) -> GuestHooks<'c, 'a> {
+        GuestHooks {
+            memory,
+            guest,
+            alive,
+            clock: crate::clock::now_secs,
+            shutdown: None,
+        }
+    }
+
+    /// Ends the hooks, giving the checkpointer back to the runner.
+    pub fn finish(self) -> GuestOutcome {
+        GuestOutcome {
+            memory: self.memory.map(MemoryHooks::finish).unwrap_or_default(),
+            shutdown: self.shutdown,
+        }
+    }
+
+    /// One `shutdown` request: the checkpoint (if any), then the ack.
+    fn guest_shutdown(&mut self) -> Vec<u8> {
+        let requested = (self.clock)();
+        let (out, checkpoint) = match self.memory.as_mut() {
+            None => (Vec::new(), CHECKPOINT_NOT_NEEDED.to_string()),
+            Some(_) if !(self.alive)() => (Vec::new(), CHECKPOINT_NO_VM.to_string()),
+            Some(m) => m.guest_shutdown(),
+        };
+        self.guest.ack_shutdown();
+        if self.shutdown.is_none() {
+            self.shutdown = Some(ShutdownRecord {
+                requested,
+                checkpoint,
+            });
+        }
+        out
+    }
+}
+
+impl ConsoleHooks for GuestHooks<'_, '_> {
+    fn interval(&self) -> Option<Duration> {
+        self.memory.as_ref().and_then(ConsoleHooks::interval)
+    }
+
+    fn on_login(&mut self) -> Vec<u8> {
+        self.memory
+            .as_mut()
+            .map(ConsoleHooks::on_login)
+            .unwrap_or_default()
+    }
+
+    fn on_tick(&mut self, now: Instant) -> Vec<u8> {
+        self.memory
+            .as_mut()
+            .map(|m| m.on_tick(now))
+            .unwrap_or_default()
+    }
+
+    fn on_shutdown_command(&mut self) -> Vec<u8> {
+        self.memory
+            .as_mut()
+            .map(ConsoleHooks::on_shutdown_command)
+            .unwrap_or_default()
+    }
+
+    fn on_enter(&mut self) -> Vec<u8> {
+        self.memory
+            .as_mut()
+            .map(ConsoleHooks::on_enter)
+            .unwrap_or_default()
+    }
+
+    fn on_poll(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for e in self.guest.take_events() {
+            if e == "shutdown" {
+                out.extend(self.guest_shutdown());
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::runner::console::ConsoleHooks;
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    /// A handle on one end of a socket pair, its hello sent, and a reader
+    /// on the other end standing in for the helper.
+    fn pair() -> (GuestHandle, BufReader<UnixStream>) {
+        let (host, guest) = UnixStream::pair().unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let h = GuestHandle::default();
+        h.install(1, Some(host));
+        h.state().hello_sent = true;
+        (h, BufReader::new(guest))
+    }
+
+    fn read_line(r: &mut BufReader<UnixStream>) -> String {
+        let mut l = String::new();
+        r.read_line(&mut l).unwrap();
+        l.trim_end().to_string()
+    }
+
+    #[test]
+    fn on_poll_acks_shutdown_without_memory_check() {
+        let (h, mut peer) = pair();
+        let mut hooks = GuestHooks::new(None, h.clone(), Box::new(|| true));
+        assert_eq!(hooks.interval(), None);
+        assert!(hooks.on_login().is_empty());
+        // Nothing pending: nothing sent.
+        assert!(hooks.on_poll().is_empty());
+        h.state().push_event("synced");
+        h.state().push_event("shutdown");
+        assert!(hooks.on_poll().is_empty());
+        assert_eq!(read_line(&mut peer), r#"{"c":"ack","what":"shutdown"}"#);
+        assert!(h.take_events().is_empty(), "drained");
+        let out = hooks.finish();
+        assert!(!out.memory.shutdown_checked);
+        let sd = out.shutdown.unwrap();
+        assert_eq!(sd.checkpoint, "not needed");
+        assert!(sd.requested > 0);
+    }
+
+    #[test]
+    fn sync_request_is_acked() {
+        let (h, mut peer) = pair();
+        // A `synced` left over from before means nothing now.
+        h.state().push_event("synced");
+        let h2 = h.clone();
+        let t = std::thread::spawn(move || {
+            let l = read_line(&mut peer);
+            std::thread::sleep(Duration::from_millis(50));
+            h2.state().push_event("synced");
+            l
+        });
+        assert_eq!(h.sync_at_detach(Duration::from_secs(5)), SyncOutcome::Done);
+        assert_eq!(t.join().unwrap(), r#"{"c":"sync"}"#);
+        assert_eq!(SyncOutcome::Done.as_str(), "done");
+    }
+
+    #[test]
+    fn sync_times_out_and_ignores_a_stale_synced() {
+        let (h, mut peer) = pair();
+        h.state().push_event("synced");
+        let r = h.sync_at_detach(Duration::from_millis(200));
+        assert_eq!(r, SyncOutcome::TimedOut);
+        assert_eq!(r.as_str(), "timed out");
+        assert_eq!(read_line(&mut peer), r#"{"c":"sync"}"#);
+    }
+
+    #[test]
+    fn sync_without_a_helper_is_not_connected() {
+        let h = GuestHandle::default();
+        let r = h.sync_at_detach(Duration::from_secs(5));
+        assert_eq!(r, SyncOutcome::NotConnected);
+        assert_eq!(r.as_str(), "not connected");
+    }
+
+    #[test]
+    fn shutdown_during_the_detach_sync_is_acked_and_reported() {
+        let (h, mut peer) = pair();
+        h.state().push_event("shutdown");
+        let h2 = h.clone();
+        let t = std::thread::spawn(move || {
+            let a = read_line(&mut peer);
+            let b = read_line(&mut peer);
+            h2.state().push_event("synced");
+            (a, b)
+        });
+        assert_eq!(h.sync_at_detach(Duration::from_secs(5)), SyncOutcome::Done);
+        let (a, b) = t.join().unwrap();
+        assert_eq!(a, r#"{"c":"ack","what":"shutdown"}"#);
+        assert_eq!(b, r#"{"c":"sync"}"#);
+        assert!(h.take_shutdown_seen());
+        assert!(!h.take_shutdown_seen());
     }
 }

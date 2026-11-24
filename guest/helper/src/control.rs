@@ -110,6 +110,11 @@ fn handle(outbox: &Arc<Outbox>, conn: UnixStream) -> io::Result<()> {
 fn do_flush(outbox: &Arc<Outbox>) {
     let start = Instant::now();
     if outbox.connected() {
+        // Only an ack to this request counts, not one left over from an
+        // earlier flush in this boot. An earlier ack still in flight (in
+        // the socket or the inbox, applied after this) can still answer
+        // it: telling them apart needs request ids in the protocol.
+        outbox.forget_ack("shutdown");
         outbox.send_raw(ctl("shutdown"));
         outbox.wait_ack("shutdown", SHUTDOWN_ACK_TIMEOUT);
     }
@@ -275,5 +280,50 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&path);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn second_flush_waits_for_a_fresh_ack() {
+        // A real Outbox and sender over a socketpair; this thread is the host.
+        let outbox = Outbox::new();
+        let (tx, rx) = mpsc::channel::<UnixStream>();
+        let ob = Arc::clone(&outbox);
+        thread::spawn(move || {
+            sender::run(ob, None, move || {
+                rx.recv()
+                    .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))
+            })
+        });
+        let (guest, host) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(T)).unwrap();
+        tx.send(guest).unwrap();
+        let mut hw = host.try_clone().unwrap();
+        let mut hr = BufReader::new(host);
+        let _hello = read_json(&mut hr);
+        hw.write_all(b"{\"c\":\"hello\",\"seen\":{}}\n").unwrap();
+        while !outbox.connected() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // An ack left over from an earlier flush (the host acked twice),
+        // then a marker that proves it was applied.
+        hw.write_all(b"{\"c\":\"ack\",\"what\":\"shutdown\"}\n")
+            .unwrap();
+        hw.write_all(b"{\"c\":\"ack\",\"what\":\"m\"}\n").unwrap();
+        assert!(outbox.wait_ack("m", T));
+
+        let (dtx, drx) = mpsc::channel();
+        let ob = Arc::clone(&outbox);
+        thread::spawn(move || {
+            do_flush(&ob);
+            dtx.send(()).unwrap();
+        });
+        assert_eq!(read_json(&mut hr)["event"], "shutdown");
+        assert!(
+            drx.recv_timeout(Duration::from_millis(400)).is_err(),
+            "flush returned on the stale ack"
+        );
+        hw.write_all(b"{\"c\":\"ack\",\"what\":\"shutdown\"}\n")
+            .unwrap();
+        drx.recv_timeout(T).expect("flush never finished");
     }
 }

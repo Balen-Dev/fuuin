@@ -1056,7 +1056,7 @@ fn boot_and_attach(
     };
     // The login, interval and shutdown checkpoints run from the console
     // bridge; the hooks hold the checkpointer until the bridge returns.
-    let mut hooks = match (memory.as_mut(), evidence) {
+    let memory_hooks = match (memory.as_mut(), evidence) {
         (Some(cp), Some(ev)) => Some(evidence::memory::checkpoint::MemoryHooks::new(
             cp,
             ev,
@@ -1064,6 +1064,19 @@ fn boot_and_attach(
             crate::ui::look(),
         )),
         _ => None,
+    };
+    // The guest helper's requests (its shutdown checkpoint) are answered
+    // from the bridge too, so the hooks run whenever either is on.
+    let guest_handle = guest.as_ref().map(evidence::guest::GuestChannel::handle);
+    let fc_pid = fc.child_mut().id();
+    let mut hooks = if memory_hooks.is_some() || guest_handle.is_some() {
+        Some(evidence::guest::hooks::GuestHooks::new(
+            memory_hooks,
+            guest_handle.clone().unwrap_or_default(),
+            Box::new(move || pid_alive(fc_pid)),
+        ))
+    } else {
+        None
     };
 
     // A transcript that cannot be opened is noted, not fatal: the rest of
@@ -1111,23 +1124,11 @@ fn boot_and_attach(
             hooks.as_mut().map(|h| h as &mut dyn console::ConsoleHooks),
         ),
     };
-    let hooked = hooks.map(|h| h.finish()).unwrap_or_default();
-    // What the guest helper reported, written as `guest.json`; with no
-    // channel, why. Its notes go into `meta.json`; failing to write it is
-    // only a note.
-    let guest_summary = match guest {
-        Some(ch) => Some(ch.finish()),
-        None => guest_absent.map(evidence::guest::GuestSummary::absent),
-    };
-    if let (Some(ev), Some(sum)) = (evidence, &guest_summary) {
-        notes.extend(sum.notes().iter().map(|n| one_line_note(n)));
-        if let Err(e) = sum.write(ev) {
-            let n = format!("could not write guest.json: {e}");
-            note(&n);
-            notes.push(n);
-        }
-    }
-    notes.extend(hooked.notes);
+    // When the console ended: how long the guest had been silent then.
+    let detached_at = crate::clock::now_secs();
+    let hooked = hooks
+        .map(evidence::guest::hooks::GuestHooks::finish)
+        .unwrap_or_default();
     // Lines whose echo came without a trailing newline (a `poweroff` the
     // guest acted on at once) are settled now, before the last command is
     // read.
@@ -1144,6 +1145,47 @@ fn boot_and_attach(
     let last_command = transcript.as_ref().and_then(|t| t.last_command());
     // Firecracker's own status if it exited by itself (before `stop`).
     let fc_status = fc.try_wait().ok().flatten();
+    // Before the final checkpoint: the helper syncs the guest disk and
+    // sends what it still holds; once it answers, every line it sent
+    // before is written. A guest that is gone, or a helper that never
+    // connected, is not asked.
+    let synced = guest_handle.as_ref().map(|h| {
+        if fc_status.is_some() || !h.connected() {
+            return evidence::guest::hooks::SyncOutcome::NotConnected;
+        }
+        let spinner = Phase::start("Syncing guest disk");
+        let r = h.sync_at_detach(evidence::guest::hooks::SYNC_TIMEOUT);
+        drop(spinner);
+        if r == evidence::guest::hooks::SyncOutcome::TimedOut {
+            note(format!(
+                "guest sync at detach timed out after {} s",
+                evidence::guest::hooks::SYNC_TIMEOUT.as_secs()
+            ));
+        }
+        r
+    });
+    // The guest runs no more after this: the final checkpoint pauses it.
+    // The helper's silence and death are judged up to here.
+    let observed_until = crate::clock::now_secs();
+    // The guest may have powered off during the sync (a shutdown acked
+    // there releases init): look again before choosing the final check.
+    let fc_status = fc_status.or_else(|| fc.try_wait().ok().flatten());
+    // A shutdown request first seen during the sync was acked there; the
+    // detach checkpoint below stands in for its own.
+    let shutdown = hooked.shutdown.or_else(|| {
+        guest_handle
+            .as_ref()
+            .filter(|h| h.take_shutdown_seen())
+            .map(|_| evidence::guest::hooks::ShutdownRecord {
+                requested: crate::clock::now_secs(),
+                checkpoint: if memory.is_some() {
+                    evidence::guest::hooks::CHECKPOINT_AT_DETACH
+                } else {
+                    evidence::guest::hooks::CHECKPOINT_NOT_NEEDED
+                }
+                .to_string(),
+            })
+    });
     // The final memory checkpoint, on the paused guest, while Firecracker
     // is alive; its line is shown after `Stopping MicroVM`.
     // After a `shutdown` checkpoint the final check is done; a guest that
@@ -1158,7 +1200,7 @@ fn boot_and_attach(
             drop(spinner);
             report_resume_failure(cp, notes);
             Some(evidence::memory::checkpoint::rail_line(&e, look))
-        } else if hooked.shutdown_checked {
+        } else if hooked.memory.shutdown_checked {
             None
         } else {
             Some(evidence::memory::checkpoint::skipped_line(
@@ -1171,6 +1213,38 @@ fn boot_and_attach(
         write_memory_json(cp, ev, notes);
     }
     drop(memory);
+    // What the guest helper reported, written as `guest.json`; with no
+    // channel, why. The channel stops only now, so lines sent during the
+    // sync are written. Its notes go into `meta.json`; failing to write it
+    // is only a note.
+    let guest_summary = match guest {
+        Some(ch) => {
+            let mut sum = ch.finish();
+            sum.observed_until(observed_until);
+            sum.shutdown = shutdown;
+            sum.sync_at_detach = synced;
+            // A guest that went quiet with a kernel panic on its console
+            // (`end.reason` stays `detached`; the report may weigh it).
+            if let Some(t) = sum.quiet_since(detached_at)
+                && transcript
+                    .as_ref()
+                    .is_some_and(|tr| tr.tail_contains("Kernel panic", 4096))
+            {
+                sum.note_kernel_panic(t);
+            }
+            Some(sum)
+        }
+        None => guest_absent.map(evidence::guest::GuestSummary::absent),
+    };
+    if let (Some(ev), Some(sum)) = (evidence, &guest_summary) {
+        notes.extend(sum.notes().iter().map(|n| one_line_note(n)));
+        if let Err(e) = sum.write(ev) {
+            let n = format!("could not write guest.json: {e}");
+            note(&n);
+            notes.push(n);
+        }
+    }
+    notes.extend(hooked.memory.notes);
     let stopped = step(
         "Stopping MicroVM",
         "Kill the leftover firecracker process by hand.",
@@ -1216,6 +1290,18 @@ fn boot_and_attach(
             Err(())
         }
     }
+}
+
+/// Whether process `pid` is still running (signal 0 reaches it). A zombie
+/// still counts: the bridge reaps Firecracker within one loop, and a
+/// checkpoint against a dead API socket fails and is skipped anyway.
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: kill with signal 0 sends nothing; it only checks the pid.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// An error for a note: its first line, without control or bidi

@@ -152,6 +152,13 @@ impl Outbox {
         self.lock().connected
     }
 
+    /// Forgets an `ack` carrying `what` received earlier, so the next
+    /// [`Outbox::wait_ack`] waits for one sent after this call (a host may
+    /// ack the same request twice; the spare must not answer a later one).
+    pub fn forget_ack(&self, what: &str) {
+        self.lock().acked_what.remove(what);
+    }
+
     /// Waits for a host `ack` carrying `what`; consumes it.
     pub fn wait_ack(&self, what: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;

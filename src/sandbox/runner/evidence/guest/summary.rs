@@ -2,6 +2,7 @@
 //! turned into notes for `meta.json`. Plain data: counts and state only.
 
 use super::GUEST_JSON_FILE;
+use super::hooks::{SYNC_TIMEOUT, ShutdownRecord, SyncOutcome};
 use super::writer::{Caps, Counts, Gap};
 use crate::clock::rfc3339_utc;
 use crate::sandbox::runner::evidence::Evidence;
@@ -28,6 +29,9 @@ pub const MAX_DEGRADED_LEN: usize = 256;
 /// A helper whose connection closed more than this long before the end,
 /// with no reconnect, died (a shutdown closes it only just before).
 pub const DEATH_GRACE_S: i64 = 15;
+
+/// A guest whose last heartbeat is older than this at detach went quiet.
+pub const QUIET_S: i64 = 15;
 
 /// Most mismatched symbols listed in `guest.json.kallsyms.examples`.
 pub const MAX_KSYM_EXAMPLES: usize = 20;
@@ -253,6 +257,10 @@ pub struct GuestSummary {
     /// Signs of tampering with the channel, oldest first (at most
     /// [`MAX_TAMPER`]); never carries guest-sent text.
     pub tamper: Vec<String>,
+    /// The helper's shutdown request and its checkpoint; set by the runner.
+    pub shutdown: Option<ShutdownRecord>,
+    /// How the sync at detach went; set by the runner.
+    pub sync_at_detach: Option<SyncOutcome>,
 }
 
 impl GuestSummary {
@@ -296,6 +304,30 @@ impl GuestSummary {
             && self.ctl.gap.get("ksym").copied().unwrap_or(0) == 0
     }
 
+    /// Ends observation of a running guest at `t` (unix seconds) when that
+    /// is before [`GuestSummary::finished`]: the channel finishes only after
+    /// the detach sync and the final checkpoint, which keeps the guest
+    /// paused, so `silent_s` and the death note are measured from here.
+    pub fn observed_until(&mut self, t: i64) {
+        self.finished = Some(self.finished.map_or(t, |f| f.min(t)));
+    }
+
+    /// The last heartbeat's time, if it is more than [`QUIET_S`] older
+    /// than `detached` (unix seconds): the guest may have frozen.
+    pub fn quiet_since(&self, detached: i64) -> Option<i64> {
+        let hb = self.last_heartbeat?;
+        (detached - hb.at > QUIET_S).then_some(hb.at)
+    }
+
+    /// The note for a guest that went quiet (see
+    /// [`GuestSummary::quiet_since`]) with a kernel panic on its console.
+    pub fn note_kernel_panic(&mut self, quiet_since: i64) {
+        self.note(format!(
+            "the guest stopped responding at {}; the console shows a kernel panic",
+            rfc3339_utc(quiet_since)
+        ));
+    }
+
     fn never_connected(&self) -> bool {
         self.connections.is_empty() && self.reconnects == 0
     }
@@ -308,8 +340,7 @@ impl GuestSummary {
         self.last_close
     }
 
-    /// `guest.json`, as a JSON value. Fields filled by later slices
-    /// (`shutdown`, `sync_at_detach`) are empty.
+    /// `guest.json`, as a JSON value.
     pub fn to_json(&self) -> serde_json::Value {
         let helper = (self.helper.is_some()
             || self.connections.iter().any(|c| c.version.is_some()))
@@ -349,8 +380,11 @@ impl GuestSummary {
             "unavailable": self.ctl.unavailable,
             "degraded": self.ctl.degraded,
             "kallsyms": self.kallsyms,
-            "shutdown": null,
-            "sync_at_detach": null,
+            "shutdown": self.shutdown.as_ref().map(|s| json!({
+                "requested": rfc3339_utc(s.requested),
+                "checkpoint": s.checkpoint,
+            })),
+            "sync_at_detach": self.sync_at_detach.map(SyncOutcome::as_str),
             "absent": absent,
         })
     }
@@ -422,6 +456,12 @@ impl GuestSummary {
                 )),
                 KallsymsStatus::Incomplete => add("guest kallsyms: incomplete".into()),
             }
+        }
+        if self.sync_at_detach == Some(SyncOutcome::TimedOut) {
+            add(format!(
+                "guest sync at detach timed out after {} s",
+                SYNC_TIMEOUT.as_secs()
+            ));
         }
         for n in &self.notes {
             add(n.clone());
@@ -877,6 +917,57 @@ ffff800009000000 D some_data\n";
         s.judge_kallsyms("", &kmap());
         assert_eq!(s.to_json()["kallsyms"]["status"], "missing");
         assert_eq!(s.notes(), ["the guest helper never connected"]);
+    }
+
+    #[test]
+    fn shutdown_sync_and_a_quiet_guest() {
+        let mut s = connected();
+        s.shutdown = Some(ShutdownRecord {
+            requested: T0 + 90,
+            checkpoint: "done".into(),
+        });
+        s.sync_at_detach = Some(SyncOutcome::TimedOut);
+        let j = s.to_json();
+        assert_eq!(
+            j["shutdown"],
+            serde_json::json!({"requested": rfc3339_utc(T0 + 90), "checkpoint": "done"})
+        );
+        assert_eq!(j["sync_at_detach"], "timed out");
+        assert!(
+            s.notes()
+                .contains(&"guest sync at detach timed out after 5 s".to_string())
+        );
+        s.sync_at_detach = Some(SyncOutcome::Done);
+        assert!(!s.notes().iter().any(|n| n.contains("sync")));
+        // Last heartbeat at T0 + 95: quiet only past 15 s.
+        assert_eq!(s.quiet_since(T0 + 110), None);
+        assert_eq!(s.quiet_since(T0 + 111), Some(T0 + 95));
+        s.note_kernel_panic(T0 + 95);
+        assert!(s.notes().contains(&format!(
+            "the guest stopped responding at {}; the console shows a kernel panic",
+            rfc3339_utc(T0 + 95)
+        )));
+        assert_eq!(GuestSummary::default().quiet_since(T0), None);
+    }
+
+    #[test]
+    fn silence_and_death_are_measured_from_the_detach_not_the_finish() {
+        // Detach at T0 + 97, 2 s after the last heartbeat; the helper's
+        // connection closed at T0 + 90 (a poweroff the analyst detached
+        // from). The sync and a long paused final checkpoint put the
+        // channel's own finish at T0 + 120.
+        let mut s = connected();
+        s.ended_connected = false;
+        s.last_close = Some(T0 + 90);
+        s.finished = Some(T0 + 120);
+        assert_eq!(s.to_json()["silent_s"], 25);
+        assert!(s.notes().iter().any(|n| n.contains("did not come back")));
+        s.observed_until(T0 + 97);
+        assert_eq!(s.to_json()["silent_s"], 2);
+        assert!(!s.notes().iter().any(|n| n.contains("did not come back")));
+        // Never moved later.
+        s.observed_until(T0 + 200);
+        assert_eq!(s.finished, Some(T0 + 97));
     }
 
     #[test]

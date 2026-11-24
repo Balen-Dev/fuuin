@@ -408,7 +408,9 @@ impl<'a> Checkpointer<'a> {
         self.record(e)
     }
 
-    /// One checkpoint: `trigger` is `interval`, `detach` or `shutdown`;
+    /// One checkpoint: `trigger` is `interval`, `detach`, `shutdown` (a
+    /// typed shutdown command) or `guest_shutdown` (the guest helper's
+    /// request from init's shutdown path);
     /// `resume: false` leaves the guest paused (detach).
     pub fn checkpoint(&mut self, trigger: &str, now: i64, resume: bool) -> Entry {
         if self.baseline.is_none() {
@@ -769,6 +771,42 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
     }
 }
 
+impl MemoryHooks<'_, '_> {
+    /// A checkpoint just before the guest goes down (`trigger` is
+    /// `shutdown` or `guest_shutdown`): `final_check` is `done` unless it
+    /// was skipped, provisionally (see `revoke_shutdown_check`). Returns
+    /// the rail text and the entry.
+    fn shutdown_checkpoint(&mut self, trigger: &str) -> (Vec<u8>, Entry) {
+        let e = self.cp.checkpoint(trigger, (self.clock)(), true);
+        match &e.skipped {
+            None => self.cp.set_final_check(FINAL_DONE),
+            Some(r) => self.cp.set_final_check(&format!("missed: {r}")),
+        }
+        self.shutdown_checked = true;
+        (self.after(&e, true), e)
+    }
+
+    /// The guest helper's shutdown request (init's shutdown path): a
+    /// `guest_shutdown` checkpoint, as for a typed shutdown, unless a
+    /// shutdown checkpoint already covers it (one was analysed and no Enter
+    /// or tick came since). Returns the rail text and, for
+    /// `guest.json.shutdown.checkpoint`, `done` or `skipped: <why>`.
+    pub fn guest_shutdown(&mut self) -> (Vec<u8>, String) {
+        if self.shutdown_checked && self.cp.log().final_check == FINAL_DONE {
+            return (
+                Vec::new(),
+                crate::sandbox::runner::evidence::guest::hooks::CHECKPOINT_ALREADY_TAKEN.into(),
+            );
+        }
+        let (out, e) = self.shutdown_checkpoint("guest_shutdown");
+        let result = match e.skipped {
+            None => "done".to_string(),
+            Some(r) => format!("skipped: {r}"),
+        };
+        (out, result)
+    }
+}
+
 /// What to do after a failed resume, under its red message.
 pub const RESUME_HINT: &str = "The memory check goes on; the evidence so far is kept.";
 
@@ -804,13 +842,7 @@ impl crate::sandbox::runner::console::ConsoleHooks for MemoryHooks<'_, '_> {
     }
 
     fn on_shutdown_command(&mut self) -> Vec<u8> {
-        let e = self.cp.checkpoint("shutdown", (self.clock)(), true);
-        match &e.skipped {
-            None => self.cp.set_final_check(FINAL_DONE),
-            Some(r) => self.cp.set_final_check(&format!("missed: {r}")),
-        }
-        self.shutdown_checked = true;
-        self.after(&e, true)
+        self.shutdown_checkpoint("shutdown").0
     }
 }
 
@@ -1457,6 +1489,169 @@ ffff800008011000 T bar\n";
         let e = c.final_checkpoint(10);
         assert_eq!(e.skipped, None);
         assert_eq!(c.log().final_check, FINAL_DONE);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    /// A guest handle on one end of a socket pair, its hello sent, and a
+    /// reader on the other end standing in for the helper.
+    fn guest_pair() -> (
+        crate::sandbox::runner::evidence::guest::GuestHandle,
+        std::io::BufReader<std::os::unix::net::UnixStream>,
+    ) {
+        let (host, guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let h = crate::sandbox::runner::evidence::guest::GuestHandle::default();
+        h.install(1, Some(host));
+        h.state().hello_sent = true;
+        (h, std::io::BufReader::new(guest))
+    }
+
+    fn read_line(r: &mut std::io::BufReader<std::os::unix::net::UnixStream>) -> String {
+        use std::io::BufRead;
+        let mut l = String::new();
+        r.read_line(&mut l).unwrap();
+        l
+    }
+
+    #[test]
+    fn guest_shutdown_trigger_sets_final_done() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let mut m = MemoryHooks::new(&mut c, &ev, Some(Duration::from_secs(60)), Look::Plain);
+            m.clock = || 1_700_000_000;
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            assert_eq!(read_json(&ev)["final_check"], FINAL_MISSED);
+            handle.state().push_event("shutdown");
+            let out = String::from_utf8(h.on_poll()).unwrap();
+            assert!(out.starts_with("[ok] Memory check"), "{out:?}");
+            assert!(out.ends_with("\r\n"), "{out:?}");
+            assert_eq!(
+                read_line(&mut peer).trim(),
+                r#"{"c":"ack","what":"shutdown"}"#
+            );
+            assert_eq!(read_json(&ev)["final_check"], FINAL_DONE);
+            // A second request with nothing in between: no second pause.
+            assert!(!api.calls().is_empty(), "the first one paused the guest");
+            handle.state().push_event("shutdown");
+            assert!(h.on_poll().is_empty());
+            assert!(api.calls().is_empty(), "no second checkpoint");
+            assert_eq!(
+                read_line(&mut peer).trim(),
+                r#"{"c":"ack","what":"shutdown"}"#
+            );
+            let out = h.finish();
+            assert!(out.memory.shutdown_checked);
+            let sd = out.shutdown.unwrap();
+            assert_eq!(sd.checkpoint, "done");
+        }
+        assert_eq!(c.log().final_check, FINAL_DONE);
+        assert_eq!(c.log().checkpoints[1].trigger, "guest_shutdown");
+        assert_eq!(c.log().checkpoints.len(), 2);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn guest_shutdown_after_a_typed_shutdown_is_skipped() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            h.on_shutdown_command();
+            handle.state().push_event("shutdown");
+            assert!(h.on_poll().is_empty());
+            assert!(read_line(&mut peer).contains("shutdown"));
+            let sd = h.finish().shutdown.unwrap();
+            assert_eq!(sd.checkpoint, "skipped: shutdown checkpoint already taken");
+        }
+        assert_eq!(c.log().checkpoints.len(), 2);
+        assert_eq!(c.log().final_check, FINAL_DONE);
+        // An Enter in between: the guest shutdown runs its own.
+        let mut c = cp(&api, 64 * MIB);
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            h.on_shutdown_command();
+            h.on_enter();
+            handle.state().push_event("shutdown");
+            assert!(!h.on_poll().is_empty());
+            read_line(&mut peer);
+            assert_eq!(h.finish().shutdown.unwrap().checkpoint, "done");
+        }
+        assert_eq!(c.log().checkpoints.len(), 3);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn guest_shutdown_before_login_is_skipped_and_acked() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            handle.state().push_event("shutdown");
+            let out = String::from_utf8(h.on_poll()).unwrap();
+            assert!(out.contains("Memory check skipped"), "{out:?}");
+            assert_eq!(
+                read_line(&mut peer).trim(),
+                r#"{"c":"ack","what":"shutdown"}"#
+            );
+            let sd = h.finish().shutdown.unwrap();
+            assert!(
+                sd.checkpoint.starts_with("skipped: no login baseline"),
+                "{}",
+                sd.checkpoint
+            );
+        }
+        let e = &c.log().checkpoints[0];
+        assert_eq!(e.trigger, "guest_shutdown");
+        assert!(e.skipped.is_some());
+        assert!(c.log().final_check.starts_with("missed: "));
+        assert!(api.calls().is_empty(), "the guest is never paused");
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn guest_shutdown_with_firecracker_gone_acks_without_a_checkpoint() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| false));
+            h.on_login();
+            handle.state().push_event("shutdown");
+            assert!(h.on_poll().is_empty());
+            assert!(read_line(&mut peer).contains("shutdown"));
+            let sd = h.finish().shutdown.unwrap();
+            assert_eq!(sd.checkpoint, "skipped: Firecracker is not running");
+        }
+        assert_eq!(c.log().checkpoints.len(), 1, "login only");
         drop(ev);
         let _ = std::fs::remove_dir_all(&api.dir);
     }
