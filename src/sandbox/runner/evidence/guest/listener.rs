@@ -463,8 +463,12 @@ impl Reader {
         };
         self.close("");
         let now = now_secs();
+        let after_checkpoint = std::mem::take(&mut self.handle.state().checkpoint_since);
         if !self.sum.connections.is_empty() || self.sum.reconnects > 0 {
             self.sum.reconnects += 1;
+            if after_checkpoint {
+                self.sum.reconnects_after_checkpoint += 1;
+            }
         }
         let slot = if self.sum.connections.len() < MAX_CONNECTIONS {
             self.sum.connections.push(Connection {
@@ -634,11 +638,17 @@ impl Reader {
         if self.sum.boots.len() < MAX_BOOTS && !self.sum.boots.contains(&boot) {
             self.sum.boots.push(boot.clone());
         }
-        self.sum.boot = Some(boot);
+        self.sum.boot = Some(boot.clone());
         let seen = self.writer.last_n();
         let reply = serde_json::json!({ "c": "hello", "seen": seen }).to_string();
         let generation = c.generation;
-        self.handle.state().seen = seen;
+        {
+            let mut st = self.handle.state();
+            st.seen = seen;
+            if st.generation == generation {
+                st.boot = Some(boot);
+            }
+        }
         // Written first, marked after: nothing else goes out before it.
         let sent = self.handle.send_on(generation, &reply);
         if sent {
@@ -648,6 +658,9 @@ impl Reader {
             }
         }
         if sent {
+            // A `shutdown` ack this boot's helper missed (a checkpoint
+            // reset the channel), now that it is back and authenticated.
+            self.handle.send_pending_ack();
             if let Some(c) = self.conn.as_mut() {
                 c.acked = seen;
                 c.last_ack = Instant::now();
@@ -668,7 +681,11 @@ impl Reader {
         match c.event.as_str() {
             "shutdown" => {
                 ctl.shutdown += 1;
-                self.handle.state().push_event("shutdown");
+                // A new request: an ack held for an earlier one must not
+                // answer it before the host has.
+                let mut st = self.handle.state();
+                st.pending_ack = None;
+                st.push_event("shutdown");
             }
             "synced" => {
                 ctl.synced += 1;
@@ -1333,5 +1350,197 @@ mod tests {
         let sum = ch.finish();
         assert_eq!(sum.rejected, 1);
         assert_eq!(sum.connections.len(), 1);
+    }
+
+    const ACK: &str = r#"{"c":"ack","what":"shutdown"}"#;
+    /// The boot in [`hello_line`].
+    const BOOT: &str = "2026-11-23T10:00:00Z";
+
+    /// Waits until the host has adopted connection `generation` and sent
+    /// its hello.
+    fn wait_hello(ch: &GuestChannel, generation: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let h = ch.handle();
+        loop {
+            let st = h.state();
+            if st.generation == generation && st.hello_sent {
+                return;
+            }
+            drop(st);
+            assert!(std::time::Instant::now() < deadline, "no hello");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// No line arrives on `g` within 200 ms.
+    fn quiet(g: &mut Guest) {
+        g.r.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut l = String::new();
+        assert!(g.r.read_line(&mut l).is_err(), "unexpected line: {l:?}");
+        g.r.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+    }
+
+    /// The line after the host hello on a new connection.
+    fn line_after_hello(g: &mut Guest) -> String {
+        assert_eq!(g.hello()["c"], "hello");
+        let mut l = String::new();
+        g.r.read_line(&mut l).unwrap();
+        l.trim_end().to_string()
+    }
+
+    /// A `shutdown` ack held after a snapshot (the channel was reset) is
+    /// sent right after the host hello to each later connection of the boot
+    /// that asked, once per connection.
+    #[test]
+    fn held_shutdown_ack_goes_to_each_later_connection_of_the_boot_once() {
+        let t = tmp("ackheld");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let h = ch.handle();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        wait_hello(&ch, 1);
+        // Written to the current (reset) connection, and held.
+        assert!(h.ack_shutdown_or_hold(Some(BOOT.into()), true));
+        assert_eq!(a.read_json()["what"], "shutdown");
+        assert!(h.state().pending_ack.is_some());
+        let mut b = Guest::connect(&sock(&t));
+        assert_eq!(line_after_hello(&mut b), ACK);
+        quiet(&mut b);
+        let mut c = Guest::connect(&sock(&t));
+        assert_eq!(line_after_hello(&mut c), ACK);
+        quiet(&mut c);
+        ch.finish();
+    }
+
+    /// A held ack is dropped, not sent, when a different boot connects.
+    #[test]
+    fn held_shutdown_ack_is_dropped_for_another_boot() {
+        let t = tmp("ackboot");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let h = ch.handle();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        wait_hello(&ch, 1);
+        h.ack_shutdown_or_hold(Some(BOOT.into()), true);
+        let mut b = Guest::connect(&sock(&t));
+        let mut hello: serde_json::Value = serde_json::from_str(&hello_line(Some(KEY))).unwrap();
+        hello["boot"] = "2026-11-23T11:00:00Z".into();
+        b.say(&hello.to_string());
+        assert_eq!(b.read_json()["c"], "hello");
+        wait_hello(&ch, 2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while h.state().pending_ack.is_some() {
+            assert!(std::time::Instant::now() < deadline, "ack still held");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        quiet(&mut b);
+        ch.finish();
+    }
+
+    /// A new shutdown request drops an ack held for an earlier one, so a
+    /// later connection does not get it before the host answers.
+    #[test]
+    fn new_shutdown_request_drops_the_held_ack() {
+        let t = tmp("acknew");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let h = ch.handle();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        wait_hello(&ch, 1);
+        h.ack_shutdown_or_hold(Some(BOOT.into()), true);
+        assert_eq!(a.read_json()["what"], "shutdown");
+        assert!(h.state().pending_ack.is_some());
+        a.say(r#"{"s":"ctl","event":"shutdown","at":"T"}"#);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while h.state().pending_ack.is_some() {
+            assert!(std::time::Instant::now() < deadline, "ack still held");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut b = Guest::connect(&sock(&t));
+        b.hello();
+        quiet(&mut b);
+        ch.finish();
+    }
+
+    /// The ack is tagged with the boot that asked, not the latest one: a
+    /// request from an earlier boot is not held for a later one.
+    #[test]
+    fn held_shutdown_ack_keeps_the_boot_that_asked() {
+        let t = tmp("ackasked");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let h = ch.handle();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        wait_hello(&ch, 1);
+        h.ack_shutdown_or_hold(Some("2026-11-23T09:00:00Z".into()), true);
+        // The current connection (boot BOOT) did not ask: dropped at once.
+        assert!(h.state().pending_ack.is_none());
+        assert_eq!(a.read_json()["what"], "shutdown");
+        let mut b = Guest::connect(&sock(&t));
+        b.hello();
+        quiet(&mut b);
+        ch.finish();
+    }
+
+    /// The helper came back before the checkpoint returned: the ack goes
+    /// to its new connection at once, and only once.
+    #[test]
+    fn shutdown_ack_after_a_quick_reconnect_goes_to_the_new_connection() {
+        let t = tmp("ackquick");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let h = ch.handle();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        wait_hello(&ch, 1);
+        let mut b = Guest::connect(&sock(&t));
+        b.hello();
+        wait_hello(&ch, 2);
+        assert!(h.ack_shutdown_or_hold(Some(BOOT.into()), true));
+        assert_eq!(b.read_json()["what"], "shutdown");
+        quiet(&mut b);
+        ch.finish();
+    }
+
+    /// Without a snapshot, a written ack is not held.
+    #[test]
+    fn shutdown_ack_without_a_reset_is_not_held() {
+        let t = tmp("acknoreset");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let h = ch.handle();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        wait_hello(&ch, 1);
+        assert!(h.ack_shutdown_or_hold(Some(BOOT.into()), false));
+        assert_eq!(a.read_json()["what"], "shutdown");
+        assert!(h.state().pending_ack.is_none());
+        ch.finish();
+    }
+
+    /// Reconnects after a noted snapshot are counted apart; others not.
+    #[test]
+    fn reconnects_after_a_snapshot_are_counted() {
+        let t = tmp("ckreconn");
+        let ch = GuestChannel::start(t.ev.as_ref().unwrap(), &sock(&t), None, Some(KEY)).unwrap();
+        let h = ch.handle();
+        // A snapshot before the first connection is not a reconnect.
+        h.note_snapshot();
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        wait_hello(&ch, 1);
+        let mut b = Guest::connect(&sock(&t));
+        b.hello();
+        wait_hello(&ch, 2);
+        h.note_snapshot();
+        let mut c = Guest::connect(&sock(&t));
+        c.hello();
+        wait_hello(&ch, 3);
+        let sum = ch.finish();
+        assert_eq!(sum.reconnects, 2);
+        assert_eq!(sum.reconnects_after_checkpoint, 1);
+        assert_eq!(sum.to_json()["reconnects_after_checkpoint"], 1);
     }
 }

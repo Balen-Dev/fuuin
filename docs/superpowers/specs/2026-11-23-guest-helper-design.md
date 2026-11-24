@@ -345,7 +345,8 @@ Rootfs changes for `guest-v2` (`guest/`):
   {
     "helper": {"version": "0.1.0", "protocol": 1, "boot": "…"},
     "connected": "2026-11-23T10:00:14Z", "disconnected": "…" | null,
-    "reconnects": 2, "last_heartbeat": "…", "silent_s": 0.4,
+    "reconnects": 2, "reconnects_after_checkpoint": 2,
+    "last_heartbeat": "…", "silent_s": 0.4,
     "lines": {"processes": 212, "file_events": 1480, "syscalls": 9021},
     "dropped": {"syscalls": 0}, "capped": [], "bad_lines": 0,
     "gaps": [{"stream": "syscalls", "from": 9001, "to": 9020}],
@@ -357,6 +358,11 @@ Rootfs changes for `guest-v2` (`guest/`):
     "absent": null | "the helper never connected"
   }
   ```
+
+  `reconnects_after_checkpoint` counts the reconnects that followed a
+  memory snapshot (which resets vsock) with no other reconnect in between;
+  a checkpoint skipped before the pause does not count. The rest of
+  `reconnects` did not follow a snapshot.
 
 - **`meta.json`.** The five files are listed with `"source":
   "guest-reported"`; `syscalls.jsonl` carries `"accuracy": "sample process

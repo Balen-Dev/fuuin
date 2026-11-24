@@ -46,7 +46,7 @@ Each sandbox run leaves one folder with these files:
 | `processes.jsonl` | JSON Lines | Guest-reported: every process start and exit in the guest, and uid changes, as the guest helper saw them. See [Guest-reported evidence](#guest-reported-evidence). |
 | `file_events.jsonl` | JSON Lines | Guest-reported: every file created, written, renamed, deleted or changed in attributes in the guest, with the process that did it when the kernel says. |
 | `kallsyms.txt` | text | Guest-reported: the guest's `/proc/kallsyms` as the helper read it at boot, as root, byte for byte as received (capped at 8 MiB). `guest.json` (`kallsyms`) says how it compares with the kernel map built into `fuuin`. |
-| `guest.json` | JSON | Guest-reported: the host's summary of the guest helper's channel: when it connected, line counts, drops and caps, connections that failed to authenticate, signs of tampering, and `absent` with the reason when the helper never ran. |
+| `guest.json` | JSON | Guest-reported: the host's summary of the guest helper's channel: when it connected, line counts, drops and caps, connections that failed to authenticate, signs of tampering, and `absent` with the reason when the helper never ran, how `kallsyms.txt` compares with the built-in kernel map (`kallsyms`), the guest's shutdown request (`shutdown`) and the sync at detach (`sync_at_detach`). |
 | `meta.json` | JSON | What ran (sample name, SHA-256, size), when, with which settings, how the session ended, and a list of the files with their format and source. |
 | `report.html` | HTML | Derived: the report page, written after the session from the files above. See [Report](#report). |
 | `report.json` | JSON | Derived: the verdict, the score and every sign, for scripts. |
@@ -100,7 +100,17 @@ When the helper never connected, the status is `missing` and the never-connected
 
 Each file has a size cap: when one is reached, later lines for that file are dropped, and `guest.json` (`capped`) and a `meta.json` note say so. Long string fields are also cut to 4096 bytes and long lists (`cmd`) to 256 items. These cuts are silent: nothing in the folder records that a line was shortened.
 
-When the guest shuts down from inside (`poweroff`, `reboot`, or a sample that does), init asks the helper to flush, and the helper asks the host for a last memory checkpoint first (`guest_shutdown` in `memory.json`); `guest.json` (`shutdown`) records when it asked and whether that checkpoint was `done`, `skipped: …` or `not needed` (memory check off). At detach, the host asks the helper to sync the guest disk and send what it still holds, and waits up to 5 s (`Syncing guest disk`); `guest.json` (`sync_at_detach`) says `done`, `timed out` (also a `meta.json` note) or `not connected`. If the helper's last heartbeat is more than 15 s old at detach and the end of `console.log` shows `Kernel panic`, a `meta.json` note says the guest stopped responding.
+When the guest shuts down from inside (`poweroff`, `reboot`, or a sample that does), init asks the helper to flush, and the helper asks the host for a last memory checkpoint first (`guest_shutdown` in `memory.json`); `guest.json` (`shutdown`) records when it asked (`requested`) and whether that checkpoint (`checkpoint`) was `done`, `skipped: …` or `not needed` (memory check off), and is `null` when the guest never asked:
+
+```json
+"shutdown": {"requested": "2026-11-24T10:15:02Z", "checkpoint": "done"}, "sync_at_detach": "not connected"
+```
+
+After a shutdown you typed, the host has already taken its own `shutdown` checkpoint. That checkpoint resets the guest channel (every checkpoint does; the helper reconnects), so the helper's request often never reaches the host and `shutdown` stays `null`; when it does, it is recorded as `skipped: shutdown checkpoint already taken`. A shutdown the console did not show as typed (a sample's, or a line such as `sleep 1; poweroff`) usually gets the `guest_shutdown` checkpoint, and the session still counts as an unexpected end. The helper asks only while it is connected: a shutdown that starts while it is reconnecting after a checkpoint gets no `guest_shutdown` checkpoint (`shutdown` is `null` and `final_check` is `missed`). The `guest_shutdown` checkpoint resets the channel too, so the host sends its answer again to the helper of the boot that asked, right after it reconnects, and the guest then goes down without waiting.
+
+Each memory snapshot resets the guest channel and the helper reconnects; nothing is lost, as it resends what the host has not confirmed. `guest.json` counts all reconnects in `reconnects`, and in `reconnects_after_checkpoint` those that followed a memory snapshot with no other reconnect in between (a checkpoint skipped before pausing the guest does not count). The other reconnects were not caused by the memory check and are worth a look.
+
+At detach, the host asks the helper to sync the guest disk and send what it still holds, and waits up to 5 s (`Syncing guest disk`); `guest.json` (`sync_at_detach`) says `done`, `timed out` (also a `meta.json` note) or `not connected` (the guest was already gone, as after a shutdown, or the helper never connected). If the helper's last heartbeat is more than 15 s old at detach and the end of `console.log` shows `Kernel panic`, a `meta.json` note says the guest stopped responding.
 
 ### Memory check
 

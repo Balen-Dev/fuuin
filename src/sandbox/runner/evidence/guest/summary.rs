@@ -208,6 +208,9 @@ pub struct GuestSummary {
     pub connections: Vec<Connection>,
     /// Connections after the first (all of them, past [`MAX_CONNECTIONS`]).
     pub reconnects: u64,
+    /// Reconnects that came after a memory checkpoint (whose snapshot
+    /// resets the channel) with no other reconnect in between.
+    pub reconnects_after_checkpoint: u64,
     /// The helper's version from its last v1 hello.
     pub helper: Option<String>,
     /// The guest boot time from its last v1 hello (guest clock).
@@ -362,6 +365,7 @@ impl GuestSummary {
             "connected": self.connections.first().map(|c| rfc3339_utc(c.connected)),
             "disconnected": self.last_disconnect().map(rfc3339_utc),
             "reconnects": self.reconnects,
+            "reconnects_after_checkpoint": self.reconnects_after_checkpoint,
             "last_heartbeat": self.last_heartbeat.map(|h| rfc3339_utc(h.at)),
             "silent_s": silent_s,
             "lines": {

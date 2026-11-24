@@ -171,6 +171,9 @@ pub struct Checkpointer<'a> {
     /// Trigger of the latest post-login checkpoint whose snapshot was lost
     /// after the guest was paused (see [`MemoryJson::tracking_gap`]).
     gap: Option<String>,
+    /// Called once a diff snapshot was attempted on the paused guest,
+    /// before it resumes: the snapshot resets the guest's vsock channel.
+    on_snapshot: Option<Box<dyn Fn() + 'a>>,
 }
 
 /// The loud message for a guest left paused by a checkpoint.
@@ -221,7 +224,13 @@ impl<'a> Checkpointer<'a> {
             log: MemoryJson::new(mode),
             resume_error: None,
             gap: None,
+            on_snapshot: None,
         }
+    }
+
+    /// Sets what to call after each attempted snapshot (see `on_snapshot`).
+    pub fn set_on_snapshot(&mut self, f: Box<dyn Fn() + 'a>) {
+        self.on_snapshot = Some(f);
     }
 
     /// Replaces how written pages are found (tests on filesystems that do
@@ -290,10 +299,17 @@ impl<'a> Checkpointer<'a> {
         let mut lost = false;
         let snapshot = match self.api.pause() {
             Err(e) => Err(format!("could not pause the guest: {e}")),
-            Ok(()) => self.api.snapshot_diff(SNAP_MEM, SNAP_STATE).map_err(|e| {
-                lost = !is_no_space(&e);
-                self.snapshot_error(&e)
-            }),
+            Ok(()) => {
+                let r = self.api.snapshot_diff(SNAP_MEM, SNAP_STATE).map_err(|e| {
+                    lost = !is_no_space(&e);
+                    self.snapshot_error(&e)
+                });
+                // Still paused: the guest cannot reconnect before this.
+                if let Some(f) = &self.on_snapshot {
+                    f();
+                }
+                r
+            }
         };
         let resume_error = if resume || snapshot.is_err() {
             self.api
@@ -726,6 +742,11 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
             MemoryCheck::Every(n) => Some(Duration::from_secs(u64::from(n) * 60)),
             MemoryCheck::Off | MemoryCheck::End => None,
         }
+    }
+
+    /// See [`Checkpointer::set_on_snapshot`].
+    pub fn set_on_snapshot(&mut self, f: Box<dyn Fn() + 'a>) {
+        self.cp.set_on_snapshot(f);
     }
 
     /// Ends the hooks, giving the checkpointer back to the runner.
@@ -1506,7 +1527,91 @@ ffff800008011000 T bar\n";
         let h = crate::sandbox::runner::evidence::guest::GuestHandle::default();
         h.install(1, Some(host));
         h.state().hello_sent = true;
+        h.state().boot = Some(GUEST_BOOT.into());
         (h, std::io::BufReader::new(guest))
+    }
+
+    const GUEST_BOOT: &str = "2026-11-24T10:00:00Z";
+
+    /// Which `guest_shutdown` results hold the ack, and which checkpoints
+    /// count as resetting the channel: only those that took a snapshot.
+    #[test]
+    fn only_a_snapshot_holds_the_shutdown_ack_and_marks_a_reset() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::{GuestHooks, PendingAck};
+        let api = fake();
+        let ev = evidence(&api);
+        let held =
+            |h: &crate::sandbox::runner::evidence::guest::GuestHandle| h.state().pending_ack.take();
+        let reset = |h: &crate::sandbox::runner::evidence::guest::GuestHandle| {
+            std::mem::take(&mut h.state().checkpoint_since)
+        };
+
+        // No baseline: an interval tick and the request are skipped before
+        // any pause. No reset, nothing held.
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, Some(Duration::from_secs(60)), Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_tick(Instant::now());
+            assert!(!reset(&handle), "a skipped tick is not a reset");
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            assert!(read_line(&mut peer).contains("shutdown"));
+            assert!(held(&handle).is_none(), "skipped: not held");
+            assert!(!reset(&handle));
+            assert_eq!(handle.snapshots(), 0);
+            let sd = h.finish().shutdown.unwrap();
+            assert!(sd.checkpoint.starts_with("skipped: no login baseline"));
+        }
+        assert!(api.calls().is_empty(), "never paused");
+
+        // Login, then the request: `done`, a snapshot, held for the boot
+        // that asked, already written to connection 1.
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            assert!(reset(&handle), "the login snapshot resets the channel");
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            assert!(read_line(&mut peer).contains("shutdown"));
+            assert_eq!(
+                held(&handle),
+                Some(PendingAck {
+                    boot: GUEST_BOOT.into(),
+                    sent_on: 1
+                })
+            );
+            assert!(reset(&handle));
+            assert_eq!(handle.snapshots(), 2);
+            // Already taken: no snapshot, not held.
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            assert!(read_line(&mut peer).contains("shutdown"));
+            assert!(held(&handle).is_none(), "already taken: not held");
+            assert!(!reset(&handle));
+            assert_eq!(h.finish().shutdown.unwrap().checkpoint, "done");
+        }
+        api.calls();
+
+        // Firecracker gone: no snapshot, not held.
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| false));
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            assert!(read_line(&mut peer).contains("shutdown"));
+            assert!(held(&handle).is_none(), "no VM: not held");
+            assert!(!reset(&handle));
+        }
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
     }
 
     fn read_line(r: &mut std::io::BufReader<std::os::unix::net::UnixStream>) -> String {

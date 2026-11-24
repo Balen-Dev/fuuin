@@ -13,7 +13,11 @@
 //! A plain detach run with the development guest image checks the guest
 //! helper end to end: `processes.jsonl` has the sample's start,
 //! `file_events.jsonl` a file the console created, and `guest.json` a
-//! connected, untampered channel.
+//! connected, untampered channel, the guest's kallsyms matching the
+//! built-in map, and a sync at detach. A memory-check run where the guest
+//! powers itself off (a line that is not a typed shutdown command) checks
+//! the helper's shutdown request: a `guest_shutdown` checkpoint, recorded in
+//! `memory.json` and `guest.json`.
 //!
 //! Every run also checks the derived report: `report.json` has a verdict band
 //! and all twelve signs, and `report.html` names the session folder. The
@@ -406,7 +410,7 @@ fn assert_memory_json(session: &Path) -> Vec<Value> {
     for c in &cps {
         let trigger = c["trigger"].as_str().expect("trigger");
         assert!(
-            ["login", "interval", "detach", "shutdown"].contains(&trigger),
+            ["login", "interval", "detach", "shutdown", "guest_shutdown"].contains(&trigger),
             "trigger {trigger}"
         );
     }
@@ -853,6 +857,11 @@ fn sandbox_end_to_end_guest_helper() {
         serde_json::json!([]),
         "guest.json degraded"
     );
+    // The helper was still connected at detach and answered the sync; the
+    // guest never asked to shut down.
+    assert_eq!(guest["sync_at_detach"], "done", "guest.json sync_at_detach");
+    assert!(guest["shutdown"].is_null(), "guest.json shutdown");
+    assert_kallsyms_match(&session, &meta, &guest);
 
     let procs = jsonl(&session.join("processes.jsonl"));
     let start = procs
@@ -977,6 +986,156 @@ fn sandbox_end_to_end_memory_check_at_shutdown() {
         "last checkpoint: {cps:?}"
     );
     assert_eq!(sign_status(&session, "kernel_modified"), "clear");
+    // The helper's own request from init's shutdown path comes after the
+    // typed command's checkpoint, which already covers it. That checkpoint
+    // also resets the guest channel, so the request often never gets
+    // through (`null`); when it does, it is skipped.
+    let guest = read_json(&session.join("guest.json"));
+    println!("guest.json: {guest:#}");
+    println!("notes: {}", meta["notes"]);
+    let shutdown = &guest["shutdown"];
+    assert!(
+        shutdown.is_null()
+            || (shutdown["requested"].is_string()
+                && shutdown["checkpoint"] == "skipped: shutdown checkpoint already taken"),
+        "guest.json shutdown: {shutdown}"
+    );
+}
+
+/// The guest powers itself off with the memory check on, from a line that
+/// is not a typed shutdown command (as a sample would): the helper asks the
+/// host for a last checkpoint (`guest_shutdown`) before the guest goes down.
+/// The host did not see a shutdown typed, so the end is unexpected (exit 3).
+/// Needs a rootfs with the helper (see the module docs).
+#[test]
+#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+fn sandbox_end_to_end_guest_shutdown_checkpoint() {
+    let _vm = vm_lock();
+    let scratch = Scratch::new("guestshutdown");
+    let sample = scratch.sample();
+    let home = scratch.home("guestshutdown");
+
+    let mut front = spawn_memory(&sample, &home);
+    let at = front.wait_for("web-07:~$ ", 0, Duration::from_secs(480));
+    front.send(b"/sample/hello-elf\r");
+    let at = front.wait_for("sample-ran-ok", at, Duration::from_secs(30));
+    front.send(b"su -\r");
+    let at = front.wait_for("assword:", at, Duration::from_secs(30));
+    front.send(b"e2e-root-pw\r");
+    let at = front.wait_for(":~# ", at, Duration::from_secs(30));
+    // `sleep` first: not a shutdown command, so no host `shutdown`
+    // checkpoint; init's shutdown path makes the helper ask instead.
+    front.send(b"sleep 1; poweroff\r");
+    let code = front.wait_exit(Duration::from_secs(300));
+    let transcript = strip_ansi(&front.text());
+    println!("----- guest shutdown transcript -----\n{transcript}\n----- end -----");
+    let _ = at;
+
+    assert_eq!(code, 3, "a shutdown not typed as one is an unexpected end");
+    assert!(transcript.contains("Memory check"), "a Memory check line");
+    assert_no_leftovers();
+    let (session, meta) = the_session(&home);
+    assert_eq!(end_of(&meta), ("guest_exited", true), "meta.json end");
+
+    let cps = assert_memory_json(&session);
+    assert_eq!(
+        cps.last().unwrap()["trigger"],
+        "guest_shutdown",
+        "last checkpoint: {cps:?}"
+    );
+    assert!(
+        !cps.iter().any(|c| c["trigger"] == "shutdown"),
+        "no typed-shutdown checkpoint: {cps:?}"
+    );
+    assert_eq!(sign_status(&session, "kernel_modified"), "clear");
+
+    let guest = read_json(&session.join("guest.json"));
+    println!("guest.json: {guest:#}");
+    println!("notes: {}", meta["notes"]);
+    assert!(guest["connected"].is_string(), "guest.json connected");
+    assert_eq!(guest["rejected"], 0, "guest.json rejected");
+    assert_eq!(guest["tamper"], serde_json::json!([]), "guest.json tamper");
+    assert!(
+        guest["shutdown"]["requested"].is_string(),
+        "guest.json shutdown.requested: {}",
+        guest["shutdown"]
+    );
+    assert_eq!(
+        guest["shutdown"]["checkpoint"], "done",
+        "guest.json shutdown.checkpoint"
+    );
+    // The checkpoint resets the channel; the held ack reaches the helper
+    // when it reconnects, so the guest goes down at once instead of after
+    // the helper's 20 s ack timeout.
+    let requested = rfc3339_secs(guest["shutdown"]["requested"].as_str().unwrap());
+    let gone = rfc3339_secs(
+        guest["disconnected"]
+            .as_str()
+            .expect("guest.json disconnected"),
+    );
+    println!(
+        "guest went down {} s after its shutdown request",
+        gone - requested
+    );
+    assert!(
+        gone - requested < 10,
+        "guest went down {} s after its shutdown request",
+        gone - requested
+    );
+    assert!(
+        guest["reconnects_after_checkpoint"].as_u64().unwrap_or(0) >= 1,
+        "guest.json reconnects_after_checkpoint: {}",
+        guest["reconnects_after_checkpoint"]
+    );
+    // The guest powered itself off: the helper is gone by the detach sync.
+    assert_eq!(
+        guest["sync_at_detach"], "not connected",
+        "guest.json sync_at_detach"
+    );
+    assert_kallsyms_match(&session, &meta, &guest);
+}
+
+/// Unix seconds of an RFC 3339 UTC time as fuuin writes it
+/// (`YYYY-MM-DDTHH:MM:SSZ`).
+fn rfc3339_secs(t: &str) -> i64 {
+    let n = |r: std::ops::Range<usize>| -> i64 {
+        t.get(r)
+            .and_then(|x| x.parse().ok())
+            .unwrap_or_else(|| panic!("time {t:?}"))
+    };
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    // Days from civil (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + n(11..13) * 3600 + n(14..16) * 60 + n(17..19)
+}
+
+/// `kallsyms.txt` was exported as guest-reported, and `guest.json` says it
+/// matches the kernel map built into `fuuin`.
+fn assert_kallsyms_match(session: &Path, meta: &Value, guest: &Value) {
+    assert!(
+        session.join("kallsyms.txt").is_file(),
+        "kallsyms.txt missing"
+    );
+    assert_eq!(
+        meta["files"]["kallsyms.txt"]["source"], "guest-reported",
+        "meta.json kallsyms.txt source"
+    );
+    let k = &guest["kallsyms"];
+    println!(
+        "guest.json kallsyms: status {} symbols {} mismatched {}",
+        k["status"], k["symbols"], k["mismatched"]
+    );
+    assert_eq!(k["status"], "match", "guest.json kallsyms: {k}");
+    assert!(
+        k["symbols"].as_u64().unwrap_or(0) > 0,
+        "guest.json kallsyms.symbols: {k}"
+    );
 }
 
 /// Firecracker dying under the session is an unexpected end: exit 3.

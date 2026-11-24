@@ -36,6 +36,9 @@ pub const CHECKPOINT_NO_VM: &str = "skipped: Firecracker is not running";
 /// session was detaching (the detach checkpoint follows).
 pub const CHECKPOINT_AT_DETACH: &str = "skipped: requested while detaching";
 
+/// The host's answer to a `shutdown` request.
+const ACK_SHUTDOWN: &str = r#"{"c":"ack","what":"shutdown"}"#;
+
 /// Most `ctl` events held for [`GuestHandle::take_events`].
 const MAX_EVENTS: usize = 64;
 
@@ -52,6 +55,26 @@ pub(crate) struct State {
     pub(crate) events: VecDeque<String>,
     /// A `shutdown` was acked by [`GuestHandle::sync_at_detach`].
     pub(crate) detach_shutdown: bool,
+    /// The boot id from the latest hello (kept across a reconnect until
+    /// the new connection's hello replaces it).
+    pub(crate) boot: Option<String>,
+    /// A `shutdown` ack the helper may not have had: a snapshot ran for
+    /// the request (it resets the channel) or the write failed. See
+    /// [`GuestHandle::send_pending_ack`].
+    pub(crate) pending_ack: Option<PendingAck>,
+    /// A memory snapshot (which resets the channel) ran since the last
+    /// connection was adopted.
+    pub(crate) checkpoint_since: bool,
+    /// Memory snapshots attempted so far.
+    pub(crate) snapshots: u64,
+}
+
+/// A held `shutdown` ack: for the helper of `boot` (the one that asked),
+/// last written to connection `sent_on` (0: none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingAck {
+    pub(crate) boot: String,
+    pub(crate) sent_on: u64,
 }
 
 impl State {
@@ -136,13 +159,90 @@ impl GuestHandle {
 
     /// Tells the helper its `shutdown` was seen. False if not sent.
     pub fn ack_shutdown(&self) -> bool {
-        self.send_after_hello(r#"{"c":"ack","what":"shutdown"}"#)
+        self.send_after_hello(ACK_SHUTDOWN).is_some()
+    }
+
+    /// Acks a `shutdown` request from the helper of `boot` (the boot that
+    /// asked; `None` if unknown). `reset`: a snapshot ran for it, and a
+    /// snapshot resets the guest channel, so an ack written now may reach a
+    /// connection that is already dead even when the write succeeds. Such
+    /// an ack, or one that could not be written, is held: every later
+    /// connection of that boot gets it once, right after its host hello
+    /// ([`GuestHandle::send_pending_ack`]), until another boot connects or
+    /// the channel ends. A spare ack is harmless: the helper forgets old
+    /// acks before each request. True if it was written somewhere.
+    pub(crate) fn ack_shutdown_or_hold(&self, boot: Option<String>, reset: bool) -> bool {
+        let sent_on = self.send_after_hello(ACK_SHUTDOWN);
+        if sent_on.is_some() && !reset {
+            return true;
+        }
+        let Some(boot) = boot else {
+            return sent_on.is_some();
+        };
+        self.state().pending_ack = Some(PendingAck {
+            boot,
+            sent_on: sent_on.unwrap_or(0),
+        });
+        // A newer connection may have had its hello before the hold: the
+        // listener has already passed the point where it would send it.
+        self.send_pending_ack();
+        sent_on.is_some()
+    }
+
+    /// Sends the held `shutdown` ack on the current connection if its host
+    /// hello went out, it comes from the boot that asked, and it has not had
+    /// the ack yet. A different boot drops the hold: that helper never
+    /// asked. Called by the listener right after each hello it sends, so
+    /// nothing reaches a connection that has not authenticated. True if it
+    /// was sent.
+    pub(crate) fn send_pending_ack(&self) -> bool {
+        let generation = {
+            let mut st = self.state();
+            // `boot` is the current connection's only once its hello went
+            // out; before that it is still the last one's.
+            if st.generation == 0 || !st.hello_sent {
+                return false;
+            }
+            let (generation, boot) = (st.generation, st.boot.clone());
+            let Some(p) = st.pending_ack.as_mut() else {
+                return false;
+            };
+            if boot.as_ref() != Some(&p.boot) {
+                st.pending_ack = None;
+                return false;
+            }
+            if p.sent_on >= generation {
+                return false;
+            }
+            // Claimed before the write, so it goes out once per connection.
+            p.sent_on = generation;
+            generation
+        };
+        self.send_on(generation, ACK_SHUTDOWN)
+    }
+
+    /// The boot id from the latest hello.
+    pub(crate) fn boot(&self) -> Option<String> {
+        self.state().boot.clone()
+    }
+
+    /// Memory snapshots attempted so far.
+    pub(crate) fn snapshots(&self) -> u64 {
+        self.state().snapshots
+    }
+
+    /// Notes a memory snapshot, called while the guest is paused: it resets
+    /// the guest channel, so the next reconnect is counted as following it.
+    pub(crate) fn note_snapshot(&self) {
+        let mut st = self.state();
+        st.snapshots += 1;
+        st.checkpoint_since = true;
     }
 
     /// Asks the helper to report what it has now (it answers `synced`).
     /// Never sent before the host hello. False if not sent.
     pub fn request_sync(&self) -> bool {
-        self.send_after_hello(r#"{"c":"sync"}"#)
+        self.send_after_hello(r#"{"c":"sync"}"#).is_some()
     }
 
     /// Asks the helper to sync (`{"c":"sync"}`) and waits up to `timeout`
@@ -191,16 +291,17 @@ impl GuestHandle {
 
     /// Sends on the current connection only if its hello went out. The
     /// generation check in [`GuestHandle::send_on`] stops the line from
-    /// reaching a newer connection that has not had its hello yet.
-    fn send_after_hello(&self, line: &str) -> bool {
+    /// reaching a newer connection that has not had its hello yet. Returns
+    /// the connection it was written to.
+    fn send_after_hello(&self, line: &str) -> Option<u64> {
         let generation = {
             let st = self.state();
             if st.generation == 0 || !st.hello_sent {
-                return false;
+                return None;
             }
             st.generation
         };
-        self.send_on(generation, line)
+        self.send_on(generation, line).then_some(generation)
     }
 }
 
@@ -261,10 +362,14 @@ pub struct GuestHooks<'c, 'a> {
 
 impl<'c, 'a> GuestHooks<'c, 'a> {
     pub fn new(
-        memory: Option<MemoryHooks<'c, 'a>>,
+        mut memory: Option<MemoryHooks<'c, 'a>>,
         guest: GuestHandle,
         alive: Box<dyn FnMut() -> bool + 'c>,
     ) -> GuestHooks<'c, 'a> {
+        if let Some(m) = memory.as_mut() {
+            let g = guest.clone();
+            m.set_on_snapshot(Box::new(move || g.note_snapshot()));
+        }
         GuestHooks {
             memory,
             guest,
@@ -285,12 +390,18 @@ impl<'c, 'a> GuestHooks<'c, 'a> {
     /// One `shutdown` request: the checkpoint (if any), then the ack.
     fn guest_shutdown(&mut self) -> Vec<u8> {
         let requested = (self.clock)();
+        // The boot that asked, before a snapshot can bring another hello.
+        let boot = self.guest.boot();
+        let before = self.guest.snapshots();
         let (out, checkpoint) = match self.memory.as_mut() {
             None => (Vec::new(), CHECKPOINT_NOT_NEEDED.to_string()),
             Some(_) if !(self.alive)() => (Vec::new(), CHECKPOINT_NO_VM.to_string()),
             Some(m) => m.guest_shutdown(),
         };
-        self.guest.ack_shutdown();
+        // Only a snapshot resets the channel; a checkpoint skipped before
+        // the pause (no baseline, no space, already taken) does not.
+        let reset = self.guest.snapshots() != before;
+        self.guest.ack_shutdown_or_hold(boot, reset);
         if self.shutdown.is_none() {
             self.shutdown = Some(ShutdownRecord {
                 requested,
