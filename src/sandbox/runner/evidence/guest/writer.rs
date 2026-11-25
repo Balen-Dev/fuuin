@@ -619,6 +619,35 @@ mod tests {
     }
 
     #[test]
+    fn proc_and_file_truncated_is_kept_only_when_sent() {
+        let t = tmp("pf-trunc");
+        let mut w = Writer::open(t.ev.as_ref().unwrap()).unwrap();
+        let line = |l: &str| parse_line(l).unwrap();
+        let start = r#"{"s":"proc","guest_t":"T","n":1,"event":"start","pid":7,"ppid":1,"uid":0,"gid":0,"exe":"/x","cmd":["x"],"cwd":"/","sample":true,"truncated":true}"#;
+        let plain = r#"{"s":"proc","guest_t":"T","n":2,"event":"start","pid":8,"ppid":1,"uid":0,"gid":0,"exe":"/x","cmd":["x"],"cwd":"/","sample":true}"#;
+        let file = r#"{"s":"file","guest_t":"T","n":1,"event":"create","path":"/tmp/x","kind":"file","pid":7,"sample":true,"truncated":true}"#;
+        assert_eq!(w.write(0, line(start)), Outcome::Written);
+        assert_eq!(w.write(0, line(plain)), Outcome::Written);
+        assert_eq!(w.write(0, line(file)), Outcome::Written);
+        let dir = t.ev.as_ref().unwrap().dir();
+        let procs = fs::read_to_string(dir.join(PROCESSES_FILE)).unwrap();
+        let procs: Vec<&str> = procs.lines().collect();
+        assert!(
+            procs[0].ends_with(r#""sample":true,"truncated":true}"#),
+            "{}",
+            procs[0]
+        );
+        assert!(!procs[1].contains("truncated"), "{}", procs[1]);
+        let files = fs::read_to_string(dir.join(FILE_EVENTS_FILE)).unwrap();
+        assert!(
+            files
+                .trim_end()
+                .ends_with(r#""sample":true,"truncated":true}"#),
+            "{files}"
+        );
+    }
+
+    #[test]
     fn caps_syscall_lines() {
         let t = tmp("sys-cap");
         let mut w = Writer::with_caps(

@@ -342,6 +342,8 @@ pub struct GuestOutcome {
     pub memory: HooksOutcome,
     /// The first `shutdown` request, if one came.
     pub shutdown: Option<ShutdownRecord>,
+    /// When the console first showed the login line (unix seconds).
+    pub login: Option<i64>,
 }
 
 /// The console hooks of a session: the memory check's (when on), plus the
@@ -358,6 +360,7 @@ pub struct GuestHooks<'c, 'a> {
     alive: Box<dyn FnMut() -> bool + 'c>,
     clock: fn() -> i64,
     shutdown: Option<ShutdownRecord>,
+    login: Option<i64>,
 }
 
 impl<'c, 'a> GuestHooks<'c, 'a> {
@@ -376,6 +379,7 @@ impl<'c, 'a> GuestHooks<'c, 'a> {
             alive,
             clock: crate::clock::now_secs,
             shutdown: None,
+            login: None,
         }
     }
 
@@ -384,6 +388,7 @@ impl<'c, 'a> GuestHooks<'c, 'a> {
         GuestOutcome {
             memory: self.memory.map(MemoryHooks::finish).unwrap_or_default(),
             shutdown: self.shutdown,
+            login: self.login,
         }
     }
 
@@ -418,6 +423,7 @@ impl ConsoleHooks for GuestHooks<'_, '_> {
     }
 
     fn on_login(&mut self) -> Vec<u8> {
+        self.login.get_or_insert((self.clock)());
         self.memory
             .as_mut()
             .map(ConsoleHooks::on_login)
@@ -500,6 +506,18 @@ mod tests {
         let sd = out.shutdown.unwrap();
         assert_eq!(sd.checkpoint, "not needed");
         assert!(sd.requested > 0);
+        assert!(out.login.is_some(), "the login time is kept");
+    }
+
+    #[test]
+    fn login_time_is_the_first_login() {
+        let (h, _peer) = pair();
+        let mut hooks = GuestHooks::new(None, h, Box::new(|| true));
+        hooks.clock = || 100;
+        assert!(hooks.on_login().is_empty());
+        hooks.clock = || 200;
+        assert!(hooks.on_login().is_empty());
+        assert_eq!(hooks.finish().login, Some(100));
     }
 
     #[test]

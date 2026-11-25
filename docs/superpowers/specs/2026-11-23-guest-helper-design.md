@@ -304,7 +304,10 @@ Rootfs changes for `guest-v2` (`guest/`):
   to the writer. A line that does not parse is counted
   (`guest.json.bad_lines`) and dropped; ten thousand bad lines close the
   connection and note it. The first line must be `hello` with `v: 1`; any
-  other version is noted and the connection kept for `hb` only.
+  other version is noted and the connection kept for `hb` only. The
+  published `guest-v2` helper speaks v1 for as long as that image exists
+  and retries silently when unanswered, so every future host must keep
+  accepting v1 hellos (see `guest/PINNED.md`).
 - **Writer.** Appends to `processes.jsonl`, `file_events.jsonl`,
   `syscalls.jsonl` and `kallsyms.txt` in the evidence folder (opened once
   through `Evidence::create_file`, flushed per line). Each JSON line is
@@ -324,7 +327,15 @@ Rootfs changes for `guest-v2` (`guest/`):
   which writes the `ack` to the guest. With the check off, the ack is
   immediate. The rail prints the memory line as for a typed shutdown.
   The helper's 20 s wait bounds a stuck checkpoint on the guest side; the
-  host side never waits on the guest.
+  host side never waits on the guest. The guest chose when to ask, so a
+  `guest_shutdown` checkpoint stands as the final memory check only if
+  Firecracker exits within 30 s of it (init's 25 s flush bound plus
+  unmount and reboot). A guest that runs on longer and then goes down by
+  itself gets `final_check: missed: the guest shut down before the final
+  check`, the yellow `the guest shut down before the final check` line,
+  and a note with how long it ran on. A guest still running at detach gets
+  the detach checkpoint regardless. A typed `shutdown` checkpoint is not
+  timed (the analyst chose it).
 - **At detach.** Before `Stopping MicroVM` and before the final
   checkpoint: if the helper is connected, send `sync`, wait up to 5 s for
   `synced` (a spinner line `Syncing guest disk`), then proceed. A timeout
@@ -447,14 +458,17 @@ per line).
 - No new step on a normal run. `Syncing guest disk` as a short spinner at
   detach when the helper is connected.
 - Yellow notes when the helper never connected, died, or was tampered
-  with; the kallsyms mismatch note; a cap note. Text is sanitised.
+  with; the kallsyms mismatch note; a cap note. Text is sanitised. Every
+  note of `guest.json`'s summary goes both to the rail (at detach) and to
+  `meta.json`, including bad lines, proc/file gaps and kernel overflow
+  reports. The `development guest image` note also goes to `meta.json`.
 
 ### Degradation
 
 | Situation | What happens |
 |---|---|
 | No evidence folder | No vsock device; the helper retries quietly in the guest; nothing written. |
-| Helper never connects | After login + 30 s: note; `guest.json.absent` set; no other files. |
+| Helper never connects | After login + 30 s: note; `guest.json.absent` set; no other files. Within 30 s of login: `absent` only. With no login line seen at all: the note says so (`… (no console login was seen)`). |
 | Helper dies | Connection closes; note with the time; files keep what arrived; `guest.json.disconnected`. |
 | Checkpoint drops the connection | Helper reconnects; buffered lines follow; gaps are recorded. |
 | Flood | Per-stream caps; helper-side buffer caps; audit backlog silent; fanotify overflow counted. |

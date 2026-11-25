@@ -383,16 +383,26 @@ impl Limiter {
 }
 
 /// The `file` line for `c`, numbered by the sender (`"n":0`, no newline).
+/// `path` and `old_path` are cut to the host's field limit (marked
+/// `truncated`), so even two paths of control bytes (six bytes each once
+/// escaped) stay under the host's line limit.
 fn body(c: Change, sample: bool) -> String {
+    let mut path = c.path;
+    let mut old_path = c.old_path;
+    let mut truncated = proto::cut(&mut path, proto::MAX_FIELD);
+    if let Some(p) = old_path.as_mut() {
+        truncated |= proto::cut(p, proto::MAX_FIELD);
+    }
     let mut s = proto::encode(&Out::File(FileLine {
         guest_t: clock::guest_now(),
         n: 0,
         event: c.event,
-        path: c.path,
-        old_path: c.old_path,
+        path,
+        old_path,
         kind: if c.dir { FileKind::Dir } else { FileKind::File },
         pid: c.pid,
         sample,
+        truncated,
     }));
     s.pop();
     s
@@ -1047,5 +1057,35 @@ mod tests {
             assert!(lim.allow(&c, t0 + Duration::from_millis(i as u64)));
             assert!(lim.len() <= 2);
         }
+    }
+
+    #[test]
+    fn a_file_line_of_control_bytes_fits_the_host_line() {
+        let ctl = "\u{1}".repeat(8192);
+        let c = Change {
+            event: FileEventKind::Rename,
+            path: ctl.clone(),
+            old_path: Some(ctl),
+            dir: false,
+            pid: Some(u32::MAX),
+        };
+        let mut l = body(c, true);
+        l = l.replacen("\"n\":0", &format!("\"n\":{}", u64::MAX), 1);
+        assert!(l.len() < proto::MAX_LINE_BYTES, "{} bytes", l.len());
+        assert!(
+            l.ends_with(",\"sample\":true,\"truncated\":true}"),
+            "marked"
+        );
+        let ok = body(
+            Change {
+                event: FileEventKind::Create,
+                path: "/tmp/x".into(),
+                old_path: None,
+                dir: false,
+                pid: None,
+            },
+            false,
+        );
+        assert!(!ok.contains("truncated"), "{ok}");
     }
 }

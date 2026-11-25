@@ -323,6 +323,7 @@ fn line(event: &str, pid: u32, ppid: u32, uid: u32, gid: u32, sample: bool) -> P
         signal: None,
         from_uid: None,
         sample,
+        truncated: false,
     }
 }
 
@@ -472,8 +473,57 @@ pub fn emit_proc(
     }
 }
 
-/// Serializes a line for `Outbox::send` (`"n":0` placeholder, no newline).
-fn body(l: ProcLine) -> String {
+fn encoded_len(l: &ProcLine) -> usize {
+    proto::encode(&Out::Proc(l.clone())).len()
+}
+
+/// Bounds a line the way `audit` bounds `sys` lines, marking `truncated`
+/// on any cut: `exe`, `cwd` and each `cmd` word are cut to the host's
+/// field limit, then a line still over [`proto::MAX_LINE_BYTES`] (a
+/// control byte is six bytes of JSON, so 8 KiB of argv alone can come to
+/// about 48 KiB) loses `cmd` words from the end, by encoded size (the first word is
+/// cut rather than dropped), and
+/// finally has the longer of `exe` and `cwd` halved until it fits.
+pub(crate) fn bound(l: &mut ProcLine) {
+    let mut t = false;
+    t |= proto::cut(&mut l.exe, proto::MAX_FIELD);
+    t |= proto::cut(&mut l.cwd, proto::MAX_FIELD);
+    if l.cmd.len() > MAX_CMD_WORDS {
+        l.cmd.truncate(MAX_CMD_WORDS);
+        t = true;
+    }
+    for w in &mut l.cmd {
+        t |= proto::cut(w, proto::MAX_FIELD);
+    }
+    let over = encoded_len(l).saturating_sub(proto::MAX_LINE_BYTES);
+    if over > 0 {
+        t = true;
+        proto::pop_by_size(&mut l.cmd, over);
+    }
+    while encoded_len(l) > proto::MAX_LINE_BYTES {
+        t = true;
+        if l.cmd.pop().is_some() {
+            // Only the miscounted last comma can leave one word too many.
+            continue;
+        }
+        let s = if l.exe.len() >= l.cwd.len() {
+            &mut l.exe
+        } else {
+            &mut l.cwd
+        };
+        if s.is_empty() {
+            break;
+        }
+        let half = s.len() / 2;
+        proto::cut(s, half);
+    }
+    l.truncated |= t;
+}
+
+/// Serializes a line for `Outbox::send` (`"n":0` placeholder, no newline),
+/// bounded first.
+fn body(mut l: ProcLine) -> String {
+    bound(&mut l);
     let mut s = proto::encode(&Out::Proc(l));
     s.pop();
     s
@@ -976,5 +1026,67 @@ mod tests {
         assert!(split_cmdline(b"").is_empty());
         let long = vec![b'a'; MAX_CMD_BYTES * 2];
         assert!(split_cmdline(&long)[0].len() <= MAX_CMD_BYTES);
+    }
+
+    #[test]
+    fn the_largest_proc_lines_fit_the_host_line() {
+        // 8192 bytes of control bytes in argv (the read cap) and 4096-byte
+        // exe and cwd of control bytes: about 98 KB once escaped.
+        let ctl = |n: usize| "\u{1}".repeat(n);
+        let mut raw = Vec::new();
+        for _ in 0..MAX_CMD_WORDS {
+            raw.extend_from_slice(ctl(MAX_CMD_BYTES / MAX_CMD_WORDS - 1).as_bytes());
+            raw.push(0);
+        }
+        let cmd = split_cmdline(&raw);
+        assert_eq!(cmd.len(), MAX_CMD_WORDS);
+        let one_word = split_cmdline(ctl(MAX_CMD_BYTES).as_bytes());
+        for (event, cmd) in [("start", cmd), ("start", one_word), ("exit", vec![])] {
+            let mut l = line(event, u32::MAX, u32::MAX, u32::MAX, u32::MAX, true);
+            l.exe = ctl(4096);
+            l.cwd = ctl(4096);
+            l.cmd = cmd;
+            if event == "exit" {
+                l.code = Some(i32::MIN);
+            }
+            let raw_len = proto::encode(&Out::Proc(l.clone())).len();
+            let b = body(l);
+            // As sent: the largest sequence number in place of the `0`.
+            let sent = b.replacen("\"n\":0", &format!("\"n\":{}", u64::MAX), 1);
+            // The budget plus the `truncated` key and a 20-digit `n`, with
+            // kilobytes to spare under the host's 64 KiB.
+            assert!(
+                sent.len() < proto::MAX_LINE_BYTES + 64,
+                "{event}: {} bytes",
+                sent.len()
+            );
+            assert!(sent.len() + 1 < 63 * 1024);
+            let v: serde_json::Value = serde_json::from_str(&sent).unwrap();
+            assert_eq!(v["exe"].as_str().unwrap().len(), 4096, "{event}");
+            assert_eq!(v["cwd"].as_str().unwrap().len(), 4096, "{event}");
+            if raw_len > proto::MAX_LINE_BYTES {
+                assert_eq!(v["truncated"], true, "{event}");
+                assert!(!v["cmd"].as_array().unwrap().is_empty(), "words kept");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ordinary_proc_line_is_not_marked() {
+        let mut l = line("start", 7, 1, 0, 0, false);
+        l.exe = "/bin/sh".into();
+        l.cmd = vec!["sh".into(), "-c".into(), "id".into()];
+        l.cwd = "/root".into();
+        let b = body(l);
+        assert!(!b.contains("truncated"), "{b}");
+        assert!(b.contains("\"cmd\":[\"sh\",\"-c\",\"id\"]"), "{b}");
+        // A longer field is cut to the host's limit and marked.
+        let mut l = line("start", 7, 1, 0, 0, false);
+        l.cwd = "d".repeat(5000);
+        let b = body(l);
+        assert!(
+            b.ends_with(",\"sample\":false,\"truncated\":true}"),
+            "marked"
+        );
     }
 }

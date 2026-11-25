@@ -197,6 +197,11 @@ pub struct ProcRec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_uid: Option<u32>,
     pub sample: bool,
+    /// Only on a line the helper cut to keep it under the line limit
+    /// (`exe`, `cwd` or a `cmd` word over 4096 bytes, or `cmd` shortened);
+    /// absent otherwise, and on lines from older helpers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 /// A file-system event (`file`).
@@ -212,6 +217,10 @@ pub struct FileRec {
     #[serde(default)]
     pub pid: Option<u32>,
     pub sample: bool,
+    /// Only on a line whose `path` or `old_path` the helper cut to 4096
+    /// bytes; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 /// A socket address attached to a syscall.

@@ -716,6 +716,10 @@ fn session_main(
     };
 
     let mut notes: Vec<String> = Vec::new();
+    // A folder made with a development image says so later too.
+    if assets.notes.iter().any(|n| n == assets::DEV_IMAGE_NOTE) {
+        notes.push(assets::DEV_IMAGE_NOTE.to_string());
+    }
     let result = boot_and_attach(
         &opts,
         &mut sess,
@@ -1143,8 +1147,10 @@ fn boot_and_attach(
         notes.push(n);
     }
     let last_command = transcript.as_ref().and_then(|t| t.last_command());
-    // Firecracker's own status if it exited by itself (before `stop`).
+    // Firecracker's own status if it exited by itself (before `stop`), and
+    // when it was seen gone: the bridge ends as soon as it exits.
     let fc_status = fc.try_wait().ok().flatten();
+    let mut fc_gone_at = fc_status.map(|_| detached_at);
     // Before the final checkpoint: the helper syncs the guest disk and
     // sends what it still holds; once it answers, every line it sent
     // before is written. A guest that is gone, or a helper that never
@@ -1157,10 +1163,7 @@ fn boot_and_attach(
         let r = h.sync_at_detach(evidence::guest::hooks::SYNC_TIMEOUT);
         drop(spinner);
         if r == evidence::guest::hooks::SyncOutcome::TimedOut {
-            note(format!(
-                "guest sync at detach timed out after {} s",
-                evidence::guest::hooks::SYNC_TIMEOUT.as_secs()
-            ));
+            note(evidence::guest::summary::sync_timed_out_note());
         }
         r
     });
@@ -1170,6 +1173,9 @@ fn boot_and_attach(
     // The guest may have powered off during the sync (a shutdown acked
     // there releases init): look again before choosing the final check.
     let fc_status = fc_status.or_else(|| fc.try_wait().ok().flatten());
+    if fc_status.is_some() {
+        fc_gone_at.get_or_insert(observed_until);
+    }
     // A shutdown request first seen during the sync was acked there; the
     // detach checkpoint below stands in for its own.
     let shutdown = hooked.shutdown.or_else(|| {
@@ -1190,10 +1196,18 @@ fn boot_and_attach(
     // is alive; its line is shown after `Stopping MicroVM`.
     // After a `shutdown` checkpoint the final check is done; a guest that
     // then went down needs no other (and says nothing more), one still
-    // running gets the detach checkpoint anyway. The pause can take a
+    // running gets the detach checkpoint anyway. The guest's own
+    // `guest_shutdown` checkpoint counts only if Firecracker exited within
+    // 30 s of it: the guest chose when to ask. The pause can take a
     // while: a spinner shows meanwhile, the line follows `Stopping MicroVM`.
     let memory_line = memory.as_mut().and_then(|cp| {
         let look = crate::ui::look();
+        let shut_down_before = || {
+            evidence::memory::checkpoint::skipped_line(
+                "the guest shut down before the final check",
+                look,
+            )
+        };
         if fc_status.is_none() {
             let spinner = Phase::start("Memory check");
             let e = cp.final_checkpoint(crate::clock::now_secs());
@@ -1201,12 +1215,22 @@ fn boot_and_attach(
             report_resume_failure(cp, notes);
             Some(evidence::memory::checkpoint::rail_line(&e, look))
         } else if hooked.memory.shutdown_checked {
-            None
+            let gone = fc_gone_at.unwrap_or(observed_until);
+            // A skipped checkpoint already left `missed: <why>`.
+            let ran = hooked
+                .memory
+                .overran_guest_shutdown(gone)
+                .filter(|_| cp.log().final_check == evidence::memory::checkpoint::FINAL_DONE)?;
+            cp.set_final_check(evidence::memory::checkpoint::FINAL_MISSED);
+            let n = format!(
+                "the guest ran {ran} s past its own shutdown checkpoint (more than {} s), so that checkpoint does not count as the final memory check",
+                evidence::memory::checkpoint::GUEST_SHUTDOWN_GRACE_S
+            );
+            note(&n);
+            notes.push(n);
+            Some(shut_down_before())
         } else {
-            Some(evidence::memory::checkpoint::skipped_line(
-                "the guest shut down before the final check",
-                look,
-            ))
+            Some(shut_down_before())
         }
     });
     if let (Some(cp), Some(ev)) = (memory.as_ref(), evidence) {
@@ -1223,6 +1247,7 @@ fn boot_and_attach(
             sum.observed_until(observed_until);
             sum.shutdown = shutdown;
             sum.sync_at_detach = synced;
+            sum.login = hooked.login;
             // A guest that went quiet with a kernel panic on its console
             // (`end.reason` stays `detached`; the report may weigh it).
             if let Some(t) = sum.quiet_since(detached_at)
@@ -1237,7 +1262,16 @@ fn boot_and_attach(
         None => guest_absent.map(evidence::guest::GuestSummary::absent),
     };
     if let (Some(ev), Some(sum)) = (evidence, &guest_summary) {
-        notes.extend(sum.notes().iter().map(|n| one_line_note(n)));
+        // On the rail too (sanitized), except the sync timeout, which was
+        // shown as it happened.
+        let sync_note = evidence::guest::summary::sync_timed_out_note();
+        for n in sum.notes() {
+            let n = one_line_note(&n);
+            if n != sync_note {
+                note(&n);
+            }
+            notes.push(n);
+        }
         if let Err(e) = sum.write(ev) {
             let n = format!("could not write guest.json: {e}");
             note(&n);

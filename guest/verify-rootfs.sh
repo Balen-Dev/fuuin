@@ -37,8 +37,8 @@ n=$(sudo grep -rIil fuuin "$M/etc" "$M/sbin" "$M/usr/sbin" "$M/usr/lib/lsb-compa
 [ "$(stat -c %a:%u "$M/usr/sbin/sysmond")" = "755:0" ] && ok "sysmond 0755 root" || bad "sysmond mode/owner"
 if file "$M/usr/sbin/sysmond" | grep -Eq 'statically linked|static-pie linked'; then ok "sysmond statically linked"; else bad "sysmond not static: $(file "$M/usr/sbin/sysmond")"; fi
 n=$(grep -aic fuuin "$M/usr/sbin/sysmond"); [ "$n" = 0 ] && ok "sysmond strings clean" || bad "sysmond strings mention project ($n)"
-grep -q '^/usr/sbin/sysmond &' "$M/sbin/init" && ok "init starts sysmond" || bad "init start line missing"
-grep -q '^    timeout -k 5 25 /usr/sbin/sysmond --flush$' "$M/sbin/init" && ok "shutdown_now flushes sysmond" || bad "shutdown_now flush line missing"
+grep -qx '/usr/sbin/sysmond </dev/null >/dev/null 2>&1 &' "$M/sbin/init" && ok "init starts sysmond" || bad "init start line missing"
+grep -q '^    timeout -k 5 25 /usr/sbin/sysmond --flush </dev/null >/dev/null 2>&1$' "$M/sbin/init" && ok "shutdown_now flushes sysmond" || bad "shutdown_now flush line missing"
 [ ! -e "$M/etc/sysmond.key" ] && ok "no /etc/sysmond.key in image" || bad "/etc/sysmond.key present"
 [ -d "$M/tmp" ] && [ "$(stat -c %a:%u "$M/tmp")" = "1777:0" ] && ok "/tmp 1777 root" || bad "/tmp mode/owner"
 [ -z "$(ls -A "$M/tmp")" ] && ok "/tmp empty" || bad "/tmp not empty"

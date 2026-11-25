@@ -274,6 +274,10 @@ fn fresh_part(part: &Path) -> io::Result<File> {
     create_new_file(part)
 }
 
+/// The note (rail and `meta.json`) for a session that used a development
+/// guest image (`FUUIN_ASSET_DIR` with `FUUIN_DEV_ROOTFS_SHA256`).
+pub const DEV_IMAGE_NOTE: &str = "development guest image";
+
 /// Ensures all required assets for `arch` are cached and verified.
 ///
 /// `legacy` is an older cache directory to migrate verified artifacts from
@@ -362,7 +366,7 @@ pub fn ensure_assets_with(
         )?;
         if dev_hash.is_some() {
             prune_dev_siblings(cache_dir, rootfs_spec.name, &rootfs_cache_name);
-            notes.push("development guest image".to_string());
+            notes.push(DEV_IMAGE_NOTE.to_string());
         }
         let persona = match persona_spec {
             Some(spec) => Some(ensure_one(spec, spec.name, false, cache_dir, dl)?),

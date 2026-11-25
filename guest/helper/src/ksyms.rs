@@ -80,13 +80,32 @@ fn body(text: Option<String>, done: bool) -> String {
     s
 }
 
+/// Longest `text` once JSON-escaped, with room under the line budget for
+/// the rest of the line.
+const MAX_TEXT_ENCODED: usize = proto::MAX_LINE_BYTES - 1024;
+
+/// Pushes `text` to `out`, first halved (at line ends where it can be)
+/// until each piece takes at most `max` bytes once JSON-escaped. Plain
+/// kallsyms text (a tab and a newline per symbol) never needs it; control
+/// bytes, six bytes each once escaped, would.
+fn fit(text: String, max: usize, out: &mut Vec<String>) {
+    if proto::json_str_len(&text) <= max || text.chars().nth(1).is_none() {
+        out.push(text);
+        return;
+    }
+    for piece in chunks(text.as_bytes(), text.len() / 2) {
+        fit(piece, max, out);
+    }
+}
+
 /// The lines for one dump: its chunks, then the `done` line when
 /// `complete`.
 pub fn bodies(dump: &[u8], complete: bool) -> Vec<String> {
-    let mut out: Vec<String> = chunks(dump, CHUNK_BYTES)
-        .into_iter()
-        .map(|t| body(Some(t), false))
-        .collect();
+    let mut texts = Vec::new();
+    for t in chunks(dump, CHUNK_BYTES) {
+        fit(t, MAX_TEXT_ENCODED, &mut texts);
+    }
+    let mut out: Vec<String> = texts.into_iter().map(|t| body(Some(t), false)).collect();
     if complete {
         out.push(body(None, true));
     }
@@ -233,6 +252,27 @@ mod tests {
         assert!(chunks(b"", 7).is_empty());
         // Narrower than one char: one char per chunk, never a split char.
         assert_eq!(chunks("éé".as_bytes(), 1), ["é", "é"]);
+    }
+
+    #[test]
+    fn a_chunk_of_control_bytes_is_split_to_fit_the_host_line() {
+        let mut dump = Vec::new();
+        for _ in 0..2000 {
+            dump.extend_from_slice(&[1u8; 40]);
+            dump.push(b'\n');
+        }
+        let lines = bodies(&dump, true);
+        let mut text = String::new();
+        for l in &lines {
+            let sent = l.replacen("\"n\":0", &format!("\"n\":{}", u64::MAX), 1);
+            assert!(sent.len() < proto::MAX_LINE_BYTES, "{} bytes", sent.len());
+            if let Some(t) = parse(l)["text"].as_str() {
+                assert!(t.ends_with('\n'), "split at line ends");
+                text.push_str(t);
+            }
+        }
+        assert_eq!(text.as_bytes(), &dump[..], "nothing lost");
+        assert_eq!(parse(lines.last().unwrap())["done"], true);
     }
 
     /// The length `Outbox::send` stores for the `i`-th line (from 0).

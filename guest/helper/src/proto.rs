@@ -43,6 +43,9 @@ pub struct ProcLine {
     pub signal: Option<i32>,
     pub from_uid: Option<u32>,
     pub sample: bool,
+    /// Set when a field was cut to keep the encoded line under the host's
+    /// line limit; serialized (as `true`) only then.
+    pub truncated: bool,
 }
 
 impl Serialize for ProcLine {
@@ -50,7 +53,7 @@ impl Serialize for ProcLine {
     /// included) and absent on every other event; `from_uid` only when set.
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut st = ser.serialize_struct("ProcLine", 13)?;
+        let mut st = ser.serialize_struct("ProcLine", 14)?;
         st.serialize_field("guest_t", &self.guest_t)?;
         st.serialize_field("n", &self.n)?;
         st.serialize_field("event", &self.event)?;
@@ -76,6 +79,9 @@ impl Serialize for ProcLine {
             st.serialize_field("from_uid", &self.from_uid)?;
         }
         st.serialize_field("sample", &self.sample)?;
+        if self.truncated {
+            st.serialize_field("truncated", &true)?;
+        }
         st.end()
     }
 }
@@ -111,6 +117,10 @@ pub struct FileLine {
     pub kind: FileKind,
     pub pid: Option<u32>,
     pub sample: bool,
+    /// Present (and `true`) only when `path` or `old_path` was cut to the
+    /// host's field limit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// A socket address attached to a syscall.
@@ -250,6 +260,88 @@ pub enum In {
 }
 
 /// Serializes one line, `\n`-terminated.
+/// Longest string field kept, in bytes: the host's own field limit.
+pub const MAX_FIELD: usize = 4096;
+/// The encoded line's budget, under the host's 64 KiB line limit with room
+/// for the `guest_t` and `n` filled in at send time.
+pub const MAX_LINE_BYTES: usize = 60 * 1024;
+
+/// Cuts `s` to at most `max` bytes on a character boundary; true if cut.
+pub fn cut(s: &mut String, max: usize) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    true
+}
+
+/// Bytes `b` takes inside a JSON string, escaped the way `serde_json`
+/// escapes it (a control byte without a short form takes six).
+fn escaped_len(b: u8) -> usize {
+    match b {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+        0..=0x1f => 6,
+        _ => 1,
+    }
+}
+
+/// The length of `s` as a JSON string, quotes included.
+pub fn json_str_len(s: &str) -> usize {
+    2 + s.bytes().map(escaped_len).sum::<usize>()
+}
+
+/// Cuts `s` on a character boundary so it takes at most `max` bytes as a
+/// JSON string, quotes included; true if cut.
+pub fn cut_encoded(s: &mut String, max: usize) -> bool {
+    if json_str_len(s) <= max {
+        return false;
+    }
+    let mut used = 2;
+    let mut end = 0;
+    for (i, c) in s.char_indices() {
+        let w: usize = s[i..i + c.len_utf8()].bytes().map(escaped_len).sum();
+        if used + w > max {
+            break;
+        }
+        used += w;
+        end = i + c.len_utf8();
+    }
+    s.truncate(end);
+    true
+}
+
+/// Removes about `over` encoded bytes from the end of `list`, measured
+/// once: whole entries (each with its separating comma) while more than
+/// one is left, then the first entry is cut rather than dropped, so a
+/// command keeps its name. Returns what is left of `over` (non-zero only
+/// once the list is empty); the caller re-measures, since the last comma
+/// may be counted once too often.
+pub fn pop_by_size(list: &mut Vec<String>, mut over: usize) -> usize {
+    while over > 0 {
+        match list.len() {
+            0 => break,
+            1 => {
+                let size = json_str_len(&list[0]);
+                if over + 2 >= size {
+                    list.clear();
+                    return over.saturating_sub(size);
+                }
+                cut_encoded(&mut list[0], size - over);
+                return 0;
+            }
+            _ => {
+                let x = list.pop().unwrap_or_default();
+                over = over.saturating_sub(json_str_len(&x) + 1);
+            }
+        }
+    }
+    over
+}
+
 pub fn encode(out: &Out) -> String {
     let mut s = serde_json::to_string(out).unwrap_or_default();
     s.push('\n');
@@ -281,6 +373,7 @@ mod tests {
             signal,
             from_uid: None,
             sample: true,
+            truncated: false,
         }
     }
 
@@ -373,6 +466,7 @@ mod tests {
             kind: FileKind::File,
             pid: Some(412),
             sample: true,
+            truncated: false,
         }));
         assert_eq!(
             s,
@@ -387,6 +481,7 @@ mod tests {
             kind: FileKind::File,
             pid: None,
             sample: true,
+            truncated: false,
         }));
         assert!(
             r.contains(
@@ -403,6 +498,7 @@ mod tests {
             kind: FileKind::Dir,
             pid: None,
             sample: false,
+            truncated: false,
         }));
         assert!(c.contains("\"event\":\"close_write\"") && c.contains("\"kind\":\"dir\""));
     }
@@ -442,5 +538,50 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sa, "{\"family\":\"inet\",\"addr\":\"1.2.3.4\",\"port\":80}");
+    }
+
+    #[test]
+    fn json_str_len_matches_serde_json() {
+        let all: String = (0u8..0x80).map(char::from).collect();
+        for s in [
+            "",
+            "abc",
+            "\u{1}\u{1f}\"\\\n\r\t\u{8}\u{c}\u{7f}",
+            "é€😀",
+            all.as_str(),
+        ] {
+            assert_eq!(
+                json_str_len(s),
+                serde_json::to_string(s).unwrap().len(),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cut_encoded_keeps_whole_chars_within_the_budget() {
+        let mut s = "\u{1}a\u{1}é".to_string();
+        assert!(!cut_encoded(&mut s, 100));
+        assert!(cut_encoded(&mut s, 2 + 6 + 1 + 5));
+        assert_eq!(s, "\u{1}a");
+        let mut s = "é".to_string();
+        assert!(cut_encoded(&mut s, 3));
+        assert_eq!(s, "", "never half a character");
+    }
+
+    #[test]
+    fn pop_by_size_drops_from_the_end_and_cuts_the_first() {
+        let mut l: Vec<String> = vec!["a".repeat(10), "b".repeat(10), "c".repeat(10)];
+        // Removing 13 bytes takes the last entry and its comma.
+        assert_eq!(pop_by_size(&mut l, 13), 0);
+        assert_eq!(l.len(), 2);
+        // A lone first entry is cut, not dropped.
+        let mut l = vec!["a".repeat(100)];
+        assert_eq!(pop_by_size(&mut l, 50), 0);
+        assert_eq!(json_str_len(&l[0]), 102 - 50);
+        // Asking for more than there is empties the list.
+        let mut l = vec!["a".repeat(10)];
+        assert_eq!(pop_by_size(&mut l, 50), 38);
+        assert!(l.is_empty());
     }
 }

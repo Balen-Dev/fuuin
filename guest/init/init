@@ -22,8 +22,17 @@ cmdparam() {
 # Hostname
 if [ -s /etc/hostname ]; then hostname "$(head -n1 /etc/hostname)"; else hostname localhost; fi
 
-# Clock and timezone (optional; the runner passes them from the host)
-T=$(cmdparam time); [ -n "$T" ] && date -s "@$T" >/dev/null 2>&1
+# Clock and timezone (optional; the runner passes them from the host).
+# `time` is the host's clock when it built the boot arguments; add the
+# seconds the kernel has been up since, so the guest clock does not lag by
+# the boot time.
+T=$(cmdparam time)
+if [ -n "$T" ]; then
+    UP=0; read -r UP _ 2>/dev/null </proc/uptime; UP=${UP%%.*}
+    case "$UP" in ''|*[!0-9]*) UP=0 ;; esac
+    case "$T" in *[!0-9]*) ;; *) T=$((T + UP)) ;; esac
+    date -s "@$T" >/dev/null 2>&1
+fi
 Z=$(cmdparam tz)
 if [ -n "$Z" ] && [ -f "/usr/share/zoneinfo/$Z" ]; then
     ln -sf "/usr/share/zoneinfo/$Z" /etc/localtime
@@ -48,7 +57,8 @@ fi
 
 # Guest helper: after the clock is set (it records boot time) and the /sample
 # mount, before any console login (it reads and deletes its key file at start).
-/usr/sbin/sysmond &
+# Its stdio is never the console.
+/usr/sbin/sysmond </dev/null >/dev/null 2>&1 &
 
 # Console user (USER=<name> in /etc/default/console, written by the runner)
 U=ubuntu
@@ -59,7 +69,7 @@ fi
 
 # Ctrl-Alt-Del (SIGINT to PID 1) and TERM: clean reboot
 shutdown_now() {
-    timeout -k 5 25 /usr/sbin/sysmond --flush
+    timeout -k 5 25 /usr/sbin/sysmond --flush </dev/null >/dev/null 2>&1
     sync
     umount -a -r 2>/dev/null
     sync

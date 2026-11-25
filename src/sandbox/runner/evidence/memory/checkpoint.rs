@@ -704,8 +704,18 @@ pub struct MemoryHooks<'c, 'a> {
     look: Look,
     clock: fn() -> i64,
     shutdown_checked: bool,
+    /// When the standing shutdown checkpoint ended, if the guest asked
+    /// for it (`guest_shutdown`).
+    guest_shutdown_at: Option<i64>,
     notes: Vec<String>,
 }
+
+/// Longest Firecracker may keep running after the guest's own
+/// `guest_shutdown` checkpoint for that checkpoint to stand as the final
+/// check: init's 25 s bound on the flush, plus unmount and reboot. The
+/// guest chose when to ask, so a guest that runs on past it could change
+/// the kernel unseen.
+pub const GUEST_SHUTDOWN_GRACE_S: i64 = 30;
 
 /// What the hooks leave for the runner once the console has ended.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -713,8 +723,25 @@ pub struct HooksOutcome {
     /// A `shutdown` checkpoint ran and the guest saw no Enter or tick
     /// after it (`final_check` is `done`).
     pub shutdown_checked: bool,
+    /// When that checkpoint ended (unix seconds), if it was the guest's
+    /// own `guest_shutdown` (not a typed shutdown).
+    pub guest_shutdown_at: Option<i64>,
     /// Notes for `meta.json`.
     pub notes: Vec<String>,
+}
+
+impl HooksOutcome {
+    /// For a guest whose Firecracker exited by itself, seen gone at
+    /// `exited_at` (unix seconds): `None` when the shutdown checkpoint
+    /// stands as the final check (a typed shutdown's always does; the
+    /// guest's own only when Firecracker exited within
+    /// [`GUEST_SHUTDOWN_GRACE_S`] of it), else how many seconds the guest
+    /// ran past its `guest_shutdown` checkpoint.
+    pub fn overran_guest_shutdown(&self, exited_at: i64) -> Option<i64> {
+        let at = self.guest_shutdown_at.filter(|_| self.shutdown_checked)?;
+        let ran = exited_at.saturating_sub(at);
+        (ran > GUEST_SHUTDOWN_GRACE_S).then_some(ran)
+    }
 }
 
 impl<'c, 'a> MemoryHooks<'c, 'a> {
@@ -732,6 +759,7 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
             look,
             clock: crate::clock::now_secs,
             shutdown_checked: false,
+            guest_shutdown_at: None,
             notes: Vec::new(),
         }
     }
@@ -753,6 +781,7 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
     pub fn finish(self) -> HooksOutcome {
         HooksOutcome {
             shutdown_checked: self.shutdown_checked,
+            guest_shutdown_at: self.guest_shutdown_at.filter(|_| self.shutdown_checked),
             notes: self.notes,
         }
     }
@@ -761,6 +790,7 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
     /// running at the next Enter or tick (a `shutdown -c`, a failed `sudo
     /// reboot`), so the final check is missed again until a later one.
     fn revoke_shutdown_check(&mut self) {
+        self.guest_shutdown_at = None;
         if std::mem::take(&mut self.shutdown_checked) {
             self.cp.set_final_check(FINAL_MISSED);
             self.write_log();
@@ -804,6 +834,8 @@ impl MemoryHooks<'_, '_> {
             Some(r) => self.cp.set_final_check(&format!("missed: {r}")),
         }
         self.shutdown_checked = true;
+        // Timed when the checkpoint ends: the guest runs on from there.
+        self.guest_shutdown_at = (trigger == "guest_shutdown").then(|| (self.clock)());
         (self.after(&e, true), e)
     }
 
@@ -1655,12 +1687,83 @@ ffff800008011000 T bar\n";
             );
             let out = h.finish();
             assert!(out.memory.shutdown_checked);
+            assert_eq!(out.memory.guest_shutdown_at, Some(1_700_000_000));
             let sd = out.shutdown.unwrap();
             assert_eq!(sd.checkpoint, "done");
         }
         assert_eq!(c.log().final_check, FINAL_DONE);
         assert_eq!(c.log().checkpoints[1].trigger, "guest_shutdown");
         assert_eq!(c.log().checkpoints.len(), 2);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn a_guest_shutdown_check_stands_only_if_firecracker_exits_within_30_s() {
+        let at = 1_700_000_000;
+        let guest = HooksOutcome {
+            shutdown_checked: true,
+            guest_shutdown_at: Some(at),
+            notes: Vec::new(),
+        };
+        assert_eq!(guest.overran_guest_shutdown(at), None);
+        assert_eq!(
+            guest.overran_guest_shutdown(at + GUEST_SHUTDOWN_GRACE_S),
+            None
+        );
+        assert_eq!(
+            guest.overran_guest_shutdown(at + GUEST_SHUTDOWN_GRACE_S + 1),
+            Some(31)
+        );
+        assert_eq!(guest.overran_guest_shutdown(at + 600), Some(600));
+        // A clock step backwards is not an overrun.
+        assert_eq!(guest.overran_guest_shutdown(at - 5), None);
+        // A typed shutdown's checkpoint always stands.
+        let typed = HooksOutcome {
+            shutdown_checked: true,
+            guest_shutdown_at: None,
+            notes: Vec::new(),
+        };
+        assert_eq!(typed.overran_guest_shutdown(at + 600), None);
+        // No standing shutdown checkpoint: nothing to judge.
+        assert_eq!(HooksOutcome::default().overran_guest_shutdown(at), None);
+    }
+
+    #[test]
+    fn a_typed_shutdown_or_an_enter_clears_the_guest_shutdown_time() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let (handle, mut peer) = guest_pair();
+        // The guest's checkpoint, then an Enter: revoked, no time kept.
+        let mut c = cp(&api, 64 * MIB);
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            read_line(&mut peer);
+            h.on_enter();
+            let out = h.finish().memory;
+            assert!(!out.shutdown_checked);
+            assert_eq!(out.guest_shutdown_at, None);
+        }
+        // The guest's checkpoint, then a typed shutdown: the typed one stands.
+        let mut c = cp(&api, 64 * MIB);
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            read_line(&mut peer);
+            h.on_shutdown_command();
+            let out = h.finish().memory;
+            assert!(out.shutdown_checked);
+            assert_eq!(out.guest_shutdown_at, None);
+        }
         drop(ev);
         let _ = std::fs::remove_dir_all(&api.dir);
     }

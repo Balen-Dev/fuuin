@@ -843,7 +843,10 @@ mod tests {
     impl Guest {
         fn connect(path: &std::path::Path) -> Guest {
             let s = UnixStream::connect(path).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // macOS refuses (EINVAL) a timeout on a socket the listener has
+            // already shut down (a turned-away newcomer); such a socket
+            // reads EOF at once anyway.
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
             Guest {
                 w: s.try_clone().unwrap(),
                 r: BufReader::new(s),

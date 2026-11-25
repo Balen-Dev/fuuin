@@ -7,7 +7,7 @@
 //! socket family. Tests inject a `UnixStream::pair()`.
 
 use std::collections::{HashSet, VecDeque};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -244,7 +244,7 @@ pub fn run(
     key: Option<String>,
     mut connect: impl FnMut() -> io::Result<UnixStream>,
 ) {
-    let boot = clock::guest_now();
+    let boot = boot_id();
     let mut backoff = Backoff::new();
     loop {
         if let Ok(stream) = connect() {
@@ -257,6 +257,25 @@ pub fn run(
         }
         thread::sleep(backoff.next());
     }
+}
+
+/// This helper start's id for the hello: 64 random bits from
+/// `/dev/urandom` as 16 hex digits, so two starts within the same second
+/// never look like one boot. Falls back to the clock's nanoseconds if
+/// `/dev/urandom` cannot be read.
+pub fn boot_id() -> String {
+    let mut b = [0u8; 8];
+    let random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok();
+    let v = if random {
+        u64::from_ne_bytes(b)
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    };
+    format!("{v:016x}")
 }
 
 fn reader(outbox: Arc<Outbox>, stream: UnixStream, generation: u64) {
@@ -309,7 +328,11 @@ fn session(
     };
     let read_half = stream.try_clone()?;
     let ob = Arc::clone(outbox);
-    thread::spawn(move || reader(ob, read_half, generation));
+    // A failed spawn (threads or pids exhausted) drops this connection and
+    // reconnects after the backoff, never panics.
+    thread::Builder::new()
+        .name("reader".into())
+        .spawn(move || reader(ob, read_half, generation))?;
 
     let result = pump(outbox, &mut stream, backoff);
     let _ = stream.shutdown(Shutdown::Both);
@@ -468,6 +491,7 @@ mod tests {
             signal: None,
             from_uid: None,
             sample: true,
+            truncated: false,
         };
         encode(&Out::Proc(l)).trim_end().to_string()
     }
@@ -523,6 +547,17 @@ mod tests {
         let hello = h.read_json();
         h.say(&format!("{{\"c\":\"hello\",\"seen\":{seen}}}"));
         hello
+    }
+
+    #[test]
+    fn boot_id_is_random_hex() {
+        let a = boot_id();
+        assert_eq!(a.len(), 16);
+        assert!(
+            a.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_ne!(a, boot_id(), "two starts in the same second differ");
     }
 
     #[test]

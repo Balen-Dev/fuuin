@@ -40,7 +40,9 @@ use std::time::{Duration, Instant};
 
 use crate::clock;
 use crate::procs::is_ours;
-use crate::proto::{self, CtlLine, Out, Sockaddr, Stream, SysLine};
+use crate::proto::{
+    self, CtlLine, MAX_FIELD, MAX_LINE_BYTES, Out, Sockaddr, Stream, SysLine, cut, pop_by_size,
+};
 use crate::tree::Pids;
 
 /// The traced syscalls and their aarch64 numbers (include/uapi/asm-generic/
@@ -402,28 +404,10 @@ impl Event {
     }
 }
 
-/// Longest string field kept, in bytes: the host's own field limit.
-const MAX_FIELD: usize = 4096;
 /// Most `paths` kept (the host keeps 256; one syscall names a few).
 const MAX_PATH_ITEMS: usize = 256;
 /// `paths` kept once the line is over [`MAX_LINE_BYTES`].
 const MAX_PATH_ITEMS_OVER: usize = 16;
-/// The encoded line's budget, under the host's 64 KiB line limit with room
-/// for the `guest_t` and `n` filled in at send time.
-pub const MAX_LINE_BYTES: usize = 60 * 1024;
-
-/// Cuts `s` to at most `max` bytes on a character boundary; true if cut.
-fn cut(s: &mut String, max: usize) -> bool {
-    if s.len() <= max {
-        return false;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
-    true
-}
 
 fn encoded_len(line: &SysLine) -> usize {
     proto::encode(&Out::Sys(line.clone())).len()
@@ -433,9 +417,10 @@ fn encoded_len(line: &SysLine) -> usize {
 /// `truncated` on any cut. Every field is cut to [`MAX_FIELD`] bytes and
 /// `paths` to [`MAX_PATH_ITEMS`], so the host never cuts silently. A line
 /// still over [`MAX_LINE_BYTES`] (escaping makes a control byte six bytes
-/// of JSON) then loses `argv` entries from the end, keeps
-/// [`MAX_PATH_ITEMS_OVER`] paths, and finally has its longest string field
-/// halved until it fits.
+/// of JSON) then loses `argv` entries from the end (by encoded size,
+/// measured once; a lone first entry is cut instead), keeps [`MAX_PATH_ITEMS_OVER`] paths, and finally has
+/// its longest string field halved until it fits. The line is re-encoded
+/// a bounded number of times, never once per `argv` entry.
 fn bound(line: &mut SysLine) {
     let mut t = false;
     t |= cut(&mut line.comm, MAX_FIELD);
@@ -456,9 +441,17 @@ fn bound(line: &mut SysLine) {
             t |= cut(x, MAX_FIELD);
         }
     }
+    let over = encoded_len(line).saturating_sub(MAX_LINE_BYTES);
+    if over > 0
+        && let Some(a) = line.argv.as_mut()
+    {
+        t = true;
+        pop_by_size(a, over);
+    }
     while encoded_len(line) > MAX_LINE_BYTES {
         t = true;
         if let Some(a) = line.argv.as_mut().filter(|a| !a.is_empty()) {
+            // Only the miscounted last comma can leave one entry too many.
             a.pop();
             continue;
         }

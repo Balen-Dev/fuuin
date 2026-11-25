@@ -34,6 +34,9 @@ mod sender;
 mod tree;
 
 fn main() {
+    // Never print to the console: the default hook writes panic messages to
+    // stderr, which may be the guest console.
+    std::panic::set_hook(Box::new(|_| {}));
     if std::env::args().any(|a| a == "--flush") {
         std::process::exit(control::flush());
     }

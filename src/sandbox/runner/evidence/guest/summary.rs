@@ -36,6 +36,11 @@ pub const DEATH_GRACE_S: i64 = 15;
 
 /// A guest whose last heartbeat is older than this at detach went quiet.
 pub const QUIET_S: i64 = 15;
+/// A helper that has not connected this long after the login line never
+/// connected; sooner, its absence is not judged.
+pub const NEVER_CONNECTED_AFTER_LOGIN_S: i64 = 30;
+/// The `meta.json` note for a helper that never connected.
+pub const NEVER_CONNECTED_NOTE: &str = "the guest helper never connected";
 
 /// Most mismatched symbols listed in `guest.json.kallsyms.examples`.
 pub const MAX_KSYM_EXAMPLES: usize = 20;
@@ -225,7 +230,7 @@ pub struct GuestSummary {
     pub reconnects_after_checkpoint: u64,
     /// The helper's version from its last v1 hello.
     pub helper: Option<String>,
-    /// The guest boot time from its last v1 hello (guest clock).
+    /// The helper start id from its last v1 hello (random hex).
     pub boot: Option<String>,
     pub last_heartbeat: Option<Heartbeat>,
     /// Lines written per stream (`ksym`: lines, including the end marker).
@@ -281,6 +286,18 @@ pub struct GuestSummary {
     pub shutdown: Option<ShutdownRecord>,
     /// How the sync at detach went; set by the runner.
     pub sync_at_detach: Option<SyncOutcome>,
+    /// When the console showed the guest's login line (unix seconds); set
+    /// by the runner, `None` when no login was seen.
+    pub login: Option<i64>,
+}
+
+/// The note for a sync at detach that timed out (the runner shows it on
+/// the rail as it happens; `notes` repeats it for `meta.json`).
+pub fn sync_timed_out_note() -> String {
+    format!(
+        "guest sync at detach timed out after {} s",
+        SYNC_TIMEOUT.as_secs()
+    )
 }
 
 impl GuestSummary {
@@ -481,7 +498,18 @@ impl GuestSummary {
             return out;
         }
         if self.never_connected() {
-            add("the guest helper never connected".into());
+            match (self.login, self.finished) {
+                (Some(l), Some(end)) if end - l >= NEVER_CONNECTED_AFTER_LOGIN_S => {
+                    add(NEVER_CONNECTED_NOTE.into());
+                }
+                // Logged in, but too recently to judge.
+                (Some(_), _) => {}
+                // No login line: the guest never got that far, or nothing
+                // watched the console for one.
+                (None, _) => add(format!(
+                    "{NEVER_CONNECTED_NOTE} (no console login was seen)"
+                )),
+            }
         }
         if let (Some(t), Some(end)) = (self.last_disconnect(), self.finished)
             && end - t > DEATH_GRACE_S
@@ -548,11 +576,39 @@ impl GuestSummary {
                 "guest audit tampered with {more} more time(s); the syscall trace may be incomplete"
             ));
         }
-        if self.sync_at_detach == Some(SyncOutcome::TimedOut) {
+        if self.bad_lines > 0 {
             add(format!(
-                "guest sync at detach timed out after {} s",
-                SYNC_TIMEOUT.as_secs()
+                "the guest helper sent {} bad line(s) (over the 64 KiB line limit or not a known shape); they were dropped",
+                self.bad_lines
             ));
+        }
+        for stream in ["proc", "file"] {
+            let missing = self
+                .gaps
+                .iter()
+                .filter(|g| g.stream == stream)
+                .map(|g| g.to.saturating_sub(g.from).saturating_add(1))
+                .fold(0u64, u64::saturating_add);
+            let reported = self.ctl.gap.get(stream).copied().unwrap_or(0);
+            if missing > 0 || reported > 0 {
+                add(format!(
+                    "guest {stream} lines missing: {missing} never arrived, the helper reported dropping {reported}; see guest.json gaps"
+                ));
+            }
+        }
+        if self.gaps_dropped > 0 {
+            add(format!(
+                "{} more guest line gap(s) not listed in guest.json",
+                self.gaps_dropped
+            ));
+        }
+        for (stream, n) in &self.ctl.overflow {
+            add(format!(
+                "guest {stream} capture overflowed in the guest kernel {n} time(s); events were lost"
+            ));
+        }
+        if self.sync_at_detach == Some(SyncOutcome::TimedOut) {
+            add(sync_timed_out_note());
         }
         for n in &self.notes {
             add(n.clone());
@@ -723,7 +779,10 @@ mod tests {
         ] {
             assert!(!ev.dir().join(f).exists(), "{f} not created");
         }
-        assert_eq!(sum.notes(), ["the guest helper never connected"]);
+        assert_eq!(
+            sum.notes(),
+            ["the guest helper never connected (no console login was seen)"]
+        );
 
         // Setup failed: the reason, and no note of its own (the runner
         // already made one).
@@ -1007,7 +1066,10 @@ ffff800009000000 D some_data\n";
         let mut s = GuestSummary::default();
         s.judge_kallsyms("", &kmap());
         assert_eq!(s.to_json()["kallsyms"]["status"], "missing");
-        assert_eq!(s.notes(), ["the guest helper never connected"]);
+        assert_eq!(
+            s.notes(),
+            ["the guest helper never connected (no console login was seen)"]
+        );
     }
 
     #[test]
@@ -1172,5 +1234,68 @@ ffff800009000000 D some_data\n";
             &"guest syscall trace lost 10 event(s) in the guest (ring 3, incomplete 2, audit backlog 5; the last two are guest-wide and may include non-sample events)"
                 .to_string()
         ));
+    }
+
+    #[test]
+    fn never_connected_is_noted_only_30_s_after_login() {
+        let at = |login: Option<i64>, end: i64| GuestSummary {
+            login,
+            finished: Some(end),
+            ..Default::default()
+        };
+        assert!(
+            at(Some(T0), T0 + 29).notes().is_empty(),
+            "too soon to judge"
+        );
+        assert_eq!(at(Some(T0), T0 + 30).notes(), [NEVER_CONNECTED_NOTE]);
+        assert_eq!(
+            at(None, T0 + 5).notes(),
+            ["the guest helper never connected (no console login was seen)"]
+        );
+        // guest.json records the absence either way.
+        assert_eq!(
+            at(Some(T0), T0 + 1).to_json()["absent"],
+            "the helper never connected"
+        );
+        // A helper that did connect gets no such note.
+        let mut c = connected();
+        c.login = Some(T0 - 100);
+        assert!(!c.notes().iter().any(|n| n.contains("never connected")));
+    }
+
+    #[test]
+    fn bad_lines_gaps_and_overflow_are_noted() {
+        let notes = connected().notes();
+        let has = |want: &str| notes.iter().any(|n| n == want);
+        assert!(has(
+            "the guest helper sent 2 bad line(s) (over the 64 KiB line limit or not a known shape); they were dropped"
+        ));
+        assert!(has(
+            "guest proc lines missing: 2 never arrived, the helper reported dropping 1; see guest.json gaps"
+        ));
+        assert!(has(
+            "guest file lines missing: 0 never arrived, the helper reported dropping 4; see guest.json gaps"
+        ));
+        assert!(has(
+            "guest file capture overflowed in the guest kernel 2 time(s); events were lost"
+        ));
+        assert!(has(
+            "guest proc capture overflowed in the guest kernel 1 time(s); events were lost"
+        ));
+        let mut s = connected();
+        s.gaps_dropped = 3;
+        assert!(
+            s.notes()
+                .contains(&"3 more guest line gap(s) not listed in guest.json".to_string())
+        );
+        // None of them for a clean session.
+        let mut clean = connected();
+        clean.bad_lines = 0;
+        clean.gaps.clear();
+        clean.ctl.gap.clear();
+        clean.ctl.overflow.clear();
+        assert!(!clean.notes().iter().any(|n| n.contains("bad line")
+            || n.contains("lines missing")
+            || n.contains("overflowed")));
     }
 }
