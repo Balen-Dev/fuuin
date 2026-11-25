@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// GitHub release tag that hosts the kernel, rootfs and persona artifacts.
-pub const GUEST_RELEASE_TAG: &str = "guest-v1";
+pub const GUEST_RELEASE_TAG: &str = "guest-v2";
 
 /// One pinned artifact: file name and expected lowercase hex SHA-256.
 pub struct ArtifactSpec {
@@ -37,7 +37,7 @@ static AARCH64: Manifest = Manifest {
     },
     rootfs: ArtifactSpec {
         name: "rootfs-aarch64.ext4",
-        sha256: "2dec7a2f985a652057118402cb408ec7f4f105d2f2eef84ac72e305b1ae055d6",
+        sha256: "b9886de8c1fecdba0edc5e6ffca4c1238fb347eedfc84d6452a647a1a159da68",
     },
     persona: Some(ArtifactSpec {
         name: "persona-aarch64.tar",
@@ -1450,11 +1450,11 @@ mod tests {
     fn guest_url_points_at_the_pinned_release() {
         assert_eq!(
             guest_artifact_url("vmlinux-aarch64"),
-            "https://github.com/Balen-Dev/fuuin/releases/download/guest-v1/vmlinux-aarch64"
+            "https://github.com/Balen-Dev/fuuin/releases/download/guest-v2/vmlinux-aarch64"
         );
         let m = manifest_for("aarch64").unwrap();
         for spec in [&m.kernel, &m.rootfs, m.persona.as_ref().unwrap()] {
-            assert!(guest_artifact_url(spec.name).contains("/guest-v1/"));
+            assert!(guest_artifact_url(spec.name).contains("/guest-v2/"));
         }
     }
 

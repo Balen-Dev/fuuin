@@ -376,16 +376,19 @@ git push origin v0.1.0
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the full CI (fmt, clippy, test, builds), and publishes a GitHub Release with `fuuin-linux-x86_64`, `fuuin-linux-aarch64`, `fuuin-macos-aarch64` and their `SHA256SUMS`. `scripts/install-linux.sh --release` downloads from it.
 
-**Guest artifacts (`guest-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. The runner downloads them from the release named by `GUEST_RELEASE_TAG` in `src/sandbox/runner/assets.rs` (`guest-v1`) and uses each one only if its SHA-256 matches the checksum embedded there. The kernel symbol map for the memory check is not a release artifact: `guest/make-kernel-symbols.sh` writes it to `guest/kernel-symbols-aarch64.txt`, which is committed and compiled into every build (`EMBEDDED` in `src/sandbox/runner/evidence/memory/symbols.rs`, checked against its pinned checksum by a unit test). A new kernel needs a new map. To publish the three downloaded artifacts:
+**Guest artifacts (`guest-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. The runner downloads them from the release named by `GUEST_RELEASE_TAG` in `src/sandbox/runner/assets.rs` (`guest-v2`) and uses each one only if its SHA-256 matches the checksum embedded there. The kernel symbol map for the memory check is not a release artifact: `guest/make-kernel-symbols.sh` writes it to `guest/kernel-symbols-aarch64.txt`, which is committed and compiled into every build (`EMBEDDED` in `src/sandbox/runner/evidence/memory/symbols.rs`, checked against its pinned checksum by a unit test). A new kernel needs a new map. To publish the three downloaded artifacts:
 
 ```sh
 (cd guest/out && shasum -a 256 -c SHA256SUMS)   # must match the checksums in assets.rs
-gh release create guest-v1 guest/out/vmlinux-aarch64 guest/out/rootfs-aarch64.ext4 \
+gh release create guest-v2 guest/out/vmlinux-aarch64 guest/out/rootfs-aarch64.ext4 \
   guest/out/persona-aarch64.tar guest/out/SHA256SUMS \
-  --target main --title "Guest artifacts v1" --notes "Guest kernel, rootfs and persona pack for aarch64." --latest=false
+  --target <full 40-hex commit id> --title "Guest artifacts v2" \
+  --notes "Guest kernel, rootfs (with the sysmond helper) and persona pack for aarch64." --latest=false
 ```
 
-A rebuilt guest changes its checksums, so it ships as a new tag (`guest-v2`) together with a Fuuin release whose `assets.rs` carries the new tag and checksums. Never replace files in an existing guest release: binaries already in use would reject them.
+The target is the full commit id the image was built from (GitHub rejects a short id), and that commit must already be pushed.
+
+A rebuilt guest changes its checksums, so it ships as a new tag (`guest-v3` next) together with a Fuuin release whose `assets.rs` carries the new tag and checksums. Never replace files in an existing guest release: binaries already in use would reject them.
 
 ## License
 

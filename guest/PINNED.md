@@ -27,9 +27,11 @@ object was downloaded (2026-11-21); there is no upstream signature check.
 - Enable with the shell function `devtools` (defined in `/etc/profile.d/devtools.sh`, exported for bash); the banner (`/etc/motd`) names it.
 - Left on PATH by design: bash, curl, python3, file, ps/procps, ip, su, useradd.
 
-## Built artifacts (aarch64, 2026-11-21, not committed)
+## Built artifacts (aarch64, not committed)
 
-- `rootfs-aarch64.ext4` sha256 `2dec7a2f985a652057118402cb408ec7f4f105d2f2eef84ac72e305b1ae055d6`, 268435456 bytes apparent (256 MiB, sparse), ~101 MiB content, no journal
+Published in the `guest-v2` release (`GUEST_RELEASE_TAG = "guest-v2"`, 2026-11-25, tag at commit `28ed778`). The kernel and persona pack are unchanged from `guest-v1` and re-hosted under the new tag; only the rootfs changed (it now carries the `sysmond` helper, see Guest-v2 below).
+
+- `rootfs-aarch64.ext4` sha256 `b9886de8c1fecdba0edc5e6ffca4c1238fb347eedfc84d6452a647a1a159da68` (2026-11-25), 268435456 bytes apparent (256 MiB, sparse), no journal. The `guest-v1` rootfs was `2dec7a2f985a652057118402cb408ec7f4f105d2f2eef84ac72e305b1ae055d6` (2026-11-21).
 - `vmlinux-aarch64`: as above
 - `persona-aarch64.tar` sha256 `7b81c35177f4ffd32675537ca85cad0691cf9479e5922fa62b3e46d891f12984`, 552960 bytes, uncompressed GNU tar (numeric owners, all 0:0, mtimes backdated 2 to 330 days). The opt-in `--lived-in` pack, built by `guest/persona/build-persona.sh` (GNU tar + python3; on macOS it runs inside the Lima VM). Non-reproducible like the rootfs: file mtimes follow the build date (content is seeded). Benign filler only. Home contents sit under `home/__user__/`; `__user__` and `__host__` in `/var/log` text and `__user__` in wtmp are filled in by the runner. The `fallocate` disk filler is not in the tar; the runner adds it.
 
@@ -50,7 +52,7 @@ object was downloaded (2026-11-21); there is no upstream signature check.
 - How produced: `bash guest/make-kernel-symbols.sh` on the Mac (runs the command inside the Lima VM `fuuin` and copies the result to `guest/kernel-symbols-aarch64.txt`, which is committed). Then rebuild: the map is compiled into the binary.
 - sha256: `3957ab1c9ada5a37550407f861de3319f27e11eda91b44b091523cf8daa8079f` (`EMBEDDED_SHA256` in `src/sandbox/runner/evidence/memory/symbols.rs`; a unit test checks the committed file against it)
 - Size: 1677348 bytes
-- Release: none. The map is embedded in every build (`include_str!`), never downloaded. The kernel, rootfs and persona pack above stay in `guest-v1` (`GUEST_RELEASE_TAG = "guest-v1"`).
+- Release: none. The map is embedded in every build (`include_str!`), never downloaded. The kernel, rootfs and persona pack above are downloaded from `guest-v2`.
 - Format note: only the `Kernel code` and `Kernel data` iomem lines are required. The arm64 guest kernel registers no `Kernel rodata` or `Kernel bss` lines (its `Kernel code` runs from `_stext` through `.rodata`, its `Kernel data` from `_sdata` through `.bss`), so the parser locates `.rodata` from the `__start_rodata`/`__end_rodata` symbols (else `_etext`), and anchors virtual addresses on `_stext`.
 
 ## Guest-v2
@@ -60,4 +62,4 @@ object was downloaded (2026-11-21); there is no upstream signature check.
 - Protocol: the helper speaks protocol version 1 (`"v":1` in its hello), and the published `guest-v2` helper will speak v1 for as long as that image exists. A helper that gets no host hello back retries silently forever, so any future host must keep accepting v1 hellos (a later protocol is an addition next to v1, never a replacement).
 - `/tmp` is no longer tmpfs (it is a plain 1777 root directory on the root fs, empty in the image), so files a sample drops there also show in `filesystem.json`. `/run` and `/dev/shm` stay tmpfs; on kernel 6.1.155 the helper's fanotify filesystem marks work on them (checked in the guest: non-zero fsid, no degraded mounts).
 - `/etc/sysmond.key`: written by the runner into each session's rootfs copy, root 0600, per session. The helper reads it once at start and unlinks it. It must not exist in the built image (verify-rootfs checks). No key value is recorded anywhere.
-- The rootfs hash and `GUEST_RELEASE_TAG` flip to `guest-v2` only at release; `assets.rs` stays on `guest-v1` until then.
+- Released as `guest-v2`; `assets.rs` pins its tag and rootfs hash. A gitleaks scan of the image reports one `private-key` match: it is the `file` command's compiled magic database (signature strings such as "OpenSSH private key (with password)" after a bare `BEGIN ... PRIVATE KEY` header, no key body), not a key.
