@@ -72,6 +72,14 @@ pub struct NetIface {
     pub mac: String,
 }
 
+/// A virtio-vsock device. Firecracker connects a guest connection to host
+/// port `P` to the Unix socket `<uds_path>_P` (chroot-relative).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VsockSpec {
+    pub guest_cid: u32,
+    pub uds_path: String,
+}
+
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Action {
     pub action_type: String,
@@ -94,6 +102,8 @@ pub struct VmConfig {
     pub track_dirty_pages: bool,
     /// The guest's `eth0`. The tap must exist before `InstanceStart`.
     pub net: Option<NetIface>,
+    /// The guest helper's channel to the host.
+    pub vsock: Option<VsockSpec>,
 }
 
 impl VmConfig {
@@ -149,6 +159,9 @@ impl VmConfig {
                 }),
             ));
         }
+        if let Some(v) = &self.vsock {
+            reqs.push(("/vsock".to_string(), json(v)));
+        }
         if let Some(n) = &self.net {
             reqs.push((
                 "/network-interfaces/eth0".to_string(),
@@ -168,6 +181,17 @@ impl VmConfig {
 /// keeps the kernel's informational messages off the console (and makes the
 /// boot faster, since every console line goes through an emulated UART); it
 /// is an ordinary setting on stock distribution kernels.
+///
+/// `audit=1` turns kernel audit on from boot, so every process, including
+/// those started before the guest helper registers as the audit daemon, can
+/// be traced. Until the helper registers (or after it is gone) the kernel
+/// prints audit records to the console: `audit: type=…` at `KERN_NOTICE`,
+/// lost-record and backlog warnings at `KERN_WARNING`, all rate-limited by
+/// `printk_ratelimit`. With no rules loaded that is only the init record.
+/// A quiet boot pins `loglevel=4` (what `quiet` already means on a stock
+/// config), so the console shows `KERN_ERR` and worse only: no audit record
+/// or warning, even in a flood, while a kernel panic (`KERN_EMERG`, and
+/// oopses switch the console to verbose anyway) still reaches it.
 pub(crate) fn boot_args(
     tz: Option<&str>,
     epoch_secs: u64,
@@ -181,8 +205,9 @@ pub(crate) fn boot_args(
     } else {
         String::from(BOOT_LINE)
     };
+    s.push_str(" audit=1");
     if quiet {
-        s.push_str(" quiet");
+        s.push_str(" quiet loglevel=4");
     }
     if let Some(tz) = tz.filter(|t| valid_tz(t)) {
         s.push_str(" tz=");
@@ -345,6 +370,33 @@ pub struct Firecracker {
     child: Child,
     jail: JailSpec,
     exited: Option<ExitStatus>,
+    /// Why the vsock device could not be added; the VM runs without it.
+    vsock_error: Option<String>,
+}
+
+/// Whether a failed configuration request may be skipped: only the vsock
+/// device, which carries guest-reported evidence the session can do
+/// without. Machine, boot source, drives and network are fatal.
+pub fn optional_request(path: &str) -> bool {
+    path == "/vsock"
+}
+
+/// Sends `reqs` in order with `put`. The first error on a required request
+/// is returned; an optional one's error is kept and returned as
+/// `Ok(Some(_))` once the rest succeeded.
+fn configure(
+    reqs: &[(String, String)],
+    mut put: impl FnMut(&str, &str) -> io::Result<()>,
+) -> io::Result<Option<io::Error>> {
+    let mut skipped = None;
+    for (path, body) in reqs {
+        match put(path, body) {
+            Ok(()) => {}
+            Err(e) if optional_request(path) => skipped = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(skipped)
 }
 
 impl Firecracker {
@@ -413,14 +465,15 @@ impl Firecracker {
             child,
             jail: jail.clone(),
             exited: None,
+            vsock_error: None,
         };
-        let configured = fc.wait_for_socket(Duration::from_secs(10)).and_then(|()| {
-            let sock = jail.api_socket();
-            vm.api_requests()
-                .iter()
-                .try_for_each(|(path, body)| api_put(&sock, path, body))
-        });
-        configured.map_err(|e| fc.with_log(e))?;
+        let sock = jail.api_socket();
+        let configured = fc
+            .wait_for_socket(Duration::from_secs(10))
+            .and_then(|()| configure(&vm.api_requests(), |path, body| api_put(&sock, path, body)));
+        fc.vsock_error = configured
+            .map_err(|e| fc.with_log(e))?
+            .map(|e| e.to_string());
         Ok(fc)
     }
 
@@ -448,6 +501,11 @@ impl Firecracker {
     /// Appends the tail of Firecracker's log to `e`.
     fn with_log(&self, e: io::Error) -> io::Error {
         with_log(&self.jail, e)
+    }
+
+    /// Why the vsock device was left out, if it was asked for and refused.
+    pub fn vsock_error(&self) -> Option<&str> {
+        self.vsock_error.as_deref()
     }
 
     /// Mutable access to the child (to take piped stdin/stdout).
@@ -655,6 +713,7 @@ mod tests {
                 tap: "fc-a1b2c3".into(),
                 mac: "3c:fd:fe:12:34:56".into(),
             }),
+            vsock: None,
         }
     }
 
@@ -738,6 +797,77 @@ mod tests {
         assert_eq!(v[4]["iface_id"], "eth0");
         assert_eq!(v[4]["guest_mac"], "3c:fd:fe:12:34:56");
         assert_eq!(v[4]["host_dev_name"], "fc-a1b2c3");
+
+        // The vsock device goes after the drives, before the NIC.
+        let mut vm = sample_vm(args(None, 1));
+        vm.vsock = Some(VsockSpec {
+            guest_cid: 3,
+            uds_path: "/vsock/v.sock".into(),
+        });
+        let reqs = vm.api_requests();
+        let paths: Vec<&str> = reqs.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/machine-config",
+                "/boot-source",
+                "/drives/rootfs",
+                "/drives/data",
+                "/vsock",
+                "/network-interfaces/eth0"
+            ]
+        );
+        assert_eq!(reqs[4].1, r#"{"guest_cid":3,"uds_path":"/vsock/v.sock"}"#);
+    }
+
+    #[test]
+    fn only_a_vsock_failure_is_skipped() {
+        assert!(optional_request("/vsock"));
+        for p in [
+            "/machine-config",
+            "/boot-source",
+            "/drives/rootfs",
+            "/drives/data",
+            "/network-interfaces/eth0",
+        ] {
+            assert!(!optional_request(p), "{p}");
+        }
+        let mut vm = sample_vm(args(None, 1));
+        vm.vsock = Some(VsockSpec {
+            guest_cid: 3,
+            uds_path: "/vsock/v.sock".into(),
+        });
+        let reqs = vm.api_requests();
+
+        // The vsock PUT fails: the rest still go out, the error is kept.
+        let mut sent = Vec::new();
+        let r = configure(&reqs, |p, _| {
+            sent.push(p.to_string());
+            if p == "/vsock" {
+                Err(io::Error::other("bind /vsock/v.sock: permission denied"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(sent.len(), reqs.len());
+        assert!(r.unwrap().to_string().contains("permission denied"));
+
+        // Any other failure is fatal, and stops there.
+        let mut sent = Vec::new();
+        let r = configure(&reqs, |p, _| {
+            sent.push(p.to_string());
+            if p == "/drives/data" {
+                Err(io::Error::other("no such file"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r.is_err());
+        assert_eq!(sent.last().map(String::as_str), Some("/drives/data"));
+
+        // All fine: nothing skipped.
+        assert!(configure(&reqs, |_, _| Ok(())).unwrap().is_none());
     }
 
     #[test]
@@ -832,6 +962,19 @@ mod tests {
         assert!(r.contains(&format!("Content-Length: {}\r\n", body.len())));
         assert!(r.ends_with(&format!("\r\n\r\n{body}")));
         assert_eq!(format_put("/a", "{}"), format_request("PUT", "/a", "{}"));
+    }
+
+    #[test]
+    fn boot_args_turn_audit_on_and_keep_its_records_off_a_quiet_console() {
+        let g = gnet(crate::cli::NetChoice::Off);
+        let words = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
+        let quiet = words(&boot_args(None, 1, &g, true, false));
+        let loud = words(&boot_args(None, 1, &g, false, false));
+        for w in [&quiet, &loud] {
+            assert!(w.contains(&"audit=1".to_string()), "{w:?}");
+        }
+        assert!(quiet.contains(&"loglevel=4".to_string()), "{quiet:?}");
+        assert!(!loud.iter().any(|w| w.starts_with("loglevel=")), "{loud:?}");
     }
 
     #[test]

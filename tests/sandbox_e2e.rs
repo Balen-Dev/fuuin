@@ -10,6 +10,16 @@
 //! `~/.config/fuuin` is never touched. The tests take a lock and run one at
 //! a time: they share the VM, and one of them kills Firecracker there.
 //!
+//! A plain detach run with the development guest image checks the guest
+//! helper end to end: `processes.jsonl` has the sample's start,
+//! `file_events.jsonl` a file the console created, and `guest.json` a
+//! connected, untampered channel, the guest's kallsyms matching the
+//! built-in map, and a sync at detach; `syscalls.jsonl` has the sample's
+//! `execve` from kernel audit, with no syscall loss in the guest. A memory-check run where the guest
+//! powers itself off (a line that is not a typed shutdown command) checks
+//! the helper's shutdown request: a `guest_shutdown` checkpoint, recorded in
+//! `memory.json` and `guest.json`.
+//!
 //! Every run also checks the derived report: `report.json` has a verdict band
 //! and all twelve signs, and `report.html` names the session folder. The
 //! memory-check runs expect `kernel_modified` clear; the killed run expects
@@ -27,6 +37,13 @@
 //! persona pack) in a directory inside the VM and run with its path in the
 //! environment, which the front passes on to the runner:
 //!   FUUIN_ASSET_DIR=/path/in/the/vm cargo test --test sandbox_e2e -- --ignored --nocapture
+//!
+//! The guest helper ships in a rootfs newer than the published one: until
+//! it is released, build it (`guest/build-rootfs.sh`), copy it with the
+//! kernel and persona pack into that directory, and pass its SHA-256 too
+//! (the runs then carry the `development guest image` note):
+//!   FUUIN_ASSET_DIR=/path/in/the/vm FUUIN_DEV_ROOTFS_SHA256=<sha256> \
+//!     cargo test --test sandbox_e2e -- --ignored --nocapture
 //!
 //! The front runs under a pseudo-terminal (`forkpty`) so the session sees a
 //! real TTY end to end: front, `limactl shell`, ssh, sudo, runner, bridge.
@@ -328,8 +345,21 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
-/// A plain-mode sandbox run of `sample` with `home` as `FUUIN_HOME`.
+/// `FUUIN_ASSET_DIR` and `FUUIN_DEV_ROOTFS_SHA256` from the test's own
+/// environment, to pass on to the front (see the module docs).
+fn asset_env() -> Vec<(&'static str, String)> {
+    ["FUUIN_ASSET_DIR", "FUUIN_DEV_ROOTFS_SHA256"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)))
+        .collect()
+}
+
+/// A plain-mode sandbox run of `sample` with `home` as `FUUIN_HOME`; the
+/// asset variables are passed on.
 fn spawn_plain(sample: &Path, home: &Path) -> PtyChild {
+    let assets = asset_env();
+    let mut env = vec![("FUUIN_PLAIN", "1"), ("FUUIN_HOME", s(home))];
+    env.extend(assets.iter().map(|(k, v)| (*k, v.as_str())));
     PtyChild::spawn(
         fuuin(),
         &[
@@ -341,19 +371,17 @@ fn spawn_plain(sample: &Path, home: &Path) -> PtyChild {
             "--hostname",
             "web-07",
         ],
-        &[("FUUIN_PLAIN", "1"), ("FUUIN_HOME", s(home))],
+        &env,
         &[],
     )
 }
 
-/// A plain-mode run with `--memory-check end`; `FUUIN_ASSET_DIR` from the
-/// test's own environment is passed on (see the module docs).
+/// A plain-mode run with `--memory-check end`; the asset variables are
+/// passed on.
 fn spawn_memory(sample: &Path, home: &Path) -> PtyChild {
-    let asset_dir = std::env::var("FUUIN_ASSET_DIR").ok();
+    let assets = asset_env();
     let mut env = vec![("FUUIN_PLAIN", "1"), ("FUUIN_HOME", s(home))];
-    if let Some(d) = asset_dir.as_deref() {
-        env.push(("FUUIN_ASSET_DIR", d));
-    }
+    env.extend(assets.iter().map(|(k, v)| (*k, v.as_str())));
     PtyChild::spawn(
         fuuin(),
         &[
@@ -383,7 +411,7 @@ fn assert_memory_json(session: &Path) -> Vec<Value> {
     for c in &cps {
         let trigger = c["trigger"].as_str().expect("trigger");
         assert!(
-            ["login", "interval", "detach", "shutdown"].contains(&trigger),
+            ["login", "interval", "detach", "shutdown", "guest_shutdown"].contains(&trigger),
             "trigger {trigger}"
         );
     }
@@ -475,6 +503,7 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
         "dns.json",
         "connections.json",
         "filesystem.json",
+        "guest.json",
         "meta.json",
         "report.html",
         "report.json",
@@ -508,7 +537,12 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
     let listed = meta["files"].as_object().expect("meta.json files");
     assert!(!listed.is_empty(), "meta.json lists no files");
     for (f, info) in listed {
-        assert_eq!(info["source"], "host-observed", "{f} source");
+        let source = if GUEST_FILES.contains(&f.as_str()) {
+            "guest-reported"
+        } else {
+            "host-observed"
+        };
+        assert_eq!(info["source"], source, "{f} source");
         assert!(
             ["text", "jsonl", "json", "pcap"].contains(&info["format"].as_str().unwrap_or("")),
             "{f} format {}",
@@ -532,6 +566,26 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
         "report.html names the session folder {name}"
     );
     (dir, meta)
+}
+
+/// Files written from what the guest helper reported (`guest-reported`).
+const GUEST_FILES: [&str; 5] = [
+    "processes.jsonl",
+    "file_events.jsonl",
+    "syscalls.jsonl",
+    "kallsyms.txt",
+    "guest.json",
+];
+
+/// The lines of a JSONL file; every line must be JSON.
+fn jsonl(path: &Path) -> Vec<Value> {
+    read_text(path)
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l)
+                .unwrap_or_else(|e| panic!("{} line {l:?}: {e}", path.display()))
+        })
+        .collect()
 }
 
 /// The `status` of the sign `id` in the session's `report.json`.
@@ -713,6 +767,245 @@ fn sandbox_end_to_end_no_net() {
     assert_eq!(sign_status(&session, "kernel_modified"), "clear");
 }
 
+/// The guest helper streams the sample's process and a file the console
+/// created, over an authenticated channel. Needs a rootfs with the helper:
+/// run with `FUUIN_ASSET_DIR` and `FUUIN_DEV_ROOTFS_SHA256` until one is
+/// published (see the module docs).
+#[test]
+#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+fn sandbox_end_to_end_guest_helper() {
+    let _vm = vm_lock();
+    let scratch = Scratch::new("guest");
+    let sample = scratch.sample();
+    let home = scratch.home("guest");
+
+    let mut front = spawn_plain(&sample, &home);
+    let at = front.wait_for("web-07:~$ ", 0, Duration::from_secs(360));
+    front.send(b"/sample/hello-elf; touch /tmp/e2e-marker /dev/shm/e2e-shm; echo E2E-$((6*7))\r");
+    let at = front.wait_for("sample-ran-ok", at, Duration::from_secs(30));
+    front.wait_for("E2E-42", at, Duration::from_secs(30));
+    // Give the helper time to send the events, and a heartbeat (every 5 s),
+    // before the session ends: a detach does not wait for it. A deadline,
+    // since `pump` returns early whenever the console has output.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        front.pump(deadline.saturating_duration_since(Instant::now()));
+    }
+    front.send(b"\x1d\x1d\x1d");
+    let code = front.wait_exit(Duration::from_secs(120));
+    let transcript = strip_ansi(&front.text());
+    println!("----- guest transcript -----\n{transcript}\n----- end -----");
+
+    assert_eq!(code, 0, "front exit code");
+    assert_no_leftovers();
+    let (session, meta) = the_session(&home);
+    assert_eq!(end_of(&meta), ("detached", false), "meta.json end");
+    for f in [
+        "processes.jsonl",
+        "file_events.jsonl",
+        "syscalls.jsonl",
+        "guest.json",
+    ] {
+        assert!(session.join(f).is_file(), "{f} missing");
+        assert_eq!(
+            meta["files"][f]["source"], "guest-reported",
+            "meta.json {f} source"
+        );
+    }
+
+    // The channel connected, authenticated and was not tampered with; a
+    // session that ran without the helper is not a pass.
+    let notes: Vec<&str> = meta["notes"]
+        .as_array()
+        .expect("meta.json notes")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    println!("notes: {notes:?}");
+    for n in &notes {
+        assert!(
+            !n.contains("guest activity capture unavailable")
+                && !n.contains("never connected")
+                && !n.contains("did not authenticate"),
+            "guest channel note: {n}"
+        );
+    }
+    if std::env::var_os("FUUIN_DEV_ROOTFS_SHA256").is_some() {
+        // Whitespace-insensitive: the note can wrap at the terminal width.
+        let flat: String = transcript.split_whitespace().collect();
+        assert!(
+            flat.contains("developmentguestimage"),
+            "development guest image note"
+        );
+    }
+    let guest = read_json(&session.join("guest.json"));
+    println!("guest.json: {guest:#}");
+    assert!(guest["connected"].is_string(), "guest.json connected");
+    assert!(guest["absent"].is_null(), "guest.json absent");
+    assert_eq!(guest["rejected"], 0, "guest.json rejected");
+    assert_eq!(guest["tamper"], serde_json::json!([]), "guest.json tamper");
+    assert!(guest["helper"]["version"].is_string(), "guest.json helper");
+    assert!(
+        guest["last_heartbeat"].is_string(),
+        "guest.json last_heartbeat"
+    );
+    assert_eq!(guest["bad_lines"], 0, "guest.json bad_lines");
+    assert_eq!(guest["gaps"], serde_json::json!([]), "guest.json gaps");
+    // The syscall trace lost nothing in the guest on a quiet run.
+    assert_eq!(
+        guest["dropped"]["syscalls"], 0,
+        "guest.json dropped.syscalls: {}",
+        guest["syscall_loss"]
+    );
+    assert!(
+        guest["lines"]["syscalls"].as_u64().unwrap_or(0) > 0,
+        "guest.json lines.syscalls"
+    );
+    assert_eq!(
+        guest["unavailable"],
+        serde_json::json!([]),
+        "guest.json unavailable"
+    );
+    // On the pinned 6.1 kernel every watched mount takes a filesystem mark,
+    // tmpfs (/run, /dev/shm) included, so nothing is degraded.
+    assert_eq!(
+        guest["degraded"],
+        serde_json::json!([]),
+        "guest.json degraded"
+    );
+    // The helper was still connected at detach and answered the sync; the
+    // guest never asked to shut down.
+    assert_eq!(guest["sync_at_detach"], "done", "guest.json sync_at_detach");
+    assert!(guest["shutdown"].is_null(), "guest.json shutdown");
+    assert_kallsyms_match(&session, &meta, &guest);
+
+    let procs = jsonl(&session.join("processes.jsonl"));
+    let start = procs
+        .iter()
+        .find(|p| p["event"] == "start" && p["exe"] == "/sample/hello-elf")
+        .unwrap_or_else(|| panic!("no start of /sample/hello-elf: {procs:#?}"));
+    println!("processes.jsonl: {start}");
+    assert_eq!(start["sample"], true, "the sample's start is sample:true");
+    // A proc line has no `kind`; a start carries no exit status.
+    assert_eq!(
+        start["cmd"],
+        serde_json::json!(["/sample/hello-elf"]),
+        "start cmd"
+    );
+    for k in ["kind", "code", "signal"] {
+        assert!(start.get(k).is_none(), "start line has {k}: {start}");
+    }
+
+    // The kernel audit trace has the sample's own execve, with every field
+    // of the line format.
+    assert_eq!(
+        meta["files"]["syscalls.jsonl"]["accuracy"],
+        "sample process tree only; see guest.json for caps and gaps",
+        "meta.json syscalls.jsonl accuracy"
+    );
+    let sys = jsonl(&session.join("syscalls.jsonl"));
+    let exec = sys
+        .iter()
+        .find(|l| l["syscall"] == "execve" && l["exe"] == "/sample/hello-elf")
+        .unwrap_or_else(|| panic!("no execve of /sample/hello-elf: {sys:#?}"));
+    println!("syscalls.jsonl: {exec}");
+    // `Value` sorts its keys: the order is checked on the raw line.
+    let raw = read_text(&session.join("syscalls.jsonl"));
+    let raw = raw
+        .lines()
+        .find(|l| l.contains(&format!("\"n\":{},", exec["n"])))
+        .expect("the execve line");
+    let order = [
+        "t", "guest_t", "n", "pid", "ppid", "uid", "comm", "exe", "syscall", "nr", "args", "ret",
+        "success", "cwd", "paths", "sockaddr", "argv",
+    ];
+    let at: Vec<usize> = order
+        .iter()
+        .map(|k| {
+            raw.find(&format!("\"{k}\":"))
+                .unwrap_or_else(|| panic!("no {k} in {raw}"))
+        })
+        .collect();
+    assert!(
+        raw.starts_with("{\"t\":") && at.windows(2).all(|w| w[0] < w[1]),
+        "syscalls.jsonl field order: {raw}"
+    );
+    assert_eq!(exec["nr"], 221, "execve nr on aarch64");
+    assert_eq!(exec["ret"], 0, "execve ret");
+    assert_eq!(exec["success"], true, "execve success");
+    assert_eq!(exec["comm"], "hello-elf", "execve comm");
+    assert_eq!(exec["pid"], start["pid"], "execve pid is the sample's");
+    assert_eq!(
+        exec["argv"],
+        serde_json::json!(["/sample/hello-elf"]),
+        "execve argv"
+    );
+    assert!(exec["sockaddr"].is_null(), "execve sockaddr");
+    assert!(
+        exec["args"].as_array().is_some_and(|a| !a.is_empty()),
+        "execve args"
+    );
+    assert!(
+        exec["cwd"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("/home/")),
+        "execve cwd: {exec}"
+    );
+    assert!(
+        exec["paths"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|x| x == "/sample/hello-elf")),
+        "execve paths: {exec}"
+    );
+    assert!(exec.get("truncated").is_none(), "execve truncated: {exec}");
+
+    let files = jsonl(&session.join("file_events.jsonl"));
+    // Only the sample tree is traced. `touch` (the shell's child) did an
+    // `openat` that creates /tmp/e2e-marker, a traced syscall, so its
+    // absence shows the filter at work; and every line is from a process
+    // `processes.jsonl` marks as a sample.
+    let toucher = files
+        .iter()
+        .find(|f| f["event"] == "create" && f["path"] == "/tmp/e2e-marker")
+        .and_then(|f| f["pid"].as_u64());
+    let sample_pids: Vec<u64> = procs
+        .iter()
+        .filter(|p| p["sample"] == true)
+        .filter_map(|p| p["pid"].as_u64())
+        .collect();
+    for l in &sys {
+        assert!(
+            l["pid"].as_u64().is_some_and(|p| sample_pids.contains(&p)),
+            "a non-sample process was traced: {l}"
+        );
+        assert_ne!(l["pid"].as_u64(), toucher, "touch was traced: {l}");
+        assert!(
+            !l["paths"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|x| x == "/tmp/e2e-marker")),
+            "touch's openat was traced: {l}"
+        );
+    }
+
+    let created = files
+        .iter()
+        .find(|f| f["event"] == "create" && f["path"] == "/tmp/e2e-marker")
+        .unwrap_or_else(|| panic!("no create of /tmp/e2e-marker: {files:#?}"));
+    println!("file_events.jsonl: {created}");
+    assert_eq!(created["kind"], "file", "create kind");
+    // `touch` is the shell's child, not the sample's.
+    assert_eq!(created["sample"], false, "create sample");
+
+    // /dev/shm is tmpfs and still watched in full.
+    let shm = files
+        .iter()
+        .find(|f| f["event"] == "create" && f["path"] == "/dev/shm/e2e-shm");
+    if let Some(l) = shm {
+        println!("file_events.jsonl: {l}");
+    }
+    assert!(shm.is_some(), "no create of /dev/shm/e2e-shm: {files:#?}");
+}
+
 /// A shutdown the analyst typed is an expected end: exit 0, not 3.
 #[test]
 #[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
@@ -799,6 +1092,156 @@ fn sandbox_end_to_end_memory_check_at_shutdown() {
         "last checkpoint: {cps:?}"
     );
     assert_eq!(sign_status(&session, "kernel_modified"), "clear");
+    // The helper's own request from init's shutdown path comes after the
+    // typed command's checkpoint, which already covers it. That checkpoint
+    // also resets the guest channel, so the request often never gets
+    // through (`null`); when it does, it is skipped.
+    let guest = read_json(&session.join("guest.json"));
+    println!("guest.json: {guest:#}");
+    println!("notes: {}", meta["notes"]);
+    let shutdown = &guest["shutdown"];
+    assert!(
+        shutdown.is_null()
+            || (shutdown["requested"].is_string()
+                && shutdown["checkpoint"] == "skipped: shutdown checkpoint already taken"),
+        "guest.json shutdown: {shutdown}"
+    );
+}
+
+/// The guest powers itself off with the memory check on, from a line that
+/// is not a typed shutdown command (as a sample would): the helper asks the
+/// host for a last checkpoint (`guest_shutdown`) before the guest goes down.
+/// The host did not see a shutdown typed, so the end is unexpected (exit 3).
+/// Needs a rootfs with the helper (see the module docs).
+#[test]
+#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+fn sandbox_end_to_end_guest_shutdown_checkpoint() {
+    let _vm = vm_lock();
+    let scratch = Scratch::new("guestshutdown");
+    let sample = scratch.sample();
+    let home = scratch.home("guestshutdown");
+
+    let mut front = spawn_memory(&sample, &home);
+    let at = front.wait_for("web-07:~$ ", 0, Duration::from_secs(480));
+    front.send(b"/sample/hello-elf\r");
+    let at = front.wait_for("sample-ran-ok", at, Duration::from_secs(30));
+    front.send(b"su -\r");
+    let at = front.wait_for("assword:", at, Duration::from_secs(30));
+    front.send(b"e2e-root-pw\r");
+    let at = front.wait_for(":~# ", at, Duration::from_secs(30));
+    // `sleep` first: not a shutdown command, so no host `shutdown`
+    // checkpoint; init's shutdown path makes the helper ask instead.
+    front.send(b"sleep 1; poweroff\r");
+    let code = front.wait_exit(Duration::from_secs(300));
+    let transcript = strip_ansi(&front.text());
+    println!("----- guest shutdown transcript -----\n{transcript}\n----- end -----");
+    let _ = at;
+
+    assert_eq!(code, 3, "a shutdown not typed as one is an unexpected end");
+    assert!(transcript.contains("Memory check"), "a Memory check line");
+    assert_no_leftovers();
+    let (session, meta) = the_session(&home);
+    assert_eq!(end_of(&meta), ("guest_exited", true), "meta.json end");
+
+    let cps = assert_memory_json(&session);
+    assert_eq!(
+        cps.last().unwrap()["trigger"],
+        "guest_shutdown",
+        "last checkpoint: {cps:?}"
+    );
+    assert!(
+        !cps.iter().any(|c| c["trigger"] == "shutdown"),
+        "no typed-shutdown checkpoint: {cps:?}"
+    );
+    assert_eq!(sign_status(&session, "kernel_modified"), "clear");
+
+    let guest = read_json(&session.join("guest.json"));
+    println!("guest.json: {guest:#}");
+    println!("notes: {}", meta["notes"]);
+    assert!(guest["connected"].is_string(), "guest.json connected");
+    assert_eq!(guest["rejected"], 0, "guest.json rejected");
+    assert_eq!(guest["tamper"], serde_json::json!([]), "guest.json tamper");
+    assert!(
+        guest["shutdown"]["requested"].is_string(),
+        "guest.json shutdown.requested: {}",
+        guest["shutdown"]
+    );
+    assert_eq!(
+        guest["shutdown"]["checkpoint"], "done",
+        "guest.json shutdown.checkpoint"
+    );
+    // The checkpoint resets the channel; the held ack reaches the helper
+    // when it reconnects, so the guest goes down at once instead of after
+    // the helper's 20 s ack timeout.
+    let requested = rfc3339_secs(guest["shutdown"]["requested"].as_str().unwrap());
+    let gone = rfc3339_secs(
+        guest["disconnected"]
+            .as_str()
+            .expect("guest.json disconnected"),
+    );
+    println!(
+        "guest went down {} s after its shutdown request",
+        gone - requested
+    );
+    assert!(
+        gone - requested < 10,
+        "guest went down {} s after its shutdown request",
+        gone - requested
+    );
+    assert!(
+        guest["reconnects_after_checkpoint"].as_u64().unwrap_or(0) >= 1,
+        "guest.json reconnects_after_checkpoint: {}",
+        guest["reconnects_after_checkpoint"]
+    );
+    // The guest powered itself off: the helper is gone by the detach sync.
+    assert_eq!(
+        guest["sync_at_detach"], "not connected",
+        "guest.json sync_at_detach"
+    );
+    assert_kallsyms_match(&session, &meta, &guest);
+}
+
+/// Unix seconds of an RFC 3339 UTC time as fuuin writes it
+/// (`YYYY-MM-DDTHH:MM:SSZ`).
+fn rfc3339_secs(t: &str) -> i64 {
+    let n = |r: std::ops::Range<usize>| -> i64 {
+        t.get(r)
+            .and_then(|x| x.parse().ok())
+            .unwrap_or_else(|| panic!("time {t:?}"))
+    };
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    // Days from civil (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + n(11..13) * 3600 + n(14..16) * 60 + n(17..19)
+}
+
+/// `kallsyms.txt` was exported as guest-reported, and `guest.json` says it
+/// matches the kernel map built into `fuuin`.
+fn assert_kallsyms_match(session: &Path, meta: &Value, guest: &Value) {
+    assert!(
+        session.join("kallsyms.txt").is_file(),
+        "kallsyms.txt missing"
+    );
+    assert_eq!(
+        meta["files"]["kallsyms.txt"]["source"], "guest-reported",
+        "meta.json kallsyms.txt source"
+    );
+    let k = &guest["kallsyms"];
+    println!(
+        "guest.json kallsyms: status {} symbols {} mismatched {}",
+        k["status"], k["symbols"], k["mismatched"]
+    );
+    assert_eq!(k["status"], "match", "guest.json kallsyms: {k}");
+    assert!(
+        k["symbols"].as_u64().unwrap_or(0) > 0,
+        "guest.json kallsyms.symbols: {k}"
+    );
 }
 
 /// Firecracker dying under the session is an unexpected end: exit 3.

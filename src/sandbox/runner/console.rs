@@ -83,6 +83,14 @@ pub trait ConsoleHooks {
     fn on_enter(&mut self) -> Vec<u8> {
         Vec::new()
     }
+    /// Once per bridge loop iteration (at most every poll timeout, sooner
+    /// when there is console traffic), for work driven from outside the
+    /// console, such as requests from the guest helper. Must not block.
+    /// Output means a checkpoint ran: after login it restarts the
+    /// interval, as [`ConsoleHooks::on_shutdown_command`] does.
+    fn on_poll(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// Hooks that do nothing.
@@ -829,6 +837,21 @@ impl HookState<'_> {
         Some((last + every).saturating_duration_since(now))
     }
 
+    /// Runs the per-iteration poll hook. A poll that printed something ran
+    /// a checkpoint (the guest helper's shutdown request): like the
+    /// shutdown hook, it restarts the interval, so a tick does not follow
+    /// at once and revoke it.
+    fn poll(&mut self) -> Vec<u8> {
+        let Some(h) = self.hooks.as_deref_mut() else {
+            return Vec::new();
+        };
+        let out = h.on_poll();
+        if !out.is_empty() && self.last.is_some() {
+            self.last = Some(Instant::now());
+        }
+        self.framed(out)
+    }
+
     /// Runs the shutdown hook if the sink says the line is one, else the
     /// Enter hook.
     fn shutdown(&mut self, sink: Option<&dyn ConsoleSink>) -> Vec<u8> {
@@ -913,6 +936,8 @@ fn shuttle(
     let mut watch = LoginWatch::new(Instant::now());
 
     loop {
+        let polled = hk.poll();
+        write_all_host(fds.host_out, &polled, give_up)?;
         if stop.load(Ordering::SeqCst) {
             return Ok(ExitReason::Signal);
         }
@@ -1434,6 +1459,9 @@ mod tests {
         shutdowns: usize,
         enters: usize,
         shutdown_out: Vec<u8>,
+        polls: usize,
+        /// Returned by the first poll only.
+        poll_out: Vec<u8>,
     }
 
     impl ConsoleHooks for FakeHooks {
@@ -1455,6 +1483,10 @@ mod tests {
         fn on_enter(&mut self) -> Vec<u8> {
             self.enters += 1;
             Vec::new()
+        }
+        fn on_poll(&mut self) -> Vec<u8> {
+            self.polls += 1;
+            std::mem::take(&mut self.poll_out)
         }
     }
 
@@ -1552,6 +1584,63 @@ mod tests {
         let shown = String::from_utf8(read_avail(hout_r)).unwrap();
         assert_eq!(shown, " login)\r\nLOGIN\r\n\r\n(automatic login)\r\n");
         close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
+    }
+
+    #[test]
+    fn poll_hook_runs_every_loop_and_its_output_is_shown() {
+        let (fds, [hin_w, hout_r, gin_r, gout_w]) = pipes();
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let mut hooks = FakeHooks {
+                poll_out: b"POLL\r\n".to_vec(),
+                ..FakeHooks::default()
+            };
+            let r = shuttle(fds, &STOP, None, None, Some(&mut hooks), || Ok(false));
+            (r, hooks)
+        });
+        write_fd(gout_w, b"partial").unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        STOP.store(true, Ordering::SeqCst);
+        let (r, hooks) = t.join().unwrap();
+        assert_eq!(r.unwrap(), ExitReason::Signal);
+        // Before login too: polling does not wait for the guest.
+        assert_eq!(hooks.logins, 0);
+        assert!(hooks.polls >= 3, "{} polls", hooks.polls);
+        let shown = String::from_utf8(read_avail(hout_r)).unwrap();
+        assert_eq!(shown.matches("POLL").count(), 1, "{shown:?}");
+        close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
+    }
+
+    #[test]
+    fn poll_with_output_restarts_the_tick_interval() {
+        let every = Duration::from_secs(60);
+        let old = Instant::now() - Duration::from_secs(59);
+        // Polls once with `out` from the hook and `last` set; returns the
+        // new `last` and the time left until the next tick.
+        let poll = |out: &[u8], last: Option<Instant>| {
+            let mut hooks = FakeHooks {
+                interval: Some(every),
+                poll_out: out.to_vec(),
+                ..FakeHooks::default()
+            };
+            let mut hs = HookState {
+                hooks: Some(&mut hooks),
+                last,
+                at_line_start: true,
+                enter_checked: false,
+            };
+            assert_eq!(hs.poll().is_empty(), out.is_empty());
+            (hs.last, hs.until_tick(Instant::now()))
+        };
+        // A quiet poll leaves the interval alone.
+        let (last, due) = poll(b"", Some(old));
+        assert_eq!(last, Some(old));
+        assert!(due.unwrap() <= Duration::from_secs(1), "{due:?}");
+        // A poll that ran a checkpoint restarts it.
+        let (_, due) = poll(b"CHECKPOINT\r\n", Some(old));
+        assert!(due.unwrap() > Duration::from_secs(59), "{due:?}");
+        // Before login there is no interval to restart.
+        assert_eq!(poll(b"X\r\n", None), (None, None));
     }
 
     #[test]

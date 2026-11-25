@@ -171,6 +171,9 @@ pub struct Checkpointer<'a> {
     /// Trigger of the latest post-login checkpoint whose snapshot was lost
     /// after the guest was paused (see [`MemoryJson::tracking_gap`]).
     gap: Option<String>,
+    /// Called once a diff snapshot was attempted on the paused guest,
+    /// before it resumes: the snapshot resets the guest's vsock channel.
+    on_snapshot: Option<Box<dyn Fn() + 'a>>,
 }
 
 /// The loud message for a guest left paused by a checkpoint.
@@ -221,7 +224,13 @@ impl<'a> Checkpointer<'a> {
             log: MemoryJson::new(mode),
             resume_error: None,
             gap: None,
+            on_snapshot: None,
         }
+    }
+
+    /// Sets what to call after each attempted snapshot (see `on_snapshot`).
+    pub fn set_on_snapshot(&mut self, f: Box<dyn Fn() + 'a>) {
+        self.on_snapshot = Some(f);
     }
 
     /// Replaces how written pages are found (tests on filesystems that do
@@ -290,10 +299,17 @@ impl<'a> Checkpointer<'a> {
         let mut lost = false;
         let snapshot = match self.api.pause() {
             Err(e) => Err(format!("could not pause the guest: {e}")),
-            Ok(()) => self.api.snapshot_diff(SNAP_MEM, SNAP_STATE).map_err(|e| {
-                lost = !is_no_space(&e);
-                self.snapshot_error(&e)
-            }),
+            Ok(()) => {
+                let r = self.api.snapshot_diff(SNAP_MEM, SNAP_STATE).map_err(|e| {
+                    lost = !is_no_space(&e);
+                    self.snapshot_error(&e)
+                });
+                // Still paused: the guest cannot reconnect before this.
+                if let Some(f) = &self.on_snapshot {
+                    f();
+                }
+                r
+            }
         };
         let resume_error = if resume || snapshot.is_err() {
             self.api
@@ -408,7 +424,9 @@ impl<'a> Checkpointer<'a> {
         self.record(e)
     }
 
-    /// One checkpoint: `trigger` is `interval`, `detach` or `shutdown`;
+    /// One checkpoint: `trigger` is `interval`, `detach`, `shutdown` (a
+    /// typed shutdown command) or `guest_shutdown` (the guest helper's
+    /// request from init's shutdown path);
     /// `resume: false` leaves the guest paused (detach).
     pub fn checkpoint(&mut self, trigger: &str, now: i64, resume: bool) -> Entry {
         if self.baseline.is_none() {
@@ -686,8 +704,18 @@ pub struct MemoryHooks<'c, 'a> {
     look: Look,
     clock: fn() -> i64,
     shutdown_checked: bool,
+    /// When the standing shutdown checkpoint ended, if the guest asked
+    /// for it (`guest_shutdown`).
+    guest_shutdown_at: Option<i64>,
     notes: Vec<String>,
 }
+
+/// Longest Firecracker may keep running after the guest's own
+/// `guest_shutdown` checkpoint for that checkpoint to stand as the final
+/// check: init's 25 s bound on the flush, plus unmount and reboot. The
+/// guest chose when to ask, so a guest that runs on past it could change
+/// the kernel unseen.
+pub const GUEST_SHUTDOWN_GRACE_S: i64 = 30;
 
 /// What the hooks leave for the runner once the console has ended.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -695,8 +723,25 @@ pub struct HooksOutcome {
     /// A `shutdown` checkpoint ran and the guest saw no Enter or tick
     /// after it (`final_check` is `done`).
     pub shutdown_checked: bool,
+    /// When that checkpoint ended (unix seconds), if it was the guest's
+    /// own `guest_shutdown` (not a typed shutdown).
+    pub guest_shutdown_at: Option<i64>,
     /// Notes for `meta.json`.
     pub notes: Vec<String>,
+}
+
+impl HooksOutcome {
+    /// For a guest whose Firecracker exited by itself, seen gone at
+    /// `exited_at` (unix seconds): `None` when the shutdown checkpoint
+    /// stands as the final check (a typed shutdown's always does; the
+    /// guest's own only when Firecracker exited within
+    /// [`GUEST_SHUTDOWN_GRACE_S`] of it), else how many seconds the guest
+    /// ran past its `guest_shutdown` checkpoint.
+    pub fn overran_guest_shutdown(&self, exited_at: i64) -> Option<i64> {
+        let at = self.guest_shutdown_at.filter(|_| self.shutdown_checked)?;
+        let ran = exited_at.saturating_sub(at);
+        (ran > GUEST_SHUTDOWN_GRACE_S).then_some(ran)
+    }
 }
 
 impl<'c, 'a> MemoryHooks<'c, 'a> {
@@ -714,6 +759,7 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
             look,
             clock: crate::clock::now_secs,
             shutdown_checked: false,
+            guest_shutdown_at: None,
             notes: Vec::new(),
         }
     }
@@ -726,10 +772,16 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
         }
     }
 
+    /// See [`Checkpointer::set_on_snapshot`].
+    pub fn set_on_snapshot(&mut self, f: Box<dyn Fn() + 'a>) {
+        self.cp.set_on_snapshot(f);
+    }
+
     /// Ends the hooks, giving the checkpointer back to the runner.
     pub fn finish(self) -> HooksOutcome {
         HooksOutcome {
             shutdown_checked: self.shutdown_checked,
+            guest_shutdown_at: self.guest_shutdown_at.filter(|_| self.shutdown_checked),
             notes: self.notes,
         }
     }
@@ -738,6 +790,7 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
     /// running at the next Enter or tick (a `shutdown -c`, a failed `sudo
     /// reboot`), so the final check is missed again until a later one.
     fn revoke_shutdown_check(&mut self) {
+        self.guest_shutdown_at = None;
         if std::mem::take(&mut self.shutdown_checked) {
             self.cp.set_final_check(FINAL_MISSED);
             self.write_log();
@@ -766,6 +819,44 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
         }
         self.write_log();
         out.replace('\n', "\r\n").into_bytes()
+    }
+}
+
+impl MemoryHooks<'_, '_> {
+    /// A checkpoint just before the guest goes down (`trigger` is
+    /// `shutdown` or `guest_shutdown`): `final_check` is `done` unless it
+    /// was skipped, provisionally (see `revoke_shutdown_check`). Returns
+    /// the rail text and the entry.
+    fn shutdown_checkpoint(&mut self, trigger: &str) -> (Vec<u8>, Entry) {
+        let e = self.cp.checkpoint(trigger, (self.clock)(), true);
+        match &e.skipped {
+            None => self.cp.set_final_check(FINAL_DONE),
+            Some(r) => self.cp.set_final_check(&format!("missed: {r}")),
+        }
+        self.shutdown_checked = true;
+        // Timed when the checkpoint ends: the guest runs on from there.
+        self.guest_shutdown_at = (trigger == "guest_shutdown").then(|| (self.clock)());
+        (self.after(&e, true), e)
+    }
+
+    /// The guest helper's shutdown request (init's shutdown path): a
+    /// `guest_shutdown` checkpoint, as for a typed shutdown, unless a
+    /// shutdown checkpoint already covers it (one was analysed and no Enter
+    /// or tick came since). Returns the rail text and, for
+    /// `guest.json.shutdown.checkpoint`, `done` or `skipped: <why>`.
+    pub fn guest_shutdown(&mut self) -> (Vec<u8>, String) {
+        if self.shutdown_checked && self.cp.log().final_check == FINAL_DONE {
+            return (
+                Vec::new(),
+                crate::sandbox::runner::evidence::guest::hooks::CHECKPOINT_ALREADY_TAKEN.into(),
+            );
+        }
+        let (out, e) = self.shutdown_checkpoint("guest_shutdown");
+        let result = match e.skipped {
+            None => "done".to_string(),
+            Some(r) => format!("skipped: {r}"),
+        };
+        (out, result)
     }
 }
 
@@ -804,13 +895,7 @@ impl crate::sandbox::runner::console::ConsoleHooks for MemoryHooks<'_, '_> {
     }
 
     fn on_shutdown_command(&mut self) -> Vec<u8> {
-        let e = self.cp.checkpoint("shutdown", (self.clock)(), true);
-        match &e.skipped {
-            None => self.cp.set_final_check(FINAL_DONE),
-            Some(r) => self.cp.set_final_check(&format!("missed: {r}")),
-        }
-        self.shutdown_checked = true;
-        self.after(&e, true)
+        self.shutdown_checkpoint("shutdown").0
     }
 }
 
@@ -1457,6 +1542,324 @@ ffff800008011000 T bar\n";
         let e = c.final_checkpoint(10);
         assert_eq!(e.skipped, None);
         assert_eq!(c.log().final_check, FINAL_DONE);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    /// A guest handle on one end of a socket pair, its hello sent, and a
+    /// reader on the other end standing in for the helper.
+    fn guest_pair() -> (
+        crate::sandbox::runner::evidence::guest::GuestHandle,
+        std::io::BufReader<std::os::unix::net::UnixStream>,
+    ) {
+        let (host, guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let h = crate::sandbox::runner::evidence::guest::GuestHandle::default();
+        h.install(1, Some(host));
+        h.state().hello_sent = true;
+        h.state().boot = Some(GUEST_BOOT.into());
+        (h, std::io::BufReader::new(guest))
+    }
+
+    const GUEST_BOOT: &str = "2026-11-24T10:00:00Z";
+
+    /// Which `guest_shutdown` results hold the ack, and which checkpoints
+    /// count as resetting the channel: only those that took a snapshot.
+    #[test]
+    fn only_a_snapshot_holds_the_shutdown_ack_and_marks_a_reset() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::{GuestHooks, PendingAck};
+        let api = fake();
+        let ev = evidence(&api);
+        let held =
+            |h: &crate::sandbox::runner::evidence::guest::GuestHandle| h.state().pending_ack.take();
+        let reset = |h: &crate::sandbox::runner::evidence::guest::GuestHandle| {
+            std::mem::take(&mut h.state().checkpoint_since)
+        };
+
+        // No baseline: an interval tick and the request are skipped before
+        // any pause. No reset, nothing held.
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, Some(Duration::from_secs(60)), Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_tick(Instant::now());
+            assert!(!reset(&handle), "a skipped tick is not a reset");
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            assert!(read_line(&mut peer).contains("shutdown"));
+            assert!(held(&handle).is_none(), "skipped: not held");
+            assert!(!reset(&handle));
+            assert_eq!(handle.snapshots(), 0);
+            let sd = h.finish().shutdown.unwrap();
+            assert!(sd.checkpoint.starts_with("skipped: no login baseline"));
+        }
+        assert!(api.calls().is_empty(), "never paused");
+
+        // Login, then the request: `done`, a snapshot, held for the boot
+        // that asked, already written to connection 1.
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            assert!(reset(&handle), "the login snapshot resets the channel");
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            assert!(read_line(&mut peer).contains("shutdown"));
+            assert_eq!(
+                held(&handle),
+                Some(PendingAck {
+                    boot: GUEST_BOOT.into(),
+                    sent_on: 1
+                })
+            );
+            assert!(reset(&handle));
+            assert_eq!(handle.snapshots(), 2);
+            // Already taken: no snapshot, not held.
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            assert!(read_line(&mut peer).contains("shutdown"));
+            assert!(held(&handle).is_none(), "already taken: not held");
+            assert!(!reset(&handle));
+            assert_eq!(h.finish().shutdown.unwrap().checkpoint, "done");
+        }
+        api.calls();
+
+        // Firecracker gone: no snapshot, not held.
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| false));
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            assert!(read_line(&mut peer).contains("shutdown"));
+            assert!(held(&handle).is_none(), "no VM: not held");
+            assert!(!reset(&handle));
+        }
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    fn read_line(r: &mut std::io::BufReader<std::os::unix::net::UnixStream>) -> String {
+        use std::io::BufRead;
+        let mut l = String::new();
+        r.read_line(&mut l).unwrap();
+        l
+    }
+
+    #[test]
+    fn guest_shutdown_trigger_sets_final_done() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let mut m = MemoryHooks::new(&mut c, &ev, Some(Duration::from_secs(60)), Look::Plain);
+            m.clock = || 1_700_000_000;
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            assert_eq!(read_json(&ev)["final_check"], FINAL_MISSED);
+            handle.state().push_event("shutdown");
+            let out = String::from_utf8(h.on_poll()).unwrap();
+            assert!(out.starts_with("[ok] Memory check"), "{out:?}");
+            assert!(out.ends_with("\r\n"), "{out:?}");
+            assert_eq!(
+                read_line(&mut peer).trim(),
+                r#"{"c":"ack","what":"shutdown"}"#
+            );
+            assert_eq!(read_json(&ev)["final_check"], FINAL_DONE);
+            // A second request with nothing in between: no second pause.
+            assert!(!api.calls().is_empty(), "the first one paused the guest");
+            handle.state().push_event("shutdown");
+            assert!(h.on_poll().is_empty());
+            assert!(api.calls().is_empty(), "no second checkpoint");
+            assert_eq!(
+                read_line(&mut peer).trim(),
+                r#"{"c":"ack","what":"shutdown"}"#
+            );
+            let out = h.finish();
+            assert!(out.memory.shutdown_checked);
+            assert_eq!(out.memory.guest_shutdown_at, Some(1_700_000_000));
+            let sd = out.shutdown.unwrap();
+            assert_eq!(sd.checkpoint, "done");
+        }
+        assert_eq!(c.log().final_check, FINAL_DONE);
+        assert_eq!(c.log().checkpoints[1].trigger, "guest_shutdown");
+        assert_eq!(c.log().checkpoints.len(), 2);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn a_guest_shutdown_check_stands_only_if_firecracker_exits_within_30_s() {
+        let at = 1_700_000_000;
+        let guest = HooksOutcome {
+            shutdown_checked: true,
+            guest_shutdown_at: Some(at),
+            notes: Vec::new(),
+        };
+        assert_eq!(guest.overran_guest_shutdown(at), None);
+        assert_eq!(
+            guest.overran_guest_shutdown(at + GUEST_SHUTDOWN_GRACE_S),
+            None
+        );
+        assert_eq!(
+            guest.overran_guest_shutdown(at + GUEST_SHUTDOWN_GRACE_S + 1),
+            Some(31)
+        );
+        assert_eq!(guest.overran_guest_shutdown(at + 600), Some(600));
+        // A clock step backwards is not an overrun.
+        assert_eq!(guest.overran_guest_shutdown(at - 5), None);
+        // A typed shutdown's checkpoint always stands.
+        let typed = HooksOutcome {
+            shutdown_checked: true,
+            guest_shutdown_at: None,
+            notes: Vec::new(),
+        };
+        assert_eq!(typed.overran_guest_shutdown(at + 600), None);
+        // No standing shutdown checkpoint: nothing to judge.
+        assert_eq!(HooksOutcome::default().overran_guest_shutdown(at), None);
+    }
+
+    #[test]
+    fn a_typed_shutdown_or_an_enter_clears_the_guest_shutdown_time() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let (handle, mut peer) = guest_pair();
+        // The guest's checkpoint, then an Enter: revoked, no time kept.
+        let mut c = cp(&api, 64 * MIB);
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            read_line(&mut peer);
+            h.on_enter();
+            let out = h.finish().memory;
+            assert!(!out.shutdown_checked);
+            assert_eq!(out.guest_shutdown_at, None);
+        }
+        // The guest's checkpoint, then a typed shutdown: the typed one stands.
+        let mut c = cp(&api, 64 * MIB);
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            handle.state().push_event("shutdown");
+            h.on_poll();
+            read_line(&mut peer);
+            h.on_shutdown_command();
+            let out = h.finish().memory;
+            assert!(out.shutdown_checked);
+            assert_eq!(out.guest_shutdown_at, None);
+        }
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn guest_shutdown_after_a_typed_shutdown_is_skipped() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            h.on_shutdown_command();
+            handle.state().push_event("shutdown");
+            assert!(h.on_poll().is_empty());
+            assert!(read_line(&mut peer).contains("shutdown"));
+            let sd = h.finish().shutdown.unwrap();
+            assert_eq!(sd.checkpoint, "skipped: shutdown checkpoint already taken");
+        }
+        assert_eq!(c.log().checkpoints.len(), 2);
+        assert_eq!(c.log().final_check, FINAL_DONE);
+        // An Enter in between: the guest shutdown runs its own.
+        let mut c = cp(&api, 64 * MIB);
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            h.on_login();
+            h.on_shutdown_command();
+            h.on_enter();
+            handle.state().push_event("shutdown");
+            assert!(!h.on_poll().is_empty());
+            read_line(&mut peer);
+            assert_eq!(h.finish().shutdown.unwrap().checkpoint, "done");
+        }
+        assert_eq!(c.log().checkpoints.len(), 3);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn guest_shutdown_before_login_is_skipped_and_acked() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| true));
+            handle.state().push_event("shutdown");
+            let out = String::from_utf8(h.on_poll()).unwrap();
+            assert!(out.contains("Memory check skipped"), "{out:?}");
+            assert_eq!(
+                read_line(&mut peer).trim(),
+                r#"{"c":"ack","what":"shutdown"}"#
+            );
+            let sd = h.finish().shutdown.unwrap();
+            assert!(
+                sd.checkpoint.starts_with("skipped: no login baseline"),
+                "{}",
+                sd.checkpoint
+            );
+        }
+        let e = &c.log().checkpoints[0];
+        assert_eq!(e.trigger, "guest_shutdown");
+        assert!(e.skipped.is_some());
+        assert!(c.log().final_check.starts_with("missed: "));
+        assert!(api.calls().is_empty(), "the guest is never paused");
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&api.dir);
+    }
+
+    #[test]
+    fn guest_shutdown_with_firecracker_gone_acks_without_a_checkpoint() {
+        use crate::sandbox::runner::console::ConsoleHooks;
+        use crate::sandbox::runner::evidence::guest::hooks::GuestHooks;
+        let api = fake();
+        let ev = evidence(&api);
+        let mut c = cp(&api, 64 * MIB);
+        let (handle, mut peer) = guest_pair();
+        {
+            let m = MemoryHooks::new(&mut c, &ev, None, Look::Plain);
+            let mut h = GuestHooks::new(Some(m), handle.clone(), Box::new(|| false));
+            h.on_login();
+            handle.state().push_event("shutdown");
+            assert!(h.on_poll().is_empty());
+            assert!(read_line(&mut peer).contains("shutdown"));
+            let sd = h.finish().shutdown.unwrap();
+            assert_eq!(sd.checkpoint, "skipped: Firecracker is not running");
+        }
+        assert_eq!(c.log().checkpoints.len(), 1, "login only");
         drop(ev);
         let _ = std::fs::remove_dir_all(&api.dir);
     }

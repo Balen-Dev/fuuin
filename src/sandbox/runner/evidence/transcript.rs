@@ -19,7 +19,9 @@ use crate::sandbox::runner::console::{ConsoleEvent, ConsoleSink};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
 
 /// Longest echo row tracked; output past it on one row is not tracked.
 const ROW_MAX: usize = 16 * 1024;
@@ -499,6 +501,8 @@ fn command(typed: &[u8]) -> Logged {
 pub struct Transcript {
     rec: Recorder,
     console: File,
+    /// Where `console.log` is, for [`Transcript::tail_contains`].
+    console_path: PathBuf,
     commands: File,
     written: usize,
     error: Option<io::Error>,
@@ -526,6 +530,7 @@ impl Transcript {
         Ok(Transcript {
             rec: Recorder::new(),
             console,
+            console_path: ev.dir().join("console.log"),
             commands,
             written: 0,
             error: None,
@@ -554,6 +559,34 @@ impl Transcript {
     pub fn finish(&mut self) {
         self.rec.finish();
         self.sync();
+    }
+
+    /// Whether the last `bytes` of `console.log` contain `needle` (a
+    /// needle cut by the window's start does not count). The file is
+    /// reopened read-only, never through a symlink, and must be the one
+    /// being written; any error reads as false.
+    pub fn tail_contains(&self, needle: &str, bytes: usize) -> bool {
+        self.read_tail(bytes).is_ok_and(|tail| {
+            let n = needle.as_bytes();
+            !n.is_empty() && tail.windows(n.len()).any(|w| w == n)
+        })
+    }
+
+    fn read_tail(&self, bytes: usize) -> io::Result<Vec<u8>> {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.console_path)?;
+        let (ours, md) = (self.console.metadata()?, f.metadata()?);
+        if (ours.dev(), ours.ino()) != (md.dev(), md.ino()) {
+            return Err(io::Error::other("console.log was replaced"));
+        }
+        let len = md.len();
+        let want = len.min(u64::try_from(bytes).unwrap_or(u64::MAX));
+        f.seek(SeekFrom::Start(len - want))?;
+        let mut tail = Vec::new();
+        f.take(want).read_to_end(&mut tail)?;
+        Ok(tail)
     }
 
     /// The first write error, if one stopped the transcript.
@@ -646,6 +679,34 @@ mod tests {
         let body = std::fs::read_to_string(ev.dir().join("console.log")).unwrap();
         assert!(body.ends_with("\n0123456789"), "{body:?}");
         assert!(t.take_error().is_none());
+        drop(t);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tail_contains_reads_only_the_tail() {
+        use crate::sandbox::runner::evidence::EvidenceSpec;
+        let base = std::env::temp_dir().join(format!("fuuin-tr-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ev = Evidence::create(&EvidenceSpec {
+            dir: base.clone(),
+            name: "fuuin_x_2026-11-21_10-00-00".into(),
+            owner: None,
+        })
+        .unwrap();
+        let mut t = Transcript::open(&ev).unwrap();
+        assert!(!t.tail_contains("Kernel panic", 4096));
+        t.output(b"[  12.5] Kernel panic - not syncing: Attempted to kill init!\r\n");
+        assert!(t.tail_contains("Kernel panic", 4096));
+        // 5000 bytes later the panic is out of the last 4 KiB.
+        t.output(&[b'x'; 5000]);
+        assert!(!t.tail_contains("Kernel panic", 4096));
+        assert!(t.tail_contains("Kernel panic", 8192));
+        // A needle cut by the window's start is not found.
+        t.output(b"Kernel panic");
+        assert!(t.tail_contains("Kernel panic", 12));
+        assert!(!t.tail_contains("Kernel panic", 11));
         drop(t);
         drop(ev);
         let _ = std::fs::remove_dir_all(&base);

@@ -1,5 +1,7 @@
 //! `meta.json`: the per-session summary written into the evidence folder.
 
+use super::fsdiff;
+use super::guest::{GUEST_FILES, GUEST_REPORTED, SYSCALLS_FILE};
 use super::transcript::is_shutdown_command;
 use crate::sandbox::runner::console::ExitReason;
 use serde::{Deserialize, Serialize};
@@ -7,8 +9,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitStatus;
 
-/// Every file in the folder is observed by the host, never the guest.
+/// `source` of a file the host observed itself. The guest helper's files
+/// are [`super::guest::GUEST_REPORTED`] instead.
 pub const HOST_OBSERVED: &str = "host-observed";
+
+/// `accuracy` of `syscalls.jsonl`.
+pub const SYSCALLS_ACCURACY: &str = "sample process tree only; see guest.json for caps and gaps";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SampleMeta {
@@ -75,6 +81,40 @@ pub fn format_of(file_name: &str) -> &'static str {
         e if e.starts_with("pcap") => "pcap",
         _ => "text",
     }
+}
+
+/// The `meta.json` entry for one file in the folder: guest files are
+/// [`GUEST_REPORTED`], every other one [`HOST_OBSERVED`].
+pub fn file_meta(name: &str, bytes: u64) -> FileMeta {
+    let source = if GUEST_FILES.contains(&name) {
+        GUEST_REPORTED
+    } else {
+        HOST_OBSERVED
+    };
+    let accuracy = match name {
+        n if n == fsdiff::FILE_NAME => Some(fsdiff::ACCURACY),
+        n if n == SYSCALLS_FILE => Some(SYSCALLS_ACCURACY),
+        _ => None,
+    };
+    FileMeta {
+        bytes,
+        source: source.to_string(),
+        format: format_of(name).to_string(),
+        accuracy: accuracy.map(String::from),
+    }
+}
+
+/// The `files` map of `meta.json` from the folder's file sizes, leaving out
+/// `meta.json` itself and half-written `.tmp` files.
+pub fn files_meta(sizes: BTreeMap<String, u64>) -> BTreeMap<String, FileMeta> {
+    sizes
+        .into_iter()
+        .filter(|(n, _)| n != "meta.json" && !n.ends_with(".tmp"))
+        .map(|(n, bytes)| {
+            let m = file_meta(&n, bytes);
+            (n, m)
+        })
+        .collect()
 }
 
 /// Process exit code of a session that ended unexpectedly.
@@ -251,5 +291,52 @@ mod tests {
         assert_eq!(format_of("dns.json"), "json");
         assert_eq!(format_of("capture.pcap"), "pcap");
         assert_eq!(format_of("capture.pcap12"), "pcap");
+        assert_eq!(format_of("kallsyms.txt"), "text");
+        assert_eq!(format_of("guest.json"), "json");
+    }
+
+    #[test]
+    fn guest_files_are_guest_reported() {
+        let sizes: BTreeMap<String, u64> = [
+            "processes.jsonl",
+            "file_events.jsonl",
+            "syscalls.jsonl",
+            "kallsyms.txt",
+            "guest.json",
+            "console.log",
+            "filesystem.json",
+            "meta.json",
+            "guest.json.tmp",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), 7))
+        .collect();
+        let files = files_meta(sizes);
+        assert!(!files.contains_key("meta.json"));
+        assert!(!files.contains_key("guest.json.tmp"));
+        for n in [
+            "processes.jsonl",
+            "file_events.jsonl",
+            "syscalls.jsonl",
+            "kallsyms.txt",
+            "guest.json",
+        ] {
+            assert_eq!(files[n].source, "guest-reported", "{n}");
+            assert_eq!(files[n].bytes, 7);
+        }
+        assert_eq!(files["console.log"].source, HOST_OBSERVED);
+        assert_eq!(files["filesystem.json"].source, HOST_OBSERVED);
+        assert_eq!(
+            files["syscalls.jsonl"].accuracy.as_deref(),
+            Some("sample process tree only; see guest.json for caps and gaps")
+        );
+        assert_eq!(
+            files["filesystem.json"].accuracy.as_deref(),
+            Some(fsdiff::ACCURACY)
+        );
+        assert_eq!(files["processes.jsonl"].accuracy, None);
+        assert_eq!(files["processes.jsonl"].format, "jsonl");
+        assert_eq!(files["kallsyms.txt"].format, "text");
+        assert_eq!(files["guest.json"].format, "json");
     }
 }

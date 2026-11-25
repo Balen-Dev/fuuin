@@ -1,5 +1,13 @@
+# Guest helper (sysmond): static musl binary, built natively under --platform linux/arm64.
+# The image already ships musl-dev (checked), so no apk step.
+FROM rust:1.100-alpine3.22@sha256:f8ddfd4b265d9a9e7fd7c36821af4a55771aee2ac3894294687a66c709319be9 AS helper
+COPY helper /helper
+WORKDIR /helper
+ENV RUSTFLAGS="-C panic=abort --remap-path-prefix=/helper=helper --remap-path-prefix=/usr/local/cargo=cargo -C strip=symbols"
+RUN cargo build --release --locked
+
 # Guest root filesystem for Fuuin sandbox mode (Alpine, aarch64/x86_64 alike).
-# Pinned by tag AND digest (multi-arch index digest) for reproducibility.
+# Both stages are pinned by tag AND digest (multi-arch index digest) for reproducibility.
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # shadow supplies useradd/chpasswd for the runner; busybox applets are kept too.
@@ -25,6 +33,7 @@ RUN apk add --no-cache \
       util-linux=2.42.3-r1 \
       util-linux-login=2.42.3-r1
 
+COPY --from=helper --chmod=0755 /helper/target/release/sysmond /usr/sbin/sysmond
 COPY hide-tools.sh /tmp/hide-tools.sh
 COPY init/init /tmp/init
 COPY init/banner /etc/motd
@@ -42,4 +51,6 @@ RUN set -eu; \
     mkdir -p /etc/default; printf 'SHELL=/bin/bash\n' > /etc/default/useradd; \
     mkdir -p /sample /var/log /run /mnt; \
     printf '/dev/vda / ext4 rw,relatime 0 1\n' > /etc/fstab; \
-    chmod 0644 /etc/profile.d/devtools.sh /etc/motd
+    chmod 0644 /etc/profile.d/devtools.sh /etc/motd; \
+    # /tmp is a plain directory on the root fs (not tmpfs): 1777 root:root, empty
+    find /tmp -mindepth 1 -delete; chown 0:0 /tmp; chmod 1777 /tmp

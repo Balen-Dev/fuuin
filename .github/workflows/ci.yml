@@ -41,8 +41,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo test
 
+  helper:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: guest/helper
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: guest/helper
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
   build:
-    needs: [fmt, clippy, test]
+    needs: [fmt, clippy, test, helper]
     strategy:
       fail-fast: false
       matrix:

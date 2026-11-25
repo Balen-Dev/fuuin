@@ -33,6 +33,20 @@ grep -q '^SHELL=/bin/bash' "$M/etc/default/useradd" && ok "useradd default shell
 [ ! -e "$M/etc/fuuin" ] && ok "no /etc/fuuin" || bad "/etc/fuuin exists"
 n=$(sudo find "$M" -iname '*fuuin*' | wc -l); [ "$n" = 0 ] && ok "no path contains fuuin" || bad "$n paths contain fuuin"
 n=$(sudo grep -rIil fuuin "$M/etc" "$M/sbin" "$M/usr/sbin" "$M/usr/lib/lsb-compat" 2>/dev/null | wc -l); [ "$n" = 0 ] && ok "no text file in /etc,/sbin names the project" || bad "$n files mention fuuin"
+[ -f "$M/usr/sbin/sysmond" ] && [ -x "$M/usr/sbin/sysmond" ] && ok "sysmond present and executable" || bad "sysmond missing/not executable"
+[ "$(stat -c %a:%u "$M/usr/sbin/sysmond")" = "755:0" ] && ok "sysmond 0755 root" || bad "sysmond mode/owner"
+if file "$M/usr/sbin/sysmond" | grep -Eq 'statically linked|static-pie linked'; then ok "sysmond statically linked"; else bad "sysmond not static: $(file "$M/usr/sbin/sysmond")"; fi
+n=$(grep -aic fuuin "$M/usr/sbin/sysmond"); [ "$n" = 0 ] && ok "sysmond strings clean" || bad "sysmond strings mention project ($n)"
+grep -qx '/usr/sbin/sysmond </dev/null >/dev/null 2>&1 &' "$M/sbin/init" && ok "init starts sysmond" || bad "init start line missing"
+grep -q '^    timeout -k 5 25 /usr/sbin/sysmond --flush </dev/null >/dev/null 2>&1$' "$M/sbin/init" && ok "shutdown_now flushes sysmond" || bad "shutdown_now flush line missing"
+[ ! -e "$M/etc/sysmond.key" ] && ok "no /etc/sysmond.key in image" || bad "/etc/sysmond.key present"
+[ -d "$M/tmp" ] && [ "$(stat -c %a:%u "$M/tmp")" = "1777:0" ] && ok "/tmp 1777 root" || bad "/tmp mode/owner"
+[ -z "$(ls -A "$M/tmp")" ] && ok "/tmp empty" || bad "/tmp not empty"
+grep -Eq 'mount .*tmpfs.* /tmp( |$)' "$M/sbin/init" && bad "init mounts tmpfs on /tmp" || ok "init has no tmpfs on /tmp"
+for t in timeout; do
+  found=0; for d in usr/bin usr/sbin bin sbin; do [ -e "$M/$d/$t" ] || [ -L "$M/$d/$t" ] && found=1; done
+  [ $found = 1 ] && ok "on PATH: $t" || bad "missing from PATH: $t"
+done
 [ -d "$M/sample" ] && ok "/sample mountpoint" || bad "/sample missing"
 [ -f "$M/etc/motd" ] && ok "banner at /etc/motd" || bad "banner missing"
 grep -q devtools "$M/etc/profile.d/devtools.sh" && ok "devtools function in profile.d" || bad "devtools function missing"

@@ -407,6 +407,18 @@ fn changes(before: &Entry, after: &Entry) -> Vec<Change> {
     c
 }
 
+/// Drops the guest helper's key file from a baseline taken after
+/// `prepare_rootfs` wrote it: the helper removes it at start, so it would
+/// otherwise show as deleted in every session. Only the baseline loses it,
+/// so a file a sample later puts at that path is still "added".
+pub fn forget_helper_key(mut baseline: Manifest) -> Manifest {
+    baseline.remove(&format!(
+        "/{}",
+        crate::sandbox::runner::rootfs::HELPER_KEY_FILE
+    ));
+    baseline
+}
+
 /// What was added, modified (with how) and deleted between two
 /// manifests, each list sorted by path.
 pub fn diff(before: &Manifest, after: &Manifest) -> FsDiff {
@@ -627,6 +639,31 @@ mod tests {
             .iter()
             .map(|e| (e.path.clone(), e.clone()))
             .collect()
+    }
+
+    #[test]
+    fn helper_key_is_not_a_deletion_but_a_new_one_is_added() {
+        let key = format!("/{}", crate::sandbox::runner::rootfs::HELPER_KEY_FILE);
+        assert_eq!(key, "/etc/sysmond.key");
+        let keep = entry("/etc/hostname", Kind::File, 20, 0o100644, 6, T);
+        let before: Manifest = [
+            (key.clone(), entry(&key, Kind::File, 21, 0o100600, 65, T)),
+            (keep.path.clone(), keep.clone()),
+        ]
+        .into_iter()
+        .collect();
+        let after: Manifest = [(keep.path.clone(), keep.clone())].into_iter().collect();
+        // Unfiltered: a deletion in every session.
+        assert_eq!(diff(&before, &after).deleted.len(), 1);
+        let base = forget_helper_key(before);
+        assert_eq!(diff(&base, &after), FsDiff::default());
+        // A file a sample puts there later is still added.
+        let mut planted = after.clone();
+        planted.insert(key.clone(), entry(&key, Kind::File, 30, 0o100644, 3, T));
+        let d = diff(&base, &planted);
+        assert_eq!(d.added.len(), 1);
+        assert_eq!(d.added[0].path, key);
+        assert!(d.deleted.is_empty());
     }
 
     #[test]

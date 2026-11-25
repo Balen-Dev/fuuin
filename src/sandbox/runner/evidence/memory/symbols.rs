@@ -79,6 +79,14 @@ fn check_range(r: Range, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One `/proc/kallsyms` line as `(address, type, name)`; `None` for a line
+/// that is not one. Fields after the name (a module) are ignored.
+pub fn parse_kallsyms_line(line: &str) -> Option<(u64, &str, &str)> {
+    let mut f = line.split_whitespace();
+    let (addr, ty, name) = (f.next()?, f.next()?, f.next()?);
+    Some((hex(addr)?, ty, name))
+}
+
 /// Symbols the parser locates the regions with (first occurrence of each).
 #[derive(Default)]
 struct Anchors {
@@ -142,11 +150,9 @@ impl KernelMap {
                     }
                 }
                 Sec::Kallsyms => {
-                    let mut f = line.split_whitespace();
-                    let (Some(addr), Some(ty), Some(name)) = (f.next(), f.next(), f.next()) else {
+                    let Some((addr, ty, name)) = parse_kallsyms_line(line) else {
                         continue;
                     };
-                    let Some(addr) = hex(addr) else { continue };
                     let anchor = match name {
                         "_stext" => Some(&mut anchors.stext),
                         "_etext" => Some(&mut anchors.etext),
@@ -222,6 +228,12 @@ impl KernelMap {
             return None;
         }
         pa.checked_add(self.voff)
+    }
+
+    /// The code symbols (`T`/`t`/`W`/`w`) as `(address, name)`, sorted by
+    /// address then name, without repeats.
+    pub fn symbols(&self) -> &[(u64, String)] {
+        &self.syms
     }
 
     /// The code symbol at or before `va` and the offset into it.
@@ -463,6 +475,44 @@ ffff800009c90000 D _sdata\n";
             "1081860000-10818fffff : Kernel bss",
         );
         assert!(KernelMap::parse(&high).unwrap_err().contains("Kernel bss"));
+    }
+
+    #[test]
+    fn symbols_accessor_returns_sorted_pairs() {
+        // Out of order, repeated, and with non-code types mixed in.
+        let text = MAP.replace(
+            "ffff800008010100 T bar\n",
+            "ffff800008010100 T bar\nffff800008010080 W baz\nffff800008010040 t foo\n\
+             ffff800008020000 D data_sym\nffff800008030000 r ro_sym\n",
+        );
+        let m = KernelMap::parse(&text).unwrap();
+        let want: Vec<(u64, String)> = [
+            (TEXT, "_stext"),
+            (TEXT, "_text"),
+            (TEXT + 0x40, "foo"),
+            (TEXT + 0x80, "baz"),
+            (TEXT + 0x100, "bar"),
+        ]
+        .into_iter()
+        .map(|(a, n)| (a, n.to_string()))
+        .collect();
+        assert_eq!(m.symbols(), &want[..]);
+    }
+
+    #[test]
+    fn kallsyms_line_reader() {
+        assert_eq!(
+            parse_kallsyms_line("ffff800008010000 T _stext"),
+            Some((TEXT, "T", "_stext"))
+        );
+        // Module symbols carry a fourth field; the name is still the third.
+        assert_eq!(
+            parse_kallsyms_line("  0000000000000000 t foo\t[mod]"),
+            Some((0, "t", "foo"))
+        );
+        for bad in ["", "zz T x", "ffff800008010000 T", "ffff800008010000"] {
+            assert_eq!(parse_kallsyms_line(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

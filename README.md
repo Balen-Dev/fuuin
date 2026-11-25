@@ -43,16 +43,97 @@ Each sandbox run leaves one folder with these files:
 | `dns.json` | JSON | DNS queries found in the capture: name, type, status and answers. |
 | `connections.json` | JSON | Every destination the guest tried to reach (protocol, address, port, packets, bytes) and whether it ever answered. |
 | `filesystem.json` | JSON | Files added, modified and deleted on the guest's disk, with a summary; added files carry a SHA-256. |
+| `processes.jsonl` | JSON Lines | Guest-reported: every process start and exit in the guest, and uid changes, as the guest helper saw them. See [Guest-reported evidence](#guest-reported-evidence). |
+| `file_events.jsonl` | JSON Lines | Guest-reported: every file created, written, renamed, deleted or changed in attributes in the guest, with the process that did it when the kernel says. |
+| `syscalls.jsonl` | JSON Lines | Guest-reported: a filtered syscall trace of the sample's process tree, from the guest kernel's audit subsystem (process, file, network and kernel-facing calls; reads, writes and `mmap` are left out). |
+| `kallsyms.txt` | text | Guest-reported: the guest's `/proc/kallsyms` as the helper read it at boot, as root, byte for byte as received (capped at 8 MiB). `guest.json` (`kallsyms`) says how it compares with the kernel map built into `fuuin`. |
+| `guest.json` | JSON | Guest-reported: the host's summary of the guest helper's channel: when it connected, line counts, drops and caps, syscall events lost in the guest (`dropped.syscalls`), connections that failed to authenticate, signs of tampering (`tamper`, including the guest's audit settings being changed), and `absent` with the reason when the helper never ran, how `kallsyms.txt` compares with the built-in kernel map (`kallsyms`), the guest's shutdown request (`shutdown`) and the sync at detach (`sync_at_detach`). |
 | `meta.json` | JSON | What ran (sample name, SHA-256, size), when, with which settings, how the session ended, and a list of the files with their format and source. |
 | `report.html` | HTML | Derived: the report page, written after the session from the files above. See [Report](#report). |
 | `report.json` | JSON | Derived: the verdict, the score and every sign, for scripts. |
 | `virustotal.json` | JSON | Derived: the VirusTotal result for the sample, only after a guided check of the same file in the same run. |
 
-Apart from the two plain-text logs, the packet capture and `report.html`, every file is JSON (one document, or one JSON object per line for `commands.jsonl`) with lowercase field names and RFC 3339 UTC times, so `jq`, scripts and the HTML report can read it directly.
+Apart from the two plain-text logs, the packet capture and `report.html`, every file is JSON (one document, or one JSON object per line for the `.jsonl` files) with lowercase field names and RFC 3339 UTC times, so `jq`, scripts and the HTML report can read it directly.
 
-- **Trust.** Every evidence file is *host-observed*: produced by the host from what crossed the console, the network interface or the disk, never reported by the guest. `meta.json` says so per file (`"source": "host-observed"`). The guest can still print misleading text to its own console, but it cannot edit these files.
+- **Trust.** Most evidence files are *host-observed*: produced by the host from what crossed the console, the network interface or the disk, never reported by the guest. The guest can still print misleading text to its own console, but it cannot edit these files. `processes.jsonl`, `file_events.jsonl`, `syscalls.jsonl`, `kallsyms.txt` and `guest.json` are *guest-reported*: a small helper inside the guest (it starts at boot) watches processes and files and streams what it sees to the host over a private virtio-vsock channel, and the host writes it down as it arrives. The guest wrote that evidence, so weigh it accordingly: a sample running as root can lie to the helper, feed it false events, or kill it. The host cannot prevent that, but it records what it can see in `guest.json`: connections that did not present the session's key (`rejected`, `tamper`), the helper disconnecting and not coming back, lines dropped or out of order, and a helper that never connected (`absent`; noted once 30 s have passed since the console login, or at once when no login line was seen). Those also appear as notes in `meta.json` and, at detach, as yellow notes on the rail. `meta.json` gives each file's source (`"source": "host-observed"` or `"guest-reported"`).
 - **`filesystem.json` is best-effort.** The disk image is read with `debugfs` after the session (it is never mounted), and writes still in the guest's page cache when it stopped are lost. `meta.json` marks it `"accuracy": "best-effort: unsynced guest writes may be missing"`.
+- **Protocol.** The helper speaks protocol version 1 (`"v":1` in its hello). A published guest image keeps its helper, so future versions of `fuuin` keep accepting v1 hellos.
 - **Unexpected ends.** A session that ends without a detach and without a shutdown you typed (`poweroff`, `halt`, `reboot`, `shutdown`, `init 0`, `init 6`), or because Firecracker exited with an error, is reported as `Session ended unexpectedly: ...` with `Evidence was saved; treat this sample as hostile.` `meta.json` records it in `end` (`"unexpected": true`), and `fuuin` exits with code **3**, so scripts can tell it apart from errors (1) and usage mistakes (2).
+
+### Guest-reported evidence
+
+The guest helper's lines are written one JSON object per line, in the order they arrived. Every line starts with `t` (when the host received it, RFC 3339 UTC), `guest_t` (the guest's clock, which the guest controls) and `n` (the helper's sequence number for that file; the host drops repeats and records gaps in `guest.json`). `sample` is `true` when the process runs a file that was not in the clean boot image (a file under `/sample/`, or one created or changed after boot) or descends from one that does; for a file event, when the process that caused it is such a process.
+
+`processes.jsonl`:
+
+```json
+{"t":"…","guest_t":"…","n":7,"event":"start","pid":412,"ppid":388,"uid":1000,"gid":1000,"exe":"/sample/hello-elf","cmd":["/sample/hello-elf"],"cwd":"/home/alice","sample":true}
+{"t":"…","guest_t":"…","n":8,"event":"exit","pid":412,"ppid":388,"uid":1000,"gid":1000,"exe":"/sample/hello-elf","cmd":[],"cwd":"","code":0,"signal":null,"sample":true}
+```
+
+`event` is `start`, `exit` or `setuid`. Only a `start` line carries `cmd` and `cwd`; `exit` and `setuid` lines have `"cmd":[]` and `"cwd":""` and keep `exe` from the start. An `exit` line always has `code` and `signal` (one of them `null`); a `setuid` line adds `from_uid`, the effective uid before the change, when the helper knows it. It learns a process's ids when the process forks, execs or changes uid while the helper runs, in a bounded table, so `from_uid` is missing for a process it never saw and can be missing when the table was full. The helper bounds each line: `exe`, `cwd` and each `cmd` word at 4096 bytes, `cmd` at 256 words and 8 KiB as read, and the whole line at 60 KiB (a control byte takes six bytes once JSON-escaped, so a hostile command line or path could otherwise outgrow the host's 64 KiB line limit); over that, `cmd` loses words from the end and then its first word is shortened. A line with any cut ends with `"truncated":true`; the key is absent otherwise.
+
+`file_events.jsonl`:
+
+```json
+{"t":"…","guest_t":"…","n":1,"event":"create","path":"/tmp/x","kind":"file","pid":412,"sample":true}
+{"t":"…","guest_t":"…","n":2,"event":"rename","path":"/tmp/y","old_path":"/tmp/x","kind":"file","pid":412,"sample":true}
+```
+
+`event` is one of `create`, `modify`, `close_write`, `delete`, `rename` (with `old_path`) or `attrib`; `kind` is `file` or `dir`; `pid` is `null` when the kernel gave none. `path` and `old_path` are cut at 4096 bytes; a line with a cut ends with `"truncated":true`.
+
+`syscalls.jsonl`:
+
+```json
+{"t":"…","guest_t":"…","n":1,"pid":412,"ppid":388,"uid":1000,"comm":"hello-elf","exe":"/sample/hello-elf","syscall":"execve","nr":221,"args":["0xaaaaf1c0","0xaaaaf1e0","0xffffd2a8","0x0"],"ret":0,"success":true,"cwd":"/home/alice","paths":["/sample/hello-elf"],"sockaddr":null,"argv":["/sample/hello-elf"]}
+{"t":"…","guest_t":"…","n":2,"pid":412,"ppid":388,"uid":1000,"comm":"hello-elf","exe":"/sample/hello-elf","syscall":"connect","nr":203,"args":["0x3","0xaaaae300","0x10","0x0"],"ret":-111,"success":false,"cwd":"/home/alice","paths":[],"sockaddr":{"family":"inet","addr":"93.184.216.34","port":443},"argv":null}
+```
+
+One line per traced syscall of a process in the sample's tree (the sample and everything it starts), never the helper's own or your shell's. The helper registers as the guest kernel's audit daemon and loads syscall-exit rules; the guest boots with `audit=1`, so processes started before the helper are covered too. `syscall` and `nr` are the aarch64 name and number (there is no `open`, `unlink` or `fork` on aarch64: the `at` forms are the real ones); `args` are the first four raw arguments in hex; `ret` is the return value (a negative errno on failure) and `success` the kernel's verdict; `paths` are the names the kernel resolved; `sockaddr` is the address given to `connect`, `bind` or `sendto` (`family` is `inet`, `inet6`, `unix` with `path`, or the numeric family), else `null`; `argv` is filled for `execve`/`execveat`, else `null`. The helper bounds each line: `comm`, `exe`, `cwd`, each `paths` entry, `sockaddr.path` and each argument at 4096 bytes, `paths` at 256 items, `argv` at 256 arguments and about 24 KiB, and the whole line at 60 KiB. A line with any cut ends with `"truncated":true`; the key is absent otherwise. Traced: process calls (`execve`, `execveat`, `ptrace`, `kill`, `tkill`, `prctl`, `setuid`, `setgid`, `setresuid`, `setresgid`, `setsid`), files (`openat`, `openat2`, `unlinkat`, `renameat`, `renameat2`, `linkat`, `symlinkat`, `fchmodat`, `fchownat`, `mount`, `umount2`, `memfd_create`, `truncate`, `ftruncate`), network (`socket`, `connect`, `bind`, `listen`, `accept4`, `sendto`, `sendmsg`) and kernel-facing calls (`init_module`, `finit_module`, `bpf`, `perf_event_open`, `kexec_load`, `reboot`, `mprotect` with `PROT_EXEC`, `process_vm_writev`).
+
+`meta.json` marks the file `"accuracy": "sample process tree only; see guest.json for caps and gaps"`. Events the guest lost never reach the host as lines; `guest.json` counts them in one total, `dropped.syscalls`, broken down in `syscall_loss`: `ring` (lines the helper's resend buffer had to drop), `incomplete` (events whose records never all arrived) and `audit_lost` (records the kernel's audit backlog dropped in a flood). The last two count every audited event in the guest, so they can include processes outside the sample tree; the `meta.json` note (`guest syscall trace lost N event(s) in the guest …`) says so. They are not in `overflow`, which counts the file watcher's and process watcher's own overflow reports.
+
+A sample running as root can take the audit socket, switch audit off, change its failure mode or delete the rules. The helper checks every 5 s, tries once to restore each setting and reloads the rules, and reports what it saw; the host records each as a `guest.json` `tamper` entry with the host's time, and a `meta.json` note (`guest audit tampered with: …; the syscall trace may be incomplete`). These entries have their own bound of 16, apart from the 16 entries for unauthenticated connections, so a flood of bad connections cannot hide them; `audit_tamper_events` counts them all, and any past the bound add one more note:
+
+- `audit_taken at <t>`: another process registered as the audit daemon.
+- `audit_reset at <t>`: no process holds the audit socket any more.
+- `audit_tampered:enabled=<v> at <t>`: audit was switched off (`0`) or locked (`2`).
+- `audit_tampered:failure=<v> at <t>`: the failure mode is no longer silent (`1` logs, `2` panics the guest on a lost record).
+- `audit_tampered:remove_rule count=<n> at <t>`: `n` of the helper's rules were removed.
+
+On a quiet boot (no `--verbose`) the guest console shows kernel errors and worse only (`loglevel=4`), so audit records the kernel prints while no audit daemon is registered never reach the console; a kernel panic still does.
+
+`kallsyms.txt` is plain text, not JSON: the helper reads `/proc/kallsyms` once at boot, before the console login, and sends it in chunks that the host appends as they arrive. The host compares it with the map of the pinned guest kernel built into `fuuin` and records the result in `guest.json` as `kallsyms`:
+
+```json
+"kallsyms": {"status": "mismatch", "symbols": 42707, "mismatched": 1,
+             "examples": [{"name": "do_sys_openat2", "embedded": "0xffff8000082a1b40", "guest": "0xffff800009000000"}]}
+```
+
+`symbols` is the number of kallsyms lines received. `mismatched` is how many code symbols of the built-in map the guest does not list at the same address. `examples` shows the first 20 of them, with the map's address and, when the symbol moved, the guest's (`null` when it is missing). `status` is one of:
+
+- `match`: every code symbol of the built-in map is in the guest at the same address. This is the kernel `fuuin` expects, unmodified as far as its symbol table shows.
+- `mismatch`: some are missing or moved: a different kernel, or one whose symbol table was changed (a rootkit).
+- `hidden`: every address was zero (`kptr_restrict`, or a reader without the privilege to see them).
+- `missing`: no kallsyms text arrived.
+- `unparsed`: text arrived, but none of it is kallsyms lines.
+- `incomplete`: the dump is not whole (no end marker, a hole in its line numbers, the 8 MiB cap, or a second helper start), so it is not judged `match` or `mismatch`. `mismatched` still counts what the part that arrived shows.
+
+When the helper never connected, the status is `missing` and the never-connected note explains it; any other status but `match` adds a `meta.json` note (`guest kallsyms: …`).
+
+Each file has a size cap: when one is reached, later lines for that file are dropped, and `guest.json` (`capped`) and a `meta.json` note say so. The caps are 50,000 lines for `processes.jsonl`, 200,000 for `file_events.jsonl` and `syscalls.jsonl`, and 8 MiB for `kallsyms.txt`. The helper already bounds its lines (and marks them `"truncated":true`, see above); the host also cuts any longer string field to 4096 bytes and any longer list (`cmd`, `args`, `paths`, `argv`) to 256 items, and those host cuts are silent. A line over the host's 64 KiB limit, or one that is not a known shape, is dropped and counted in `guest.json` (`bad_lines`), and its sequence number shows as a gap; bad lines, gaps and `overflow` reports each add a `meta.json` note.
+
+When the guest shuts down from inside (`poweroff`, `reboot`, or a sample that does), init asks the helper to flush, and the helper asks the host for a last memory checkpoint first (`guest_shutdown` in `memory.json`); `guest.json` (`shutdown`) records when it asked (`requested`) and whether that checkpoint (`checkpoint`) was `done`, `skipped: …` or `not needed` (memory check off), and is `null` when the guest never asked:
+
+```json
+"shutdown": {"requested": "2026-11-24T10:15:02Z", "checkpoint": "done"}, "sync_at_detach": "not connected"
+```
+
+After a shutdown you typed, the host has already taken its own `shutdown` checkpoint. That checkpoint resets the guest channel (every checkpoint does; the helper reconnects), so the helper's request often never reaches the host and `shutdown` stays `null`; when it does, it is recorded as `skipped: shutdown checkpoint already taken`. A shutdown the console did not show as typed (a sample's, or a line such as `sleep 1; poweroff`) usually gets the `guest_shutdown` checkpoint, and the session still counts as an unexpected end. The helper asks only while it is connected: a shutdown that starts while it is reconnecting after a checkpoint gets no `guest_shutdown` checkpoint (`shutdown` is `null` and `final_check` is `missed`). The `guest_shutdown` checkpoint resets the channel too, so the host sends its answer again to the helper of the boot that asked, right after it reconnects, and the guest then goes down without waiting. Because the guest chooses when to ask, its `guest_shutdown` checkpoint counts as the final memory check only if Firecracker exits within 30 s of it (init's 25 s flush bound plus unmount and reboot). A guest that keeps running longer and then goes down by itself gets `final_check: missed: the guest shut down before the final check` in `memory.json`, the same yellow line on the rail, and a `meta.json` note saying how many seconds it ran past its checkpoint; a guest still running at detach gets the detach checkpoint as usual.
+
+Each memory snapshot resets the guest channel and the helper reconnects; nothing is lost, as it resends what the host has not confirmed. `guest.json` counts all reconnects in `reconnects`, and in `reconnects_after_checkpoint` those that followed a memory snapshot with no other reconnect in between (a checkpoint skipped before pausing the guest does not count). The other reconnects were not caused by the memory check and are worth a look.
+
+At detach, the host asks the helper to sync the guest disk and send what it still holds, and waits up to 5 s (`Syncing guest disk`); `guest.json` (`sync_at_detach`) says `done`, `timed out` (also a `meta.json` note) or `not connected` (the guest was already gone, as after a shutdown, or the helper never connected). If the helper's last heartbeat is more than 15 s old at detach and the end of `console.log` shows `Kernel panic`, a `meta.json` note says the guest stopped responding.
 
 ### Memory check
 
@@ -87,7 +168,7 @@ The memory check looks for a sample that patched the guest kernel (a rootkit hoo
 | `final_check` | `done`, or the `missed: ...` reason (also when the final checkpoint was skipped). |
 | `tracking_gap` | `true` when a checkpoint after login failed once the guest was paused (other than for lack of space): its pages may never have been analysed, so later "unchanged" lines are yellow. |
 | `skipped` | Present only when the check did not run at all (for example on a piped console): the reason, with no checkpoints. |
-| `checkpoints[].trigger` | `login`, `interval`, `detach` or `shutdown`. |
+| `checkpoints[].trigger` | `login`, `interval`, `detach`, `shutdown` (a typed shutdown command) or `guest_shutdown` (the guest helper asked, from init's shutdown path). |
 | `checkpoints[].pages` | Pages written since the previous checkpoint, by region. |
 | `checkpoints[].kernel_modified` | Kernel code or read-only data differs from login (self-patches excepted). |
 | `checkpoints[].findings[].class` | `modified` (red), or `self_patch` (yellow): a NOP/branch flip as above. |
@@ -295,16 +376,19 @@ git push origin v0.1.0
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the full CI (fmt, clippy, test, builds), and publishes a GitHub Release with `fuuin-linux-x86_64`, `fuuin-linux-aarch64`, `fuuin-macos-aarch64` and their `SHA256SUMS`. `scripts/install-linux.sh --release` downloads from it.
 
-**Guest artifacts (`guest-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. The runner downloads them from the release named by `GUEST_RELEASE_TAG` in `src/sandbox/runner/assets.rs` (`guest-v1`) and uses each one only if its SHA-256 matches the checksum embedded there. The kernel symbol map for the memory check is not a release artifact: `guest/make-kernel-symbols.sh` writes it to `guest/kernel-symbols-aarch64.txt`, which is committed and compiled into every build (`EMBEDDED` in `src/sandbox/runner/evidence/memory/symbols.rs`, checked against its pinned checksum by a unit test). A new kernel needs a new map. To publish the three downloaded artifacts:
+**Guest artifacts (`guest-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. The runner downloads them from the release named by `GUEST_RELEASE_TAG` in `src/sandbox/runner/assets.rs` (`guest-v2`) and uses each one only if its SHA-256 matches the checksum embedded there. The kernel symbol map for the memory check is not a release artifact: `guest/make-kernel-symbols.sh` writes it to `guest/kernel-symbols-aarch64.txt`, which is committed and compiled into every build (`EMBEDDED` in `src/sandbox/runner/evidence/memory/symbols.rs`, checked against its pinned checksum by a unit test). A new kernel needs a new map. To publish the three downloaded artifacts:
 
 ```sh
 (cd guest/out && shasum -a 256 -c SHA256SUMS)   # must match the checksums in assets.rs
-gh release create guest-v1 guest/out/vmlinux-aarch64 guest/out/rootfs-aarch64.ext4 \
+gh release create guest-v2 guest/out/vmlinux-aarch64 guest/out/rootfs-aarch64.ext4 \
   guest/out/persona-aarch64.tar guest/out/SHA256SUMS \
-  --target main --title "Guest artifacts v1" --notes "Guest kernel, rootfs and persona pack for aarch64." --latest=false
+  --target <full 40-hex commit id> --title "Guest artifacts v2" \
+  --notes "Guest kernel, rootfs (with the sysmond helper) and persona pack for aarch64." --latest=false
 ```
 
-A rebuilt guest changes its checksums, so it ships as a new tag (`guest-v2`) together with a Fuuin release whose `assets.rs` carries the new tag and checksums. Never replace files in an existing guest release: binaries already in use would reject them.
+The target is the full commit id the image was built from (GitHub rejects a short id), and that commit must already be pushed.
+
+A rebuilt guest changes its checksums, so it ships as a new tag (`guest-v3` next) together with a Fuuin release whose `assets.rs` carries the new tag and checksums. Never replace files in an existing guest release: binaries already in use would reject them.
 
 ## License
 

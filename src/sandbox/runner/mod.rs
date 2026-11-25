@@ -716,6 +716,10 @@ fn session_main(
     };
 
     let mut notes: Vec<String> = Vec::new();
+    // A folder made with a development image says so later too.
+    if assets.notes.iter().any(|n| n == assets::DEV_IMAGE_NOTE) {
+        notes.push(assets::DEV_IMAGE_NOTE.to_string());
+    }
     let result = boot_and_attach(
         &opts,
         &mut sess,
@@ -747,25 +751,7 @@ fn session_main(
     if let Some((ev, mut m)) = evidence {
         m.ended = Some(crate::clock::rfc3339_utc(crate::clock::now_secs()));
         m.notes.extend(notes);
-        m.files = ev
-            .file_sizes()
-            .into_iter()
-            .filter(|(n, _)| n != "meta.json" && !n.ends_with(".tmp"))
-            .map(|(n, bytes)| {
-                let format = evidence::meta::format_of(&n).to_string();
-                let accuracy = (n == evidence::fsdiff::FILE_NAME)
-                    .then(|| evidence::fsdiff::ACCURACY.to_string());
-                (
-                    n,
-                    evidence::meta::FileMeta {
-                        bytes,
-                        source: evidence::meta::HOST_OBSERVED.to_string(),
-                        format,
-                        accuracy,
-                    },
-                )
-            })
-            .collect();
+        m.files = evidence::meta::files_meta(ev.file_sizes());
         m.end = Some(end.clone().unwrap_or_else(|| EndMeta {
             reason: "error".to_string(),
             unexpected: false,
@@ -839,6 +825,12 @@ fn boot_and_attach(
             }
         },
     )?;
+    // The guest helper's per-session key: written into the rootfs copy for
+    // the helper (root, started before any login) to read and unlink, and
+    // required on its hello, so no other guest process can take over the
+    // channel. Only when the channel will run. A secret: never printed,
+    // logged or written to the evidence folder.
+    let helper_key = evidence.map(|_| crate::persona::random_hex(64));
     step(
         "Personalising guest",
         "Follow the message above; otherwise check that shadow (useradd, chpasswd) \
@@ -851,6 +843,7 @@ fn boot_and_attach(
                 hostname,
                 opts.lived_in,
                 persona.as_deref(),
+                helper_key.as_deref(),
             )
         },
     )?;
@@ -858,7 +851,8 @@ fn boot_and_attach(
     // skipped. A failure is a note and the session goes on.
     let baseline = evidence.and_then(|_| {
         disk_step("Recording disk baseline", notes, |n| {
-            evidence::fsdiff::manifest(&rootfs_img, n)
+            // The helper removes its key file at start; not a deletion.
+            evidence::fsdiff::manifest(&rootfs_img, n).map(evidence::fsdiff::forget_helper_key)
         })
     });
     let rootfs_path = rootfs_img.clone();
@@ -984,6 +978,25 @@ fn boot_and_attach(
         }
     });
     let memory_on = snap.is_some();
+    // The guest helper's channel: a socket in the jail that Firecracker
+    // connects the guest's vsock port to. Only with an evidence folder to
+    // write into; one that cannot be set up is a note, and the guest then
+    // runs without the vsock device (its helper retries quietly).
+    // Why there is no channel, for `guest.json`.
+    let mut guest_absent: Option<String> = None;
+    let guest =
+        evidence.and_then(
+            |ev| match start_guest_channel(ev, &jail, helper_key.as_deref()) {
+                Ok(ch) => Some(ch),
+                Err(e) => {
+                    let n = format!("guest activity capture unavailable: {e}");
+                    note(&n);
+                    guest_absent = Some(n.clone());
+                    notes.push(n);
+                    None
+                }
+            },
+        );
 
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1008,6 +1021,10 @@ fn boot_and_attach(
             tap: netdev.tap().to_string(),
             mac: netdev.mac().to_string(),
         }),
+        vsock: guest.as_ref().map(|_| firecracker::VsockSpec {
+            guest_cid: evidence::guest::GUEST_CID,
+            uds_path: evidence::guest::VSOCK_UDS.into(),
+        }),
     };
     let mut fc = step(
         "Starting MicroVM",
@@ -1018,6 +1035,19 @@ fn boot_and_attach(
             Ok(fc)
         },
     )?;
+    // Firecracker refused the vsock device: the VM runs without it, so the
+    // channel has nothing to listen for.
+    let guest = match (guest, fc.vsock_error()) {
+        (Some(ch), Some(e)) => {
+            let n = format!("guest activity capture unavailable: {}", one_line_note(e));
+            note(&n);
+            guest_absent = Some(n.clone());
+            notes.push(n);
+            let _ = ch.finish();
+            None
+        }
+        (guest, _) => guest,
+    };
 
     // The checkpointer holds its own API handle, so the console bridge can
     // hold `&mut fc` meanwhile.
@@ -1030,7 +1060,7 @@ fn boot_and_attach(
     };
     // The login, interval and shutdown checkpoints run from the console
     // bridge; the hooks hold the checkpointer until the bridge returns.
-    let mut hooks = match (memory.as_mut(), evidence) {
+    let memory_hooks = match (memory.as_mut(), evidence) {
         (Some(cp), Some(ev)) => Some(evidence::memory::checkpoint::MemoryHooks::new(
             cp,
             ev,
@@ -1038,6 +1068,19 @@ fn boot_and_attach(
             crate::ui::look(),
         )),
         _ => None,
+    };
+    // The guest helper's requests (its shutdown checkpoint) are answered
+    // from the bridge too, so the hooks run whenever either is on.
+    let guest_handle = guest.as_ref().map(evidence::guest::GuestChannel::handle);
+    let fc_pid = fc.child_mut().id();
+    let mut hooks = if memory_hooks.is_some() || guest_handle.is_some() {
+        Some(evidence::guest::hooks::GuestHooks::new(
+            memory_hooks,
+            guest_handle.clone().unwrap_or_default(),
+            Box::new(move || pid_alive(fc_pid)),
+        ))
+    } else {
+        None
     };
 
     // A transcript that cannot be opened is noted, not fatal: the rest of
@@ -1085,8 +1128,11 @@ fn boot_and_attach(
             hooks.as_mut().map(|h| h as &mut dyn console::ConsoleHooks),
         ),
     };
-    let hooked = hooks.map(|h| h.finish()).unwrap_or_default();
-    notes.extend(hooked.notes);
+    // When the console ended: how long the guest had been silent then.
+    let detached_at = crate::clock::now_secs();
+    let hooked = hooks
+        .map(evidence::guest::hooks::GuestHooks::finish)
+        .unwrap_or_default();
     // Lines whose echo came without a trailing newline (a `poweroff` the
     // guest acted on at once) are settled now, before the last command is
     // read.
@@ -1101,35 +1147,138 @@ fn boot_and_attach(
         notes.push(n);
     }
     let last_command = transcript.as_ref().and_then(|t| t.last_command());
-    // Firecracker's own status if it exited by itself (before `stop`).
+    // Firecracker's own status if it exited by itself (before `stop`), and
+    // when it was seen gone: the bridge ends as soon as it exits.
     let fc_status = fc.try_wait().ok().flatten();
+    let mut fc_gone_at = fc_status.map(|_| detached_at);
+    // Before the final checkpoint: the helper syncs the guest disk and
+    // sends what it still holds; once it answers, every line it sent
+    // before is written. A guest that is gone, or a helper that never
+    // connected, is not asked.
+    let synced = guest_handle.as_ref().map(|h| {
+        if fc_status.is_some() || !h.connected() {
+            return evidence::guest::hooks::SyncOutcome::NotConnected;
+        }
+        let spinner = Phase::start("Syncing guest disk");
+        let r = h.sync_at_detach(evidence::guest::hooks::SYNC_TIMEOUT);
+        drop(spinner);
+        if r == evidence::guest::hooks::SyncOutcome::TimedOut {
+            note(evidence::guest::summary::sync_timed_out_note());
+        }
+        r
+    });
+    // The guest runs no more after this: the final checkpoint pauses it.
+    // The helper's silence and death are judged up to here.
+    let observed_until = crate::clock::now_secs();
+    // The guest may have powered off during the sync (a shutdown acked
+    // there releases init): look again before choosing the final check.
+    let fc_status = fc_status.or_else(|| fc.try_wait().ok().flatten());
+    if fc_status.is_some() {
+        fc_gone_at.get_or_insert(observed_until);
+    }
+    // A shutdown request first seen during the sync was acked there; the
+    // detach checkpoint below stands in for its own.
+    let shutdown = hooked.shutdown.or_else(|| {
+        guest_handle
+            .as_ref()
+            .filter(|h| h.take_shutdown_seen())
+            .map(|_| evidence::guest::hooks::ShutdownRecord {
+                requested: crate::clock::now_secs(),
+                checkpoint: if memory.is_some() {
+                    evidence::guest::hooks::CHECKPOINT_AT_DETACH
+                } else {
+                    evidence::guest::hooks::CHECKPOINT_NOT_NEEDED
+                }
+                .to_string(),
+            })
+    });
     // The final memory checkpoint, on the paused guest, while Firecracker
     // is alive; its line is shown after `Stopping MicroVM`.
     // After a `shutdown` checkpoint the final check is done; a guest that
     // then went down needs no other (and says nothing more), one still
-    // running gets the detach checkpoint anyway. The pause can take a
+    // running gets the detach checkpoint anyway. The guest's own
+    // `guest_shutdown` checkpoint counts only if Firecracker exited within
+    // 30 s of it: the guest chose when to ask. The pause can take a
     // while: a spinner shows meanwhile, the line follows `Stopping MicroVM`.
     let memory_line = memory.as_mut().and_then(|cp| {
         let look = crate::ui::look();
+        let shut_down_before = || {
+            evidence::memory::checkpoint::skipped_line(
+                "the guest shut down before the final check",
+                look,
+            )
+        };
         if fc_status.is_none() {
             let spinner = Phase::start("Memory check");
             let e = cp.final_checkpoint(crate::clock::now_secs());
             drop(spinner);
             report_resume_failure(cp, notes);
             Some(evidence::memory::checkpoint::rail_line(&e, look))
-        } else if hooked.shutdown_checked {
-            None
+        } else if hooked.memory.shutdown_checked {
+            let gone = fc_gone_at.unwrap_or(observed_until);
+            // A skipped checkpoint already left `missed: <why>`.
+            let ran = hooked
+                .memory
+                .overran_guest_shutdown(gone)
+                .filter(|_| cp.log().final_check == evidence::memory::checkpoint::FINAL_DONE)?;
+            cp.set_final_check(evidence::memory::checkpoint::FINAL_MISSED);
+            let n = format!(
+                "the guest ran {ran} s past its own shutdown checkpoint (more than {} s), so that checkpoint does not count as the final memory check",
+                evidence::memory::checkpoint::GUEST_SHUTDOWN_GRACE_S
+            );
+            note(&n);
+            notes.push(n);
+            Some(shut_down_before())
         } else {
-            Some(evidence::memory::checkpoint::skipped_line(
-                "the guest shut down before the final check",
-                look,
-            ))
+            Some(shut_down_before())
         }
     });
     if let (Some(cp), Some(ev)) = (memory.as_ref(), evidence) {
         write_memory_json(cp, ev, notes);
     }
     drop(memory);
+    // What the guest helper reported, written as `guest.json`; with no
+    // channel, why. The channel stops only now, so lines sent during the
+    // sync are written. Its notes go into `meta.json`; failing to write it
+    // is only a note.
+    let guest_summary = match guest {
+        Some(ch) => {
+            let mut sum = ch.finish();
+            sum.observed_until(observed_until);
+            sum.shutdown = shutdown;
+            sum.sync_at_detach = synced;
+            sum.login = hooked.login;
+            // A guest that went quiet with a kernel panic on its console
+            // (`end.reason` stays `detached`; the report may weigh it).
+            if let Some(t) = sum.quiet_since(detached_at)
+                && transcript
+                    .as_ref()
+                    .is_some_and(|tr| tr.tail_contains("Kernel panic", 4096))
+            {
+                sum.note_kernel_panic(t);
+            }
+            Some(sum)
+        }
+        None => guest_absent.map(evidence::guest::GuestSummary::absent),
+    };
+    if let (Some(ev), Some(sum)) = (evidence, &guest_summary) {
+        // On the rail too (sanitized), except the sync timeout, which was
+        // shown as it happened.
+        let sync_note = evidence::guest::summary::sync_timed_out_note();
+        for n in sum.notes() {
+            let n = one_line_note(&n);
+            if n != sync_note {
+                note(&n);
+            }
+            notes.push(n);
+        }
+        if let Err(e) = sum.write(ev) {
+            let n = format!("could not write guest.json: {e}");
+            note(&n);
+            notes.push(n);
+        }
+    }
+    notes.extend(hooked.memory.notes);
     let stopped = step(
         "Stopping MicroVM",
         "Kill the leftover firecracker process by hand.",
@@ -1175,6 +1324,66 @@ fn boot_and_attach(
             Err(())
         }
     }
+}
+
+/// Whether process `pid` is still running (signal 0 reaches it). A zombie
+/// still counts: the bridge reaps Firecracker within one loop, and a
+/// checkpoint against a dead API socket fails and is skipped anyway.
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: kill with signal 0 sends nothing; it only checks the pid.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// An error for a note: its first line, without control or bidi
+/// characters (Firecracker's log tail can quote guest-influenced text),
+/// at most 300 characters.
+fn one_line_note(e: &str) -> String {
+    let first = e.lines().next().unwrap_or("").trim();
+    let mut s: String = crate::ui::report::sanitize(first)
+        .chars()
+        .take(300)
+        .collect();
+    if first.chars().count() > 300 {
+        s.push('…');
+    }
+    s
+}
+
+/// Binds the guest channel's socket where the jailed Firecracker will look
+/// for it (`<chroot>/vsock/v.sock_5100`), owned by the jail's uid/gid, 0600.
+///
+/// The `vsock` folder exists because Firecracker, running as the jail uid,
+/// creates its own listener at `uds_path` (`/vsock/v.sock`): that needs a
+/// folder the jail uid can write to, and the chroot root's owner is the
+/// jailer's business. So the folder is the jail uid's (0700); the runner,
+/// as root, binds the host listener in it. Made before the jailer starts;
+/// the snapshot tmpfs goes at `<chroot>/snap`, so it never hides it.
+fn start_guest_channel(
+    ev: &evidence::Evidence,
+    jail: &JailSpec,
+    key: Option<&str>,
+) -> io::Result<evidence::guest::GuestChannel> {
+    use std::os::unix::fs::{PermissionsExt, lchown};
+    let dir = jail.chroot_root().join(evidence::guest::VSOCK_DIR);
+    fs::create_dir_all(&dir)?;
+    if !fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a folder",
+            dir.display()
+        )));
+    }
+    lchown(&dir, Some(jail.uid), Some(jail.gid))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    evidence::guest::GuestChannel::start(
+        ev,
+        &dir.join(evidence::guest::VSOCK_LISTEN_NAME),
+        Some((jail.uid, jail.gid)),
+        key,
+    )
 }
 
 /// A memory check that cannot run at all: a yellow line, a note, and (with
@@ -1442,6 +1651,58 @@ fn wait_for_exit(fc: &mut Firecracker, stop: &AtomicBool) -> ExitReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refusals come before any chown, so this runs unprivileged; the
+    /// chown to the jail uid on success needs root and is not tested here.
+    #[test]
+    fn guest_channel_refuses_a_planted_vsock_folder() {
+        let base = std::env::temp_dir().join(format!("fg-jail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ev = evidence::Evidence::create(&evidence::EvidenceSpec {
+            dir: base.join("ev"),
+            name: "s".into(),
+            owner: None,
+        })
+        .unwrap();
+        let jail = JailSpec {
+            id: "x".into(),
+            chroot_base: base.join("jail"),
+            uid: firecracker::JAIL_UID,
+            gid: firecracker::JAIL_GID,
+            jailer_bin: PathBuf::from("/nonexistent"),
+            firecracker_bin: PathBuf::from("/nonexistent"),
+        };
+        let root = jail.chroot_root();
+        fs::create_dir_all(&root).unwrap();
+        let vsock = root.join(evidence::guest::VSOCK_DIR);
+
+        // A symlink to a folder elsewhere: never followed into.
+        let elsewhere = base.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &vsock).unwrap();
+        assert!(start_guest_channel(&ev, &jail, None).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        // A regular file there.
+        fs::remove_file(&vsock).unwrap();
+        fs::write(&vsock, b"x").unwrap();
+        assert!(start_guest_channel(&ev, &jail, None).is_err());
+        assert_eq!(fs::read(&vsock).unwrap(), b"x");
+
+        drop(ev);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_line_note_is_one_clean_line() {
+        assert_eq!(
+            one_line_note("bind failed\nFirecracker log:\nmore"),
+            "bind failed"
+        );
+        assert_eq!(one_line_note("a\u{1b}[2Jb"), "a\u{fffd}[2Jb");
+        let long = one_line_note(&"y".repeat(1000));
+        assert_eq!(long.chars().count(), 301);
+    }
 
     #[test]
     fn no_symbols_console_note_carries_the_sanitized_reason() {
