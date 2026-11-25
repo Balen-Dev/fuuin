@@ -24,6 +24,10 @@ pub const MAX_DEGRADED: usize = 16;
 pub const MAX_BOOTS: usize = 16;
 /// Most tamper entries kept; [`GuestSummary::rejected`] still counts all.
 pub const MAX_TAMPER: usize = 16;
+/// Most audit tamper entries kept, apart from [`MAX_TAMPER`] so that
+/// connection spam cannot crowd them out;
+/// [`GuestSummary::audit_tamper_events`] still counts all.
+pub const MAX_AUDIT_TAMPER: usize = 16;
 /// Longest `degraded` text kept, in bytes.
 pub const MAX_DEGRADED_LEN: usize = 256;
 /// A helper whose connection closed more than this long before the end,
@@ -192,8 +196,16 @@ pub struct CtlCounts {
     pub synced: u64,
     /// Lines the helper's ring dropped, summed per stream (`gap` lines).
     pub gap: BTreeMap<String, u64>,
-    /// Kernel-side loss reports per stream (`overflow` lines).
+    /// Kernel-side loss reports per stream (`overflow` lines: a fanotify
+    /// queue overflow, a connector `ENOBUFS`), one per line. The sys
+    /// stream's are kept apart in [`CtlCounts::audit_lost`].
     pub overflow: BTreeMap<String, u64>,
+    /// Audit records the kernel lost (the `count` of the sys stream's
+    /// `overflow` lines, a delta of the kernel's `lost` counter).
+    pub audit_lost: u64,
+    /// Events the helper dropped half-assembled (`incomplete` lines: audit
+    /// records whose `EOE` never came), summed per stream.
+    pub incomplete: BTreeMap<String, u64>,
     /// Streams whose capture could not start (`unavailable`), once each.
     pub unavailable: Vec<String>,
     /// What a `degraded` line named (a mount), once each.
@@ -260,6 +272,11 @@ pub struct GuestSummary {
     /// Signs of tampering with the channel, oldest first (at most
     /// [`MAX_TAMPER`]); never carries guest-sent text.
     pub tamper: Vec<String>,
+    /// Signs of tampering with the guest's audit settings, oldest first (at
+    /// most [`MAX_AUDIT_TAMPER`]); written after `tamper` in `guest.json`.
+    pub audit_tamper: Vec<String>,
+    /// Every audit tamper line received, kept or not.
+    pub audit_tamper_events: u64,
     /// The helper's shutdown request and its checkpoint; set by the runner.
     pub shutdown: Option<ShutdownRecord>,
     /// How the sync at detach went; set by the runner.
@@ -305,6 +322,50 @@ impl GuestSummary {
             && !self.gaps.iter().any(|g| g.stream == "ksym")
             && self.gaps_dropped == 0
             && self.ctl.gap.get("ksym").copied().unwrap_or(0) == 0
+    }
+
+    /// Records a `ctl` line about the guest's audit settings, received at
+    /// `at` (unix seconds, host clock), as a [`GuestSummary::audit_tamper`]
+    /// entry (which `guest.json` lists under `tamper`); `notes` adds one note
+    /// per entry, and one for those past the bound. Returns false (nothing recorded) for any other event, or
+    /// a value that is not a number: the entry is rebuilt from known words
+    /// and numbers only, never guest text.
+    pub(crate) fn audit_ctl(&mut self, event: &str, count: Option<u64>, at: i64) -> bool {
+        let num = |v: &str| v.parse::<u32>().ok();
+        let what = match event {
+            "audit_taken" | "audit_reset" => event.to_string(),
+            "audit_tampered:remove_rule" => {
+                format!("{event} count={}", count.unwrap_or(1))
+            }
+            e => match e.strip_prefix("audit_tampered:") {
+                Some(rest) => match rest.split_once('=') {
+                    Some((k @ ("enabled" | "failure"), v)) => match num(v) {
+                        Some(v) => format!("audit_tampered:{k}={v}"),
+                        None => return false,
+                    },
+                    _ => return false,
+                },
+                None => return false,
+            },
+        };
+        self.audit_tamper_events = self.audit_tamper_events.saturating_add(1);
+        if self.audit_tamper.len() < MAX_AUDIT_TAMPER {
+            self.audit_tamper
+                .push(format!("{what} at {}", rfc3339_utc(at)));
+        }
+        true
+    }
+
+    /// Syscall events lost in the guest: `(ring, incomplete, audit_lost)`.
+    /// Ring drops are sample-tree lines; the other two count every audited
+    /// event, so they can include processes outside the sample tree.
+    fn syscall_loss(&self) -> (u64, u64, u64) {
+        let get = |m: &BTreeMap<String, u64>| m.get("sys").copied().unwrap_or(0);
+        (
+            get(&self.ctl.gap),
+            get(&self.ctl.incomplete),
+            self.ctl.audit_lost,
+        )
     }
 
     /// Ends observation of a running guest at `t` (unix seconds) when that
@@ -356,6 +417,7 @@ impl GuestSummary {
             self.never_connected()
                 .then(|| "the helper never connected".to_string())
         });
+        let (ring, incomplete, audit_lost) = self.syscall_loss();
         let silent_s = match (self.last_heartbeat, self.finished) {
             (Some(hb), Some(end)) => Some((end - hb.at).max(0)),
             _ => None,
@@ -373,13 +435,18 @@ impl GuestSummary {
                 "file_events": self.counts.file,
                 "syscalls": self.counts.sys,
             },
-            "dropped": { "proc": gap("proc"), "file": gap("file"), "sys": gap("sys"), "ksym": gap("ksym") },
+            "dropped": {
+                "proc": gap("proc"), "file": gap("file"), "ksym": gap("ksym"),
+                "syscalls": ring.saturating_add(incomplete).saturating_add(audit_lost),
+            },
+            "syscall_loss": { "ring": ring, "incomplete": incomplete, "audit_lost": audit_lost },
             "capped": self.capped,
             "bad_lines": self.bad_lines,
             "gaps": self.gaps,
             "rejected": self.rejected,
-            "tamper": self.tamper,
-            "overflow": self.ctl.overflow.values().sum::<u64>(),
+            "tamper": self.tamper.iter().chain(&self.audit_tamper).collect::<Vec<_>>(),
+            "audit_tamper_events": self.audit_tamper_events,
+            "overflow": self.ctl.overflow.values().fold(0u64, |a, b| a.saturating_add(*b)),
             "overflow_streams": self.ctl.overflow.keys().collect::<Vec<_>>(),
             "unavailable": self.ctl.unavailable,
             "degraded": self.ctl.degraded,
@@ -460,6 +527,26 @@ impl GuestSummary {
                 )),
                 KallsymsStatus::Incomplete => add("guest kallsyms: incomplete".into()),
             }
+        }
+        let (ring, incomplete, audit_lost) = self.syscall_loss();
+        let lost = ring.saturating_add(incomplete).saturating_add(audit_lost);
+        if lost > 0 {
+            add(format!(
+                "guest syscall trace lost {lost} event(s) in the guest (ring {ring}, incomplete {incomplete}, audit backlog {audit_lost}; the last two are guest-wide and may include non-sample events)"
+            ));
+        }
+        for e in &self.audit_tamper {
+            add(format!(
+                "guest audit tampered with: {e}; the syscall trace may be incomplete"
+            ));
+        }
+        let more = self
+            .audit_tamper_events
+            .saturating_sub(self.audit_tamper.len() as u64);
+        if more > 0 {
+            add(format!(
+                "guest audit tampered with {more} more time(s); the syscall trace may be incomplete"
+            ));
         }
         if self.sync_at_detach == Some(SyncOutcome::TimedOut) {
             add(format!(
@@ -564,7 +651,7 @@ mod tests {
         );
         assert_eq!(
             j["dropped"],
-            serde_json::json!({"proc": 1, "file": 4, "sys": 0, "ksym": 0})
+            serde_json::json!({"proc": 1, "file": 4, "ksym": 0, "syscalls": 0})
         );
         assert_eq!(j["capped"], serde_json::json!(["file"]));
         assert_eq!(j["bad_lines"], 2);
@@ -981,5 +1068,109 @@ ffff800009000000 D some_data\n";
         assert!(!s.notes().iter().any(|n| n == restart));
         s.boots.push("2026-11-23T10:05:00Z".into());
         assert!(s.notes().iter().any(|n| n == restart));
+    }
+
+    #[test]
+    fn audit_taken_is_a_tamper_note() {
+        let mut s = connected();
+        assert!(s.audit_ctl("audit_taken", None, T0 + 30));
+        let t = rfc3339_utc(T0 + 30);
+        let j = s.to_json();
+        assert_eq!(
+            j["tamper"],
+            serde_json::json!([format!("audit_taken at {t}")])
+        );
+        assert!(s.notes().contains(&format!(
+            "guest audit tampered with: audit_taken at {t}; the syscall trace may be incomplete"
+        )));
+        // The other audit changes, each with its value, never guest text.
+        assert!(s.audit_ctl("audit_reset", None, T0 + 31));
+        assert!(s.audit_ctl("audit_tampered:enabled=0", None, T0 + 32));
+        assert!(s.audit_ctl("audit_tampered:failure=2", None, T0 + 33));
+        assert!(s.audit_ctl("audit_tampered:remove_rule", Some(2), T0 + 34));
+        let tamper = s.to_json()["tamper"].clone();
+        assert_eq!(
+            tamper,
+            serde_json::json!([
+                format!("audit_taken at {t}"),
+                format!("audit_reset at {}", rfc3339_utc(T0 + 31)),
+                format!("audit_tampered:enabled=0 at {}", rfc3339_utc(T0 + 32)),
+                format!("audit_tampered:failure=2 at {}", rfc3339_utc(T0 + 33)),
+                format!(
+                    "audit_tampered:remove_rule count=2 at {}",
+                    rfc3339_utc(T0 + 34)
+                ),
+            ])
+        );
+        // A value that is not a number, or another event: not audit tamper.
+        assert!(!s.audit_ctl("audit_tampered:enabled=<script>", None, T0));
+        assert!(!s.audit_ctl("audit_tampered:other", None, T0));
+        assert!(!s.audit_ctl("overflow", None, T0));
+        assert_eq!(s.audit_tamper.len(), 5);
+        assert!(s.tamper.is_empty(), "connection entries are kept apart");
+        // Bounded on its own, and counted past the bound with a note.
+        for i in 0..40 {
+            s.audit_ctl("audit_taken", None, T0 + 40 + i);
+        }
+        assert_eq!(s.audit_tamper.len(), MAX_AUDIT_TAMPER);
+        assert_eq!(s.audit_tamper_events, 45);
+        assert_eq!(s.to_json()["audit_tamper_events"], 45);
+        assert!(
+            s.notes().contains(
+                &"guest audit tampered with 29 more time(s); the syscall trace may be incomplete"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn connection_spam_cannot_hide_audit_tamper() {
+        let mut s = connected();
+        // 20 unauthenticated connections fill the connection bound first.
+        for i in 0..20 {
+            s.rejected += 1;
+            if s.tamper.len() < MAX_TAMPER {
+                s.tamper.push(format!("unauthenticated connection at {i}"));
+            }
+        }
+        assert_eq!(s.tamper.len(), MAX_TAMPER);
+        assert!(s.audit_ctl("audit_taken", None, T0 + 50));
+        let entry = format!("audit_taken at {}", rfc3339_utc(T0 + 50));
+        let tamper = s.to_json()["tamper"].clone();
+        let tamper = tamper.as_array().unwrap();
+        assert_eq!(tamper.len(), MAX_TAMPER + 1);
+        assert_eq!(tamper[MAX_TAMPER], entry.as_str());
+        assert!(s.notes().contains(&format!(
+            "guest audit tampered with: {entry}; the syscall trace may be incomplete"
+        )));
+        // Notes from elsewhere filling the note list do not hide it either.
+        for i in 0..(MAX_NOTES + 5) {
+            s.note(format!("filler {i}"));
+        }
+        assert!(s.notes().iter().any(|n| n.contains(&entry)));
+    }
+
+    #[test]
+    fn syscall_losses_are_counted_and_noted() {
+        let mut s = connected();
+        let j = s.to_json();
+        assert_eq!(j["dropped"]["syscalls"], 0);
+        assert!(!s.notes().iter().any(|n| n.contains("syscall trace lost")));
+        s.ctl.gap.insert("sys".into(), 3);
+        s.ctl.incomplete.insert("sys".into(), 2);
+        s.ctl.audit_lost = 5;
+        let j = s.to_json();
+        assert!(j["dropped"].get("sys").is_none(), "one syscall total only");
+        assert_eq!(j["dropped"]["syscalls"], 10);
+        // Audit's lost records are not fanotify overflow.
+        assert_eq!(j["overflow"], connected().to_json()["overflow"]);
+        assert_eq!(
+            j["syscall_loss"],
+            serde_json::json!({"ring": 3, "incomplete": 2, "audit_lost": 5})
+        );
+        assert!(s.notes().contains(
+            &"guest syscall trace lost 10 event(s) in the guest (ring 3, incomplete 2, audit backlog 5; the last two are guest-wide and may include non-sample events)"
+                .to_string()
+        ));
     }
 }

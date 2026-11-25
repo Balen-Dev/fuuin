@@ -160,9 +160,25 @@ const RULE_LEN: usize = 12 + 4 * AUDIT_BITMASK_SIZE + 3 * 4 * AUDIT_MAX_FIELDS +
 pub const HOLD: Duration = Duration::from_secs(1);
 /// Bounds, so a flood cannot grow the thread without limit.
 const MAX_OPEN: usize = 4096;
-const MAX_RECORDS: usize = 256;
+/// `EXECVE` record text kept per event (field names and values); later
+/// `EXECVE` records are dropped and the line marked `truncated`. The
+/// other record types are never dropped for size: the kernel sends one
+/// `SYSCALL`, `CWD` and `SOCKADDR` each and a few `PATH`s per event, so
+/// only a duplicate (never from the kernel) or a `PATH` past
+/// [`MAX_PATHS`] is refused, to keep memory bounded.
+const MAX_EXECVE_BYTES: usize = 64 * 1024;
+/// `PATH` records kept per event; far above what one syscall produces.
+const MAX_PATHS: usize = 256;
 const MAX_WAITING: usize = 8192;
-const MAX_ARGV: usize = 4096;
+/// `argv` limits, so the line stays well inside the host's 64 KiB line
+/// and is not cut silently by its 256-item and 4096-byte field limits:
+/// arguments kept, bytes per argument, and JSON bytes for all of them.
+const MAX_ARGV: usize = 256;
+const MAX_ARG_BYTES: usize = 4096;
+const MAX_ARGV_JSON: usize = 24 * 1024;
+/// A record type no kernel record has: the assembler's mark that it
+/// dropped `EXECVE` records of the event.
+const MARK_ARGV_TRUNCATED: u16 = u16::MAX;
 
 /// The name of an aarch64 syscall number in [`SYSCALLS`].
 fn name_of(nr: u32) -> Option<&'static str> {
@@ -340,6 +356,10 @@ pub fn decode_sockaddr(hex: &str) -> Sockaddr {
 pub struct Event {
     records: Vec<Record>,
     first: Instant,
+    /// `EXECVE` text kept so far, against [`MAX_EXECVE_BYTES`].
+    execve_bytes: usize,
+    /// `EXECVE` records were dropped.
+    argv_truncated: bool,
 }
 
 impl Event {
@@ -349,7 +369,7 @@ impl Event {
         let sys = records.iter().find(|r| r.ty == AUDIT_SYSCALL)?;
         let nr = sys.num("syscall").unwrap_or(0);
         let of = |ty: u16, key: &str| records.iter().find(|r| r.ty == ty)?.get(key);
-        Some(SysLine {
+        let mut line = SysLine {
             guest_t: String::new(),
             n: 0,
             pid: sys.num("pid").unwrap_or(0),
@@ -367,13 +387,100 @@ impl Event {
             cwd: of(AUDIT_CWD, "cwd").map(unhex).unwrap_or_default(),
             paths: paths(records),
             sockaddr: of(AUDIT_SOCKADDR, "saddr").map(decode_sockaddr),
-            argv: if nr == NR_EXECVE || nr == NR_EXECVEAT {
-                argv(records)
-            } else {
-                None
-            },
-        })
+            argv: None,
+            truncated: false,
+        };
+        if nr == NR_EXECVE || nr == NR_EXECVEAT {
+            if let Some((a, cut)) = argv(records) {
+                line.argv = Some(a);
+                line.truncated = cut;
+            }
+            line.truncated |= records.iter().any(|r| r.ty == MARK_ARGV_TRUNCATED);
+        }
+        bound(&mut line);
+        Some(line)
     }
+}
+
+/// Longest string field kept, in bytes: the host's own field limit.
+const MAX_FIELD: usize = 4096;
+/// Most `paths` kept (the host keeps 256; one syscall names a few).
+const MAX_PATH_ITEMS: usize = 256;
+/// `paths` kept once the line is over [`MAX_LINE_BYTES`].
+const MAX_PATH_ITEMS_OVER: usize = 16;
+/// The encoded line's budget, under the host's 64 KiB line limit with room
+/// for the `guest_t` and `n` filled in at send time.
+pub const MAX_LINE_BYTES: usize = 60 * 1024;
+
+/// Cuts `s` to at most `max` bytes on a character boundary; true if cut.
+fn cut(s: &mut String, max: usize) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    true
+}
+
+fn encoded_len(line: &SysLine) -> usize {
+    proto::encode(&Out::Sys(line.clone())).len()
+}
+
+/// Bounds every variable-length field and then the encoded line, marking
+/// `truncated` on any cut. Every field is cut to [`MAX_FIELD`] bytes and
+/// `paths` to [`MAX_PATH_ITEMS`], so the host never cuts silently. A line
+/// still over [`MAX_LINE_BYTES`] (escaping makes a control byte six bytes
+/// of JSON) then loses `argv` entries from the end, keeps
+/// [`MAX_PATH_ITEMS_OVER`] paths, and finally has its longest string field
+/// halved until it fits.
+fn bound(line: &mut SysLine) {
+    let mut t = false;
+    t |= cut(&mut line.comm, MAX_FIELD);
+    t |= cut(&mut line.exe, MAX_FIELD);
+    t |= cut(&mut line.cwd, MAX_FIELD);
+    if line.paths.len() > MAX_PATH_ITEMS {
+        line.paths.truncate(MAX_PATH_ITEMS);
+        t = true;
+    }
+    for p in &mut line.paths {
+        t |= cut(p, MAX_FIELD);
+    }
+    if let Some(p) = line.sockaddr.as_mut().and_then(|sa| sa.path.as_mut()) {
+        t |= cut(p, MAX_FIELD);
+    }
+    if let Some(a) = line.argv.as_mut() {
+        for x in a.iter_mut() {
+            t |= cut(x, MAX_FIELD);
+        }
+    }
+    while encoded_len(line) > MAX_LINE_BYTES {
+        t = true;
+        if let Some(a) = line.argv.as_mut().filter(|a| !a.is_empty()) {
+            a.pop();
+            continue;
+        }
+        if line.paths.len() > MAX_PATH_ITEMS_OVER {
+            line.paths.truncate(MAX_PATH_ITEMS_OVER);
+            continue;
+        }
+        let longest = std::iter::once(&mut line.comm)
+            .chain(std::iter::once(&mut line.exe))
+            .chain(std::iter::once(&mut line.cwd))
+            .chain(line.paths.iter_mut())
+            .max_by_key(|s| s.len());
+        match longest {
+            Some(s) if !s.is_empty() => {
+                let half = s.len() / 2;
+                cut(s, half);
+            }
+            // Nothing left to cut (cannot happen: the fixed fields are small).
+            _ => break,
+        }
+    }
+    line.truncated |= t;
 }
 
 /// The `PATH` names in item order. A `nametype=PARENT` item (the directory
@@ -403,8 +510,11 @@ fn paths(records: &[Record]) -> Vec<String> {
 
 /// The arguments from the `EXECVE` record(s): `argc`, then `aN=` each, or
 /// for a long one `aN_len=` and chunks `aN[k]=` (possibly spread over
-/// several records), each chunk quoted or hex on its own.
-fn argv(records: &[Record]) -> Option<Vec<String>> {
+/// several records), each chunk quoted or hex on its own. The second value
+/// says the list was cut: past [`MAX_ARGV`] arguments, an argument past
+/// [`MAX_ARG_BYTES`], [`MAX_ARGV_JSON`] bytes in all, or an argument the
+/// records do not carry.
+fn argv(records: &[Record]) -> Option<(Vec<String>, bool)> {
     let mut any = false;
     let mut argc: Option<usize> = None;
     let mut whole: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
@@ -437,20 +547,43 @@ fn argv(records: &[Record]) -> Option<Vec<String>> {
         .chain(chunks.keys().map(|(i, _)| i))
         .max()
         .map_or(0, |m| m + 1);
-    let n = argc.unwrap_or(seen).min(MAX_ARGV);
-    Some(
-        (0..n)
-            .map(|i| {
-                let b = whole.remove(&i).unwrap_or_else(|| {
-                    chunks
-                        .range((i, 0)..(i + 1, 0))
-                        .flat_map(|(_, b)| b.iter().copied())
-                        .collect()
-                });
-                String::from_utf8_lossy(&b).into_owned()
-            })
-            .collect(),
-    )
+    let total = argc.unwrap_or(seen);
+    let mut cut = total > MAX_ARGV;
+    let mut out = Vec::new();
+    let mut json = 0usize;
+    for i in 0..total.min(MAX_ARGV) {
+        let b = match whole.remove(&i) {
+            Some(b) => b,
+            None => {
+                let c: Vec<u8> = chunks
+                    .range((i, 0)..(i + 1, 0))
+                    .flat_map(|(_, b)| b.iter().copied())
+                    .collect();
+                if c.is_empty() && !chunks.contains_key(&(i, 0)) {
+                    // Not in the records kept (an empty argument is `aN=""`).
+                    cut = true;
+                }
+                c
+            }
+        };
+        let mut a = String::from_utf8_lossy(&b).into_owned();
+        if a.len() > MAX_ARG_BYTES {
+            let mut end = MAX_ARG_BYTES;
+            while !a.is_char_boundary(end) {
+                end -= 1;
+            }
+            a.truncate(end);
+            cut = true;
+        }
+        let cost = serde_json::to_string(&a).map_or(a.len(), |j| j.len()) + 1;
+        if json + cost > MAX_ARGV_JSON {
+            cut = true;
+            break;
+        }
+        json += cost;
+        out.push(a);
+    }
+    Some((out, cut))
 }
 
 /// `mprotect` is wanted only with `PROT_EXEC` (also filtered by the rule;
@@ -489,7 +622,16 @@ impl Assembler {
             return None;
         }
         if rec.ty == AUDIT_EOE {
-            return self.open.remove(&rec.serial).map(|e| e.records);
+            return self.open.remove(&rec.serial).map(|mut e| {
+                if e.argv_truncated {
+                    e.records.push(Record {
+                        ty: MARK_ARGV_TRUNCATED,
+                        serial: rec.serial,
+                        fields: Vec::new(),
+                    });
+                }
+                e.records
+            });
         }
         if !matches!(
             rec.ty,
@@ -506,10 +648,28 @@ impl Assembler {
         let ev = self.open.entry(rec.serial).or_insert_with(|| Event {
             records: Vec::new(),
             first: now,
+            execve_bytes: 0,
+            argv_truncated: false,
         });
-        if ev.records.len() < MAX_RECORDS {
-            ev.records.push(rec);
+        match rec.ty {
+            AUDIT_EXECVE => {
+                let size: usize = rec.fields.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+                if ev.argv_truncated || ev.execve_bytes + size > MAX_EXECVE_BYTES {
+                    ev.argv_truncated = true;
+                    return None;
+                }
+                ev.execve_bytes += size;
+            }
+            AUDIT_PATH => {
+                if ev.records.iter().filter(|r| r.ty == AUDIT_PATH).count() >= MAX_PATHS {
+                    return None;
+                }
+            }
+            // One each per event from the kernel: a second is not the kernel's.
+            ty if ev.records.iter().any(|r| r.ty == ty) => return None,
+            _ => {}
         }
+        ev.records.push(rec);
         None
     }
 
@@ -573,25 +733,36 @@ pub enum Verdict {
 /// A process that has exited (and left the tree) is judged by its exit
 /// record for [`crate::tree::EXITED_TTL`]: audit events lag the connector,
 /// so a short-lived sample is usually gone before its events are decided.
+///
+/// An exit record only speaks for this event when its parent matches the
+/// event's: otherwise it belongs to an earlier process that had the same
+/// pid, and is ignored. Whatever the record says, an event whose parent is
+/// a sample (live or exited) is never dropped: it is kept, or waits.
 pub fn verdict(pids: &Pids, line: &SysLine, self_pid: u32, now: Instant) -> Verdict {
-    let gone = pids.exited(line.pid, now);
-    if line.pid == self_pid
-        || line.ppid == self_pid
-        || gone.is_some_and(|e| e.ppid == self_pid)
-        || is_ours(pids, line.pid, self_pid)
-    {
+    let gone = pids.exited(line.pid, now).filter(|e| e.ppid == line.ppid);
+    if line.pid == self_pid || line.ppid == self_pid || is_ours(pids, line.pid, self_pid) {
         return Verdict::Drop;
     }
-    let sample = |pid: u32| pids.is_sample(pid) || pids.exited(pid, now).is_some_and(|e| e.sample);
     let exec = line.nr == NR_EXECVE || line.nr == NR_EXECVEAT;
-    // Accepted limit: under a fork flood a pid reused within the TTL, before its fork is seen, is taken for the exited sample.
-    if sample(line.pid) {
+    // The event's own exit record vouches for it only with the same parent,
+    // or after the re-parenting to init that follows a parent's exit.
+    // Accepted limit: a pid reused within the TTL, before its fork is seen,
+    // by a child of the exited sample's parent (or of init) still matches.
+    let own_sample = pids.is_sample(line.pid)
+        || pids
+            .exited(line.pid, now)
+            .is_some_and(|e| e.sample && (e.ppid == line.ppid || line.ppid == 1));
+    if own_sample {
         return Verdict::Keep;
     }
+    // The parent's record has no parent to check against: taken as is.
+    let parent_sample =
+        pids.is_sample(line.ppid) || pids.exited(line.ppid, now).is_some_and(|e| e.sample);
     match pids.exe(line.pid).or(gone.map(|e| e.exe.as_str())) {
-        None if sample(line.ppid) => Verdict::Keep,
+        None if parent_sample => Verdict::Keep,
         None => Verdict::Wait,
         Some(exe) if exec && line.success && exe != line.exe => Verdict::Wait,
+        Some(_) if parent_sample => Verdict::Keep,
         Some(_) => Verdict::Drop,
     }
 }
@@ -868,6 +1039,17 @@ fn parse_ack(p: &[u8]) -> Option<(i32, u32)> {
     Some((err, u32_at(p, 4 + 8)?))
 }
 
+/// The messages of a datagram from netlink port `from`: none unless it came
+/// from the kernel (port 0). Only a `CAP_NET_ADMIN` process can unicast to
+/// the audit daemon's port, but a forged record or ack is refused anyway.
+fn from_kernel(buf: &[u8], from: u32) -> Vec<(u16, &[u8])> {
+    if crate::nl::from_kernel(from) {
+        frame(buf)
+    } else {
+        Vec::new()
+    }
+}
+
 /// A `sys` body for `Outbox::send`: stamped now, `"n":0`, no newline.
 fn body(mut line: SysLine) -> String {
     line.guest_t = clock::guest_now();
@@ -961,11 +1143,11 @@ mod sys {
         /// an ack for `want` (0 never matches) if one came.
         fn pump(&mut self, want: u32) -> io::Result<Option<i32>> {
             let mut buf = std::mem::take(&mut self.buf);
-            let res = match self.sock.recv(&mut buf) {
-                Ok(n) => {
+            let res = match self.sock.recv_from(&mut buf) {
+                Ok((n, from)) => {
                     let now = Instant::now();
                     let mut got = None;
-                    for (ty, p) in frame(&buf[..n]) {
+                    for (ty, p) in from_kernel(&buf[..n], from) {
                         if ty == nl::NLMSG_ERROR {
                             if let Some((err, seq)) = parse_ack(p)
                                 && want != 0
@@ -1253,6 +1435,10 @@ mod tests {
 
     fn records(lines: &[&str]) -> Vec<Record> {
         lines.iter().map(|l| parse_record(l)).collect()
+    }
+
+    fn line_of(lines: &[&str]) -> SysLine {
+        line(lines)
     }
 
     fn line(lines: &[&str]) -> SysLine {
@@ -1568,6 +1754,177 @@ mod tests {
         assert_eq!(a.take_incomplete(), 1);
         assert_eq!(a.take_incomplete(), 0);
         assert!(a.push(open[5].clone(), t0 + HOLD).is_none(), "already gone");
+    }
+
+    #[test]
+    fn only_kernel_datagrams_are_read() {
+        // An ack, then a record (a record runs to the end of the datagram).
+        let mut buf = crate::nl::message(crate::nl::NLMSG_ERROR, 0, 0, &[0u8; 20]);
+        buf.extend(crate::nl::message(AUDIT_EOE, 0, 0, b"audit(1.0:5): "));
+        assert_eq!(from_kernel(&buf, 0).len(), 2, "port 0 is the kernel");
+        // Another process's port (a forged record or ack), or an address
+        // that was not netlink at all: nothing is read.
+        assert!(from_kernel(&buf, 4242).is_empty());
+        assert!(from_kernel(&buf, u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_stale_exit_record_does_not_drop_a_sample_child() {
+        const SELF: u32 = 50;
+        let t0 = Instant::now();
+        let mut pids = Pids::new();
+        pids.insert(388, 1, "/bin/busybox".into(), false);
+        pids.insert(412, 388, "/sample/hello-elf".into(), true);
+        // An earlier, non-sample process with pid 600 (the shell's child).
+        pids.insert(600, 388, "/bin/ls".into(), false);
+        pids.remove_at(600, t0);
+        // Pid 600 is reused by the sample's child before its fork is seen.
+        let ev = |pid: u32, ppid: u32| {
+            let s = OPENAT[0].replace("ppid=388 pid=412", &format!("ppid={ppid} pid={pid}"));
+            line(&[s.as_str()])
+        };
+        assert_eq!(verdict(&pids, &ev(600, 412), SELF, t0), Verdict::Keep);
+        // The same record still drops the process it belongs to.
+        assert_eq!(verdict(&pids, &ev(600, 388), SELF, t0), Verdict::Drop);
+        // A different parent that is not a sample: the record is ignored and
+        // the event waits for the process thread instead of being dropped.
+        assert_eq!(verdict(&pids, &ev(600, 999), SELF, t0), Verdict::Wait);
+        // A parent that exited as a sample counts as a sample parent too.
+        pids.insert(413, 412, "/sample/hello-elf".into(), true);
+        pids.remove_at(413, t0);
+        pids.insert(601, 413, "/bin/busybox".into(), false);
+        assert_eq!(verdict(&pids, &ev(601, 413), SELF, t0), Verdict::Keep);
+        // The helper's own children stay dropped.
+        assert_eq!(verdict(&pids, &ev(602, SELF), SELF, t0), Verdict::Drop);
+        // An exited sample's record does not vouch for a reused pid under
+        // another, non-sample parent: it waits instead of being kept.
+        pids.insert(700, 412, "/sample/hello-elf".into(), true);
+        pids.remove_at(700, t0);
+        assert_eq!(verdict(&pids, &ev(700, 388), SELF, t0), Verdict::Wait);
+        // Same parent, or re-parented to init after its parent died: kept.
+        assert_eq!(verdict(&pids, &ev(700, 412), SELF, t0), Verdict::Keep);
+        assert_eq!(verdict(&pids, &ev(700, 1), SELF, t0), Verdict::Keep);
+    }
+
+    #[test]
+    fn a_huge_argv_never_pushes_out_the_other_records() {
+        let t0 = Instant::now();
+        let mut a = Assembler::new();
+        let rec = |ty: u16, body: &str| parse_payload(ty, &format!("audit(1.0:77): {body}"));
+        a.push(rec(AUDIT_SYSCALL, "arch=c00000b7 syscall=221 success=yes exit=0 a0=1 a1=2 a2=3 a3=0 items=1 ppid=388 pid=412 uid=1000 comm=\"x\" exe=\"/sample/x\""), t0);
+        // 300 records of 1 KiB arguments: well past the record and byte caps.
+        let arg = "a".repeat(1000);
+        a.push(rec(AUDIT_EXECVE, &format!("argc=300 a0=\"{arg}\"")), t0);
+        for i in 1..300 {
+            a.push(rec(AUDIT_EXECVE, &format!("a{i}=\"{arg}\"")), t0);
+        }
+        a.push(rec(AUDIT_CWD, "cwd=\"/home/alice\""), t0);
+        a.push(
+            rec(AUDIT_PATH, "item=0 name=\"/sample/x\" nametype=NORMAL"),
+            t0,
+        );
+        a.push(
+            rec(AUDIT_SOCKADDR, "saddr=020001BB5DB8D8220000000000000000"),
+            t0,
+        );
+        // A second CWD is not the kernel's: ignored.
+        a.push(rec(AUDIT_CWD, "cwd=\"/elsewhere\""), t0);
+        let done = a.push(rec(AUDIT_EOE, ""), t0).expect("EOE closed it");
+        let execve = done.iter().filter(|r| r.ty == AUDIT_EXECVE).count();
+        assert!(execve < 300 && execve > 0, "{execve} EXECVE records kept");
+        let l = Event::assemble(&done).unwrap();
+        assert_eq!(l.cwd, "/home/alice");
+        assert_eq!(l.paths, ["/sample/x"]);
+        assert_eq!(l.sockaddr.as_ref().map(|s| s.port), Some(Some(443)));
+        assert!(l.truncated);
+        let argv = l.argv.as_ref().unwrap();
+        assert!(!argv.is_empty() && argv.len() < 300);
+        let json = proto::encode(&Out::Sys(l.clone()));
+        assert!(json.len() < 48 * 1024, "the line fits the host's 64 KiB");
+        assert!(json.contains("\"truncated\":true"));
+    }
+
+    #[test]
+    fn the_largest_event_still_fits_the_host_line() {
+        // Every string the kernel can send, as long as the records allow and
+        // made of control bytes (six bytes each once JSON-escaped).
+        let ctl = |n: usize| "01".repeat(n);
+        let rec = |ty: u16, body: String| parse_payload(ty, &format!("audit(1.0:9): {body}"));
+        let mut recs = vec![rec(
+            AUDIT_SYSCALL,
+            format!(
+                "arch=c00000b7 syscall=221 success=yes exit=0 a0=1 a1=2 a2=3 a3=0 items=8 ppid=1 pid=7 uid=0 comm={} exe={}",
+                ctl(64),
+                ctl(8192)
+            ),
+        )];
+        recs.push(rec(AUDIT_CWD, format!("cwd={}", ctl(8192))));
+        for i in 0..MAX_PATH_ITEMS + 4 {
+            recs.push(rec(
+                AUDIT_PATH,
+                format!("item={i} name={} nametype=NORMAL", ctl(8192)),
+            ));
+        }
+        recs.push(rec(
+            AUDIT_SOCKADDR,
+            format!("saddr=0100{}", "41".repeat(200)),
+        ));
+        let args: Vec<String> = (0..300).map(|i| format!("a{i}={}", ctl(5000))).collect();
+        recs.push(rec(AUDIT_EXECVE, format!("argc=300 {}", args.join(" "))));
+        let mut l = Event::assemble(&recs).unwrap();
+        assert!(l.truncated);
+        assert!(l.exe.len() <= MAX_FIELD && l.cwd.len() <= MAX_FIELD);
+        assert!(l.paths.iter().all(|p| p.len() <= MAX_FIELD));
+        assert!(l.paths.len() <= MAX_PATH_ITEMS);
+        // As sent: a full timestamp and the largest sequence number.
+        l.guest_t = "2026-11-25T00:00:00.000000000Z".into();
+        l.n = u64::MAX;
+        let line = proto::encode(&Out::Sys(l));
+        assert!(line.len() < 64 * 1024, "{} bytes", line.len());
+        assert!(line.contains("\"truncated\":true"));
+        // A short field is never cut, and an ordinary line is not marked.
+        let ok = line_of(OPENAT);
+        assert!(!ok.truncated);
+        assert!(!proto::encode(&Out::Sys(ok)).contains("truncated"));
+    }
+
+    #[test]
+    fn long_fields_are_cut_to_the_host_field_limit_and_marked() {
+        let long = "2F".repeat(MAX_FIELD + 100);
+        let s = OPENAT[1].replace("cwd=\"/home/alice\"", &format!("cwd={long}"));
+        let l = line(&[OPENAT[0], s.as_str(), OPENAT[3]]);
+        assert_eq!(l.cwd.len(), MAX_FIELD);
+        assert!(l.truncated);
+        assert_eq!(l.paths, ["/tmp/x"], "the other fields are untouched");
+    }
+
+    #[test]
+    fn argv_is_cut_and_marked_by_count_and_size() {
+        let exec = |args: &str| {
+            let sys = EXECVE[0];
+            let rec = format!("type=EXECVE msg=audit(1795269732.001:2060): {args}");
+            line(&[sys, rec.as_str(), EXECVE[5]])
+        };
+        // A normal argv: not marked, and the key is absent from the line.
+        let l = exec("argc=2 a0=\"ls\" a1=\"-l\"");
+        assert_eq!(
+            l.argv.as_deref(),
+            Some(&["ls".to_string(), "-l".to_string()][..])
+        );
+        assert!(!l.truncated);
+        assert!(!proto::encode(&Out::Sys(l)).contains("truncated"));
+        // More arguments than kept.
+        let many: Vec<String> = (0..300).map(|i| format!("a{i}=\"x\"")).collect();
+        let l = exec(&format!("argc=300 {}", many.join(" ")));
+        assert_eq!(l.argv.as_ref().unwrap().len(), MAX_ARGV);
+        assert!(l.truncated);
+        // One argument longer than a field the host keeps.
+        let l = exec(&format!("argc=1 a0=\"{}\"", "b".repeat(MAX_ARG_BYTES + 10)));
+        assert_eq!(l.argv.as_ref().unwrap()[0].len(), MAX_ARG_BYTES);
+        assert!(l.truncated);
+        // argc says 3, the records carry 2.
+        let l = exec("argc=3 a0=\"a\" a1=\"b\"");
+        assert!(l.truncated);
     }
 
     #[test]

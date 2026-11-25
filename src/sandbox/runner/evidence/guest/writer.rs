@@ -341,7 +341,7 @@ mod tests {
     use super::*;
     use crate::sandbox::runner::evidence::guest::lines::parse_line;
     use crate::sandbox::runner::evidence::guest::{
-        FILE_EVENTS_FILE, KALLSYMS_FILE, PROCESSES_FILE,
+        FILE_EVENTS_FILE, KALLSYMS_FILE, PROCESSES_FILE, SYSCALLS_FILE,
     };
     use crate::sandbox::runner::evidence::{Evidence, EvidenceSpec};
     use std::fs;
@@ -551,5 +551,111 @@ mod tests {
         // Capped lines still count as seen, so the guest can free them.
         assert_eq!(w.last_n().file, 5);
         assert_eq!(Caps::default().file, 200_000);
+    }
+
+    /// The spec's `execve` of the sample, as the helper sends it.
+    fn sys_line(n: u64) -> Parsed {
+        parse_line(&format!(
+            r#"{{"s":"sys","guest_t":"2026-11-23T10:00:01Z","n":{n},"pid":412,"ppid":388,"uid":1000,"comm":"hello-elf","exe":"/sample/hello-elf","syscall":"execve","nr":221,"args":["0xaaaaf1c0","0xaaaaf1e0","0xffffd2a8","0x0"],"ret":0,"success":true,"cwd":"/home/alice","paths":["/sample/hello-elf"],"sockaddr":null,"argv":["/sample/hello-elf"]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn writes_syscalls_jsonl() {
+        let t = tmp("sys");
+        let mut w = Writer::open(t.ev.as_ref().unwrap()).unwrap();
+        assert_eq!(w.write(1_795_269_731, sys_line(1)), Outcome::Written);
+        let connect = parse_line(
+            r#"{"s":"sys","guest_t":"T","n":2,"pid":412,"ppid":388,"uid":1000,"comm":"hello-elf","exe":"/sample/hello-elf","syscall":"connect","nr":203,"args":["0x3","0xaaaae300","0x10","0x0"],"ret":-111,"success":false,"cwd":"/home/alice","paths":[],"sockaddr":{"family":"inet","addr":"93.184.216.34","port":443},"argv":null}"#,
+        )
+        .unwrap();
+        assert_eq!(w.write(1_795_269_732, connect), Outcome::Written);
+        // A resend after a reconnect is dropped.
+        assert_eq!(w.write(1_795_269_733, sys_line(2)), Outcome::Duplicate);
+        let body = fs::read_to_string(t.ev.as_ref().unwrap().dir().join(SYSCALLS_FILE)).unwrap();
+        // The spec's field order, the host's `t` first, no `s` tag.
+        assert!(
+            body.starts_with(
+                r#"{"t":"2026-11-21T14:02:11Z","guest_t":"2026-11-23T10:00:01Z","n":1,"pid":412,"ppid":388,"uid":1000,"comm":"hello-elf","exe":"/sample/hello-elf","syscall":"execve","nr":221,"args":["0xaaaaf1c0","0xaaaaf1e0","0xffffd2a8","0x0"],"ret":0,"success":true,"cwd":"/home/alice","paths":["/sample/hello-elf"],"sockaddr":null,"argv":["/sample/hello-elf"]}"#
+            ),
+            "{body}"
+        );
+        let v = lines_of(&t, SYSCALLS_FILE);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1]["n"], 2);
+        assert_eq!(v[1]["ret"], -111);
+        assert_eq!(v[1]["success"], false);
+        assert_eq!(
+            v[1]["sockaddr"],
+            serde_json::json!({"family": "inet", "addr": "93.184.216.34", "port": 443})
+        );
+        assert!(v[1]["argv"].is_null(), "argv is an explicit null");
+        assert_eq!(w.counts().sys, 2);
+        assert_eq!(w.last_n().sys, 2);
+        assert_eq!(w.duplicates(), 1);
+        // Other streams' files are not created.
+        assert!(!t.ev.as_ref().unwrap().dir().join(PROCESSES_FILE).exists());
+    }
+
+    #[test]
+    fn truncated_is_kept_only_when_sent() {
+        let t = tmp("sys-trunc");
+        let mut w = Writer::open(t.ev.as_ref().unwrap()).unwrap();
+        let cut = parse_line(
+            r#"{"s":"sys","guest_t":"T","n":1,"pid":412,"ppid":388,"uid":1000,"comm":"x","exe":"/sample/x","syscall":"execve","nr":221,"args":["0x1","0x2","0x3","0x0"],"ret":0,"success":true,"cwd":"/","paths":[],"sockaddr":null,"argv":["x"],"truncated":true}"#,
+        )
+        .unwrap();
+        assert_eq!(w.write(0, cut), Outcome::Written);
+        assert_eq!(w.write(0, sys_line(2)), Outcome::Written);
+        let body = fs::read_to_string(t.ev.as_ref().unwrap().dir().join(SYSCALLS_FILE)).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert!(
+            lines[0].ends_with(r#""argv":["x"],"truncated":true}"#),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[1].contains("truncated"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn caps_syscall_lines() {
+        let t = tmp("sys-cap");
+        let mut w = Writer::with_caps(
+            t.ev.as_ref().unwrap(),
+            Caps {
+                sys: 2,
+                ..Caps::default()
+            },
+        )
+        .unwrap();
+        let got: Vec<Outcome> = [1, 2, 3, 5]
+            .into_iter()
+            .map(|n| w.write(0, sys_line(n)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Outcome::Written,
+                Outcome::Written,
+                Outcome::Capped,
+                Outcome::Capped
+            ]
+        );
+        assert_eq!(lines_of(&t, SYSCALLS_FILE).len(), 2);
+        assert_eq!(w.capped(), ["sys"]);
+        assert_eq!(w.counts().sys, 2);
+        assert_eq!(w.capped_lines(), 2);
+        // Capped lines still count as seen, and a jump is still a gap.
+        assert_eq!(w.last_n().sys, 5);
+        assert_eq!(
+            w.gaps(),
+            [Gap {
+                stream: "sys",
+                from: 4,
+                to: 4
+            }]
+        );
+        assert_eq!(Caps::default().sys, 200_000);
     }
 }

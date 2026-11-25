@@ -60,6 +60,13 @@ pub fn messages(buf: &[u8]) -> Vec<(u16, &[u8])> {
     out
 }
 
+/// Whether a datagram from netlink port `from` (see [`Socket::recv_from`])
+/// came from the kernel. A user-space sender needs `CAP_NET_ADMIN` to reach
+/// another process's port, but its messages are refused anyway.
+pub fn from_kernel(from: u32) -> bool {
+    from == 0
+}
+
 pub struct Socket {
     fd: OwnedFd,
 }
@@ -174,18 +181,32 @@ impl Socket {
         usize::try_from(n).map_err(|_| io::Error::last_os_error())
     }
 
-    /// Receives one datagram into `buf`.
-    pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+    /// Receives one datagram into `buf`, with the sender's port id
+    /// (`nl_pid`): 0 is the kernel, anything else a user-space socket.
+    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, u32)> {
+        let mut sa = sockaddr(0, 0);
+        let mut len = SOCKADDR_NL_LEN;
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes; `sa` is a
+        // writable `sockaddr_nl` of `len` bytes.
         let n = unsafe {
-            libc::recv(
+            libc::recvfrom(
                 self.fd.as_raw_fd(),
                 buf.as_mut_ptr().cast::<libc::c_void>(),
                 buf.len(),
                 0,
+                (&raw mut sa).cast::<libc::sockaddr>(),
+                &raw mut len,
             )
         };
-        usize::try_from(n).map_err(|_| io::Error::last_os_error())
+        let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+        // A sender address the kernel did not fill as netlink is not trusted
+        // as the kernel's.
+        let from = if len >= SOCKADDR_NL_LEN && i32::from(sa.nl_family) == libc::AF_NETLINK {
+            sa.nl_pid
+        } else {
+            u32::MAX
+        };
+        Ok((n, from))
     }
 }
 
@@ -200,6 +221,24 @@ mod tests {
         assert_eq!(align(4), 4);
         assert_eq!(align(5), 8);
         assert_eq!(align(37), 40);
+    }
+
+    #[test]
+    fn recv_from_reports_the_kernel_as_port_zero() {
+        // A route dump request needs no privilege; its reply comes from the
+        // kernel, so the sender's port id is 0.
+        let Ok(sock) = Socket::open(libc::NETLINK_ROUTE) else {
+            return; // no netlink in this sandbox
+        };
+        sock.bind(0).unwrap();
+        sock.set_recv_timeout(Duration::from_secs(2)).unwrap();
+        // RTM_GETLINK (18) with NLM_F_DUMP, a zeroed struct rtgenmsg + pad.
+        let msg = message_with_flags(18, NLM_F_REQUEST | 0x300, 1, 0, &[0u8; 4]);
+        sock.send(&msg).unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let (n, from) = sock.recv_from(&mut buf).unwrap();
+        assert!(n > 0);
+        assert_eq!(from, 0, "the kernel's port id");
     }
 
     #[test]

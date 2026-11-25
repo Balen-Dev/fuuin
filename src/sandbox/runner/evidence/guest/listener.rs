@@ -695,7 +695,16 @@ impl Reader {
                 let e = ctl.gap.entry(stream).or_default();
                 *e = e.saturating_add(c.count.unwrap_or(0));
             }
+            // The audit thread's carry the kernel's lost-record count; the
+            // others (fanotify, connector) are one report each.
+            "overflow" if stream == "sys" => {
+                ctl.audit_lost = ctl.audit_lost.saturating_add(c.count.unwrap_or(0));
+            }
             "overflow" => *ctl.overflow.entry(stream).or_default() += 1,
+            "incomplete" => {
+                let e = ctl.incomplete.entry(stream).or_default();
+                *e = e.saturating_add(c.count.unwrap_or(0));
+            }
             "unavailable" => {
                 if !ctl.unavailable.contains(&stream) {
                     ctl.unavailable.push(stream);
@@ -713,7 +722,9 @@ impl Reader {
                     ctl.degraded.push(what);
                 }
             }
+            e if e.starts_with("audit_") && self.sum.audit_ctl(e, c.count, now_secs()) => {}
             other => {
+                let ctl = &mut self.sum.ctl;
                 if ctl.unknown.len() < MAX_UNKNOWN_CTL && !ctl.unknown.iter().any(|u| u == other) {
                     ctl.unknown.push(other.to_string());
                 }
@@ -1050,6 +1061,13 @@ mod tests {
         b.say(r#"{"s":"ctl","event":"overflow","stream":"proc","at":"T"}"#);
         b.say(r#"{"s":"ctl","event":"gap","stream":"file","count":7,"at":"T"}"#);
         b.say(r#"{"s":"ctl","event":"brand-new","at":"T"}"#);
+        // The audit thread's lines: a lost-record count, events dropped
+        // half-assembled, and a tamper sign; an unknown audit event and a
+        // non-numeric value stay unknown.
+        b.say(r#"{"s":"ctl","event":"overflow","stream":"sys","count":40,"at":"T"}"#);
+        b.say(r#"{"s":"ctl","event":"incomplete","stream":"sys","count":3,"at":"T"}"#);
+        b.say(r#"{"s":"ctl","event":"audit_taken","stream":"sys","at":"T"}"#);
+        b.say(r#"{"s":"ctl","event":"audit_tampered:enabled=x","stream":"sys","at":"T"}"#);
         b.say(r#"{"s":"hb","uptime_s":9,"queued":1}"#);
         b.proc(1);
         wait_proc(&ch, 1);
@@ -1057,7 +1075,23 @@ mod tests {
         assert_eq!(sum.bad_lines, 2);
         assert_eq!(sum.ctl.overflow.get("proc"), Some(&1));
         assert_eq!(sum.ctl.gap.get("file"), Some(&7));
-        assert_eq!(sum.ctl.unknown, ["brand-new"]);
+        assert_eq!(sum.ctl.unknown, ["brand-new", "audit_tampered:enabled=x"]);
+        assert_eq!(sum.ctl.audit_lost, 40);
+        assert_eq!(
+            sum.ctl.overflow.get("sys"),
+            None,
+            "kept apart from fanotify's"
+        );
+        assert_eq!(sum.to_json()["overflow"], 1, "the proc line only");
+        assert_eq!(sum.ctl.incomplete.get("sys"), Some(&3));
+        assert_eq!(sum.tamper.len(), 1, "{:?}", sum.tamper);
+        assert_eq!(sum.audit_tamper.len(), 1, "{:?}", sum.audit_tamper);
+        assert!(
+            sum.audit_tamper[0].starts_with("audit_taken at "),
+            "{:?}",
+            sum.audit_tamper
+        );
+        assert_eq!(sum.to_json()["dropped"]["syscalls"], 43);
         assert_eq!(sum.last_heartbeat.map(|h| h.uptime_s), Some(9));
         // A first line that is not a hello is an unauthenticated connection.
         assert_eq!(sum.rejected, 1);

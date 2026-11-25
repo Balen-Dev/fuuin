@@ -348,9 +348,11 @@ Rootfs changes for `guest-v2` (`guest/`):
     "reconnects": 2, "reconnects_after_checkpoint": 2,
     "last_heartbeat": "…", "silent_s": 0.4,
     "lines": {"processes": 212, "file_events": 1480, "syscalls": 9021},
-    "dropped": {"syscalls": 0}, "capped": [], "bad_lines": 0,
+    "dropped": {"proc": 0, "file": 0, "ksym": 0, "syscalls": 0},
+    "syscall_loss": {"ring": 0, "incomplete": 0, "audit_lost": 0},
+    "capped": [], "bad_lines": 0,
     "gaps": [{"stream": "syscalls", "from": 9001, "to": 9020}],
-    "tamper": ["audit_taken at 2026-11-23T10:04:02Z"],
+    "tamper": ["audit_taken at 2026-11-23T10:04:02Z"], "audit_tamper_events": 1,
     "overflow": 0,
     "kallsyms": {"status": "match", "symbols": 108321, "mismatched": 0, "examples": []},
     "shutdown": {"requested": "…", "checkpoint": "done" | "skipped: …" | "not needed"} | null,
@@ -358,6 +360,24 @@ Rootfs changes for `guest-v2` (`guest/`):
     "absent": null | "the helper never connected"
   }
   ```
+
+  `dropped.proc`, `.file` and `.ksym` sum the helper's ring drops (`gap`
+  ctl lines). `dropped.syscalls` is the single total of syscall events
+  lost in the guest; `syscall_loss` only breaks it down: `ring` (ring
+  drops of the sys stream), `incomplete` (`incomplete` ctl: events whose
+  `EOE` never came) and `audit_lost` (the `count` of the sys stream's
+  `overflow` ctl lines: the kernel's `lost` counter). The last two are
+  guest-wide, so they can include non-sample events. `overflow` counts
+  the other streams' overflow lines (fanotify queue, connector), one per
+  line; audit's lost records are never in it.
+  The audit thread's tamper signs (`audit_taken`, `audit_reset`,
+  `audit_tampered:enabled=<v>`, `audit_tampered:failure=<v>`,
+  `audit_tampered:remove_rule` with `count`) become `tamper` entries
+  (`<event> at <host time>`, `remove_rule count=<n>`), rebuilt from known
+  words and numbers only, listed after the connection entries and bounded
+  apart from them (16 each), so connection spam cannot crowd them out.
+  `audit_tamper_events` counts every one received; each kept entry adds a
+  `meta.json` note, and those past the bound one more.
 
   `reconnects_after_checkpoint` counts the reconnects that followed a
   memory snapshot (which resets vsock) with no other reconnect in between;
@@ -408,7 +428,15 @@ none.
 {"t":"…","guest_t":"…","n":2,"pid":412,"ppid":388,"uid":1000,"comm":"hello-elf","exe":"/sample/hello-elf","syscall":"connect","nr":203,"args":["0x3","0xaaaae300","0x10","0x0"],"ret":-111,"success":false,"cwd":"/home/alice","paths":[],"sockaddr":{"family":"inet","addr":"93.184.216.34","port":443},"argv":null}
 ```
 
-`argv` is filled for `execve`/`execveat`; `sockaddr.family` is `inet`,
+`argv` is filled for `execve`/`execveat`. The helper bounds every
+variable-length field to the host's field limits (`comm`, `exe`, `cwd`,
+each `paths` entry, `sockaddr.path` and each argument at 4096 bytes;
+`paths` at 256 items; `argv` at 256 arguments and 24 KiB of JSON), then
+the encoded line to 60 KiB (dropping `argv` entries from the end, keeping
+16 `paths`, then halving the longest string), so it always fits the
+host's 64 KiB line even when every byte is escaped. A line with any cut
+ends with an optional `"truncated":true`, absent otherwise.
+`sockaddr.family` is `inet`,
 `inet6`, `unix` (with `path`) or the numeric family.
 
 `kallsyms.txt`: the guest's `/proc/kallsyms` verbatim (`address type name`

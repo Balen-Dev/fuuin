@@ -247,6 +247,11 @@ pub struct SysRec {
     pub sockaddr: Option<Sockaddr>,
     #[serde(default)]
     pub argv: Option<StrList>,
+    /// Only on a line the helper cut to keep it bounded (`argv`, a string
+    /// field over 4096 bytes, or `paths`); absent otherwise, and on lines
+    /// from older helpers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 /// Kernel-symbol text (`ksym`); `done` marks the end of a dump.

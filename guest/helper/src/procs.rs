@@ -539,6 +539,16 @@ pub(crate) fn report_unavailable(
     outbox.send_raw(ctl("unavailable", stream));
 }
 
+/// The messages of a connector datagram from netlink port `from`: none
+/// unless the kernel sent it, so a forged event cannot reach the pid tree.
+fn kernel_messages(buf: &[u8], from: u32) -> Vec<(u16, &[u8])> {
+    if nl::from_kernel(from) {
+        nl::messages(buf)
+    } else {
+        Vec::new()
+    }
+}
+
 /// The process thread. If the connector cannot be opened or subscribed (no
 /// `CAP_NET_ADMIN`, kernel without `CONFIG_PROC_EVENTS`) it reports
 /// `ctl{event:"unavailable"}` and returns. Also returns once `stop` is set.
@@ -556,8 +566,8 @@ pub fn run(
     let mut creds = Creds::new();
     let mut buf = vec![0u8; 16 * 1024];
     while !stop.load(Ordering::SeqCst) {
-        let n = match sock.recv(&mut buf) {
-            Ok(n) => n,
+        let (n, from) = match sock.recv_from(&mut buf) {
+            Ok(r) => r,
             Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
                 // The kernel dropped events on this socket (not the sender's
                 // ring, which reports `gap`); how many is unknown.
@@ -579,7 +589,7 @@ pub fn run(
                 continue;
             }
         };
-        for (ty, payload) in nl::messages(&buf[..n]) {
+        for (ty, payload) in kernel_messages(&buf[..n], from) {
             if ty == nl::NLMSG_ERROR || ty == nl::NLMSG_NOOP {
                 continue;
             }
@@ -600,6 +610,14 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_kernel_connector_datagrams_are_read() {
+        let buf = nl::message(nl::NLMSG_DONE, 1, 0, &[0u8; 40]);
+        assert_eq!(kernel_messages(&buf, 0).len(), 1, "port 0 is the kernel");
+        assert!(kernel_messages(&buf, 777).is_empty(), "another process");
+        assert!(kernel_messages(&buf, u32::MAX).is_empty(), "not netlink");
+    }
 
     /// One `PROC_EVENT_EXEC` as the kernel delivers it after the nlmsghdr:
     /// `cn_msg` (20 bytes) then a full 40-byte `proc_event`.

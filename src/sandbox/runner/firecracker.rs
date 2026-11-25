@@ -181,6 +181,17 @@ impl VmConfig {
 /// keeps the kernel's informational messages off the console (and makes the
 /// boot faster, since every console line goes through an emulated UART); it
 /// is an ordinary setting on stock distribution kernels.
+///
+/// `audit=1` turns kernel audit on from boot, so every process, including
+/// those started before the guest helper registers as the audit daemon, can
+/// be traced. Until the helper registers (or after it is gone) the kernel
+/// prints audit records to the console: `audit: type=…` at `KERN_NOTICE`,
+/// lost-record and backlog warnings at `KERN_WARNING`, all rate-limited by
+/// `printk_ratelimit`. With no rules loaded that is only the init record.
+/// A quiet boot pins `loglevel=4` (what `quiet` already means on a stock
+/// config), so the console shows `KERN_ERR` and worse only: no audit record
+/// or warning, even in a flood, while a kernel panic (`KERN_EMERG`, and
+/// oopses switch the console to verbose anyway) still reaches it.
 pub(crate) fn boot_args(
     tz: Option<&str>,
     epoch_secs: u64,
@@ -194,8 +205,9 @@ pub(crate) fn boot_args(
     } else {
         String::from(BOOT_LINE)
     };
+    s.push_str(" audit=1");
     if quiet {
-        s.push_str(" quiet");
+        s.push_str(" quiet loglevel=4");
     }
     if let Some(tz) = tz.filter(|t| valid_tz(t)) {
         s.push_str(" tz=");
@@ -950,6 +962,19 @@ mod tests {
         assert!(r.contains(&format!("Content-Length: {}\r\n", body.len())));
         assert!(r.ends_with(&format!("\r\n\r\n{body}")));
         assert_eq!(format_put("/a", "{}"), format_request("PUT", "/a", "{}"));
+    }
+
+    #[test]
+    fn boot_args_turn_audit_on_and_keep_its_records_off_a_quiet_console() {
+        let g = gnet(crate::cli::NetChoice::Off);
+        let words = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
+        let quiet = words(&boot_args(None, 1, &g, true, false));
+        let loud = words(&boot_args(None, 1, &g, false, false));
+        for w in [&quiet, &loud] {
+            assert!(w.contains(&"audit=1".to_string()), "{w:?}");
+        }
+        assert!(quiet.contains(&"loglevel=4".to_string()), "{quiet:?}");
+        assert!(!loud.iter().any(|w| w.starts_with("loglevel=")), "{loud:?}");
     }
 
     #[test]

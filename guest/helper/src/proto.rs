@@ -144,6 +144,13 @@ pub struct SysLine {
     pub paths: Vec<String>,
     pub sockaddr: Option<Sockaddr>,
     pub argv: Option<Vec<String>>,
+    /// Present (and `true`) only when a field of the line was cut to keep it
+    /// bounded: `argv` (too many arguments or bytes, or `EXECVE` records
+    /// past the assembler's cap), or `comm`, `exe`, `cwd`, a `paths` entry
+    /// or `sockaddr.path` longer than 4096 bytes, or `paths` or `argv`
+    /// shortened so the encoded line stays under the host's line limit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// A kernel-symbol line; `done` marks the end of a dump.
@@ -421,6 +428,7 @@ mod tests {
             paths: vec!["/tmp/x".into()],
             sockaddr: None,
             argv: None,
+            truncated: false,
         }));
         assert_eq!(
             s,

@@ -14,7 +14,8 @@
 //! helper end to end: `processes.jsonl` has the sample's start,
 //! `file_events.jsonl` a file the console created, and `guest.json` a
 //! connected, untampered channel, the guest's kallsyms matching the
-//! built-in map, and a sync at detach. A memory-check run where the guest
+//! built-in map, and a sync at detach; `syscalls.jsonl` has the sample's
+//! `execve` from kernel audit, with no syscall loss in the guest. A memory-check run where the guest
 //! powers itself off (a line that is not a typed shutdown command) checks
 //! the helper's shutdown request: a `guest_shutdown` checkpoint, recorded in
 //! `memory.json` and `guest.json`.
@@ -799,7 +800,12 @@ fn sandbox_end_to_end_guest_helper() {
     assert_no_leftovers();
     let (session, meta) = the_session(&home);
     assert_eq!(end_of(&meta), ("detached", false), "meta.json end");
-    for f in ["processes.jsonl", "file_events.jsonl", "guest.json"] {
+    for f in [
+        "processes.jsonl",
+        "file_events.jsonl",
+        "syscalls.jsonl",
+        "guest.json",
+    ] {
         assert!(session.join(f).is_file(), "{f} missing");
         assert_eq!(
             meta["files"][f]["source"], "guest-reported",
@@ -845,6 +851,16 @@ fn sandbox_end_to_end_guest_helper() {
     );
     assert_eq!(guest["bad_lines"], 0, "guest.json bad_lines");
     assert_eq!(guest["gaps"], serde_json::json!([]), "guest.json gaps");
+    // The syscall trace lost nothing in the guest on a quiet run.
+    assert_eq!(
+        guest["dropped"]["syscalls"], 0,
+        "guest.json dropped.syscalls: {}",
+        guest["syscall_loss"]
+    );
+    assert!(
+        guest["lines"]["syscalls"].as_u64().unwrap_or(0) > 0,
+        "guest.json lines.syscalls"
+    );
     assert_eq!(
         guest["unavailable"],
         serde_json::json!([]),
@@ -880,7 +896,97 @@ fn sandbox_end_to_end_guest_helper() {
         assert!(start.get(k).is_none(), "start line has {k}: {start}");
     }
 
+    // The kernel audit trace has the sample's own execve, with every field
+    // of the line format.
+    assert_eq!(
+        meta["files"]["syscalls.jsonl"]["accuracy"],
+        "sample process tree only; see guest.json for caps and gaps",
+        "meta.json syscalls.jsonl accuracy"
+    );
+    let sys = jsonl(&session.join("syscalls.jsonl"));
+    let exec = sys
+        .iter()
+        .find(|l| l["syscall"] == "execve" && l["exe"] == "/sample/hello-elf")
+        .unwrap_or_else(|| panic!("no execve of /sample/hello-elf: {sys:#?}"));
+    println!("syscalls.jsonl: {exec}");
+    // `Value` sorts its keys: the order is checked on the raw line.
+    let raw = read_text(&session.join("syscalls.jsonl"));
+    let raw = raw
+        .lines()
+        .find(|l| l.contains(&format!("\"n\":{},", exec["n"])))
+        .expect("the execve line");
+    let order = [
+        "t", "guest_t", "n", "pid", "ppid", "uid", "comm", "exe", "syscall", "nr", "args", "ret",
+        "success", "cwd", "paths", "sockaddr", "argv",
+    ];
+    let at: Vec<usize> = order
+        .iter()
+        .map(|k| {
+            raw.find(&format!("\"{k}\":"))
+                .unwrap_or_else(|| panic!("no {k} in {raw}"))
+        })
+        .collect();
+    assert!(
+        raw.starts_with("{\"t\":") && at.windows(2).all(|w| w[0] < w[1]),
+        "syscalls.jsonl field order: {raw}"
+    );
+    assert_eq!(exec["nr"], 221, "execve nr on aarch64");
+    assert_eq!(exec["ret"], 0, "execve ret");
+    assert_eq!(exec["success"], true, "execve success");
+    assert_eq!(exec["comm"], "hello-elf", "execve comm");
+    assert_eq!(exec["pid"], start["pid"], "execve pid is the sample's");
+    assert_eq!(
+        exec["argv"],
+        serde_json::json!(["/sample/hello-elf"]),
+        "execve argv"
+    );
+    assert!(exec["sockaddr"].is_null(), "execve sockaddr");
+    assert!(
+        exec["args"].as_array().is_some_and(|a| !a.is_empty()),
+        "execve args"
+    );
+    assert!(
+        exec["cwd"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("/home/")),
+        "execve cwd: {exec}"
+    );
+    assert!(
+        exec["paths"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|x| x == "/sample/hello-elf")),
+        "execve paths: {exec}"
+    );
+    assert!(exec.get("truncated").is_none(), "execve truncated: {exec}");
+
     let files = jsonl(&session.join("file_events.jsonl"));
+    // Only the sample tree is traced. `touch` (the shell's child) did an
+    // `openat` that creates /tmp/e2e-marker, a traced syscall, so its
+    // absence shows the filter at work; and every line is from a process
+    // `processes.jsonl` marks as a sample.
+    let toucher = files
+        .iter()
+        .find(|f| f["event"] == "create" && f["path"] == "/tmp/e2e-marker")
+        .and_then(|f| f["pid"].as_u64());
+    let sample_pids: Vec<u64> = procs
+        .iter()
+        .filter(|p| p["sample"] == true)
+        .filter_map(|p| p["pid"].as_u64())
+        .collect();
+    for l in &sys {
+        assert!(
+            l["pid"].as_u64().is_some_and(|p| sample_pids.contains(&p)),
+            "a non-sample process was traced: {l}"
+        );
+        assert_ne!(l["pid"].as_u64(), toucher, "touch was traced: {l}");
+        assert!(
+            !l["paths"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|x| x == "/tmp/e2e-marker")),
+            "touch's openat was traced: {l}"
+        );
+    }
+
     let created = files
         .iter()
         .find(|f| f["event"] == "create" && f["path"] == "/tmp/e2e-marker")
