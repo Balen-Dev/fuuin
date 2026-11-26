@@ -878,10 +878,20 @@ mod tests {
             }
         }
         fn proc(&mut self, n: u64) {
-            self.say(&format!(
-                r#"{{"s":"proc","guest_t":"T","n":{n},"event":"start","pid":{n},"ppid":1,"uid":0,"gid":0,"exe":"/x","cmd":[],"cwd":"/","sample":true}}"#
-            ));
+            self.say(&proc_line(n));
         }
+        /// Sends a line the host may already have refused: if it closed the
+        /// connection first, the write fails (EPIPE or a reset), which is
+        /// fine. Tests check the host never recorded the line.
+        fn proc_after_rejection(&mut self, n: u64) {
+            let _ = self.w.write_all(format!("{}\n", proc_line(n)).as_bytes());
+        }
+    }
+
+    fn proc_line(n: u64) -> String {
+        format!(
+            r#"{{"s":"proc","guest_t":"T","n":{n},"event":"start","pid":{n},"ppid":1,"uid":0,"gid":0,"exe":"/x","cmd":[],"cwd":"/","sample":true}}"#
+        )
     }
 
     /// Waits until the host has written `want` process lines.
@@ -1196,8 +1206,9 @@ mod tests {
         wait_proc(&ch, 1);
         let mut b = Guest::connect(&sock(&t));
         b.say(&hello_line(Some(OTHER_KEY)));
-        // A forged line behind the hello is never written.
-        b.proc(2);
+        // A forged line behind the hello is never written. The host may
+        // close first, so the send itself may fail.
+        b.proc_after_rejection(2);
         assert!(b.eof(), "a wrong key must be closed without a reply");
         // The first connection keeps working, numbering included.
         a.proc(2);
