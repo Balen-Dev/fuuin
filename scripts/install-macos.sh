@@ -43,9 +43,22 @@ fi
 
 # 5. Build the runner inside the VM from a fresh copy of the source
 echo "Copying source into the VM..."
-limactl shell "$INSTANCE" -- rm -rf fuuin-src
-limactl shell "$INSTANCE" -- mkdir -p fuuin-src
-(cd "$ROOT" && limactl copy -r Cargo.toml Cargo.lock src guest/kernel-symbols-aarch64.txt "$INSTANCE:fuuin-src/")
+# limactl copy with a relative target ("$INSTANCE:fuuin-src/") can exit 0 and
+# copy nothing (limactl 2.2.1), so every path here is absolute.
+VM_HOME="$(limactl shell "$INSTANCE" -- bash -c 'printf %s "$HOME"')"
+case "$VM_HOME" in
+  /*) ;;
+  *) die "could not find the home folder inside the VM (got '$VM_HOME')." ;;
+esac
+case "$VM_HOME" in
+  *[!A-Za-z0-9._/-]*) die "unexpected home folder inside the VM: '$VM_HOME'." ;;
+esac
+VM_SRC="$VM_HOME/fuuin-src"
+limactl shell "$INSTANCE" -- rm -rf "$VM_SRC"
+limactl shell "$INSTANCE" -- mkdir -p "$VM_SRC"
+(cd "$ROOT" && limactl copy -r Cargo.toml Cargo.lock src guest/kernel-symbols-aarch64.txt "$INSTANCE:$VM_SRC/")
+limactl shell "$INSTANCE" -- test -f "$VM_SRC/Cargo.toml" \
+  || die "copying the source into the VM failed: $VM_SRC/Cargo.toml is missing."
 # include_str! wants it under guest/; limactl copy lands it in fuuin-src/
 limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && mkdir -p guest && mv kernel-symbols-aarch64.txt guest/'
 echo "Building the runner inside the VM..."
