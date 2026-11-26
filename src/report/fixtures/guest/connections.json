@@ -1,0 +1,44 @@
+{
+  "connections": [
+    {
+      "proto": "udp",
+      "dst": "172.16.3.1",
+      "port": 53,
+      "first": 1763757042.118,
+      "last": 1763757043.402,
+      "packets": 4,
+      "bytes": 312,
+      "replied": true
+    },
+    {
+      "proto": "tcp",
+      "dst": "93.184.216.34",
+      "port": 443,
+      "first": 1763757044.01,
+      "last": 1763757050.77,
+      "packets": 6,
+      "bytes": 360,
+      "replied": false
+    },
+    {
+      "proto": "udp",
+      "dst": "224.0.0.251",
+      "port": 5353,
+      "first": 1763757013.5,
+      "last": 1763757013.5,
+      "packets": 1,
+      "bytes": 87,
+      "replied": false
+    },
+    {
+      "proto": "tcp",
+      "dst": "not-an-ip",
+      "port": 80,
+      "first": 1763757051.2,
+      "last": 1763757051.2,
+      "packets": 1,
+      "bytes": 60,
+      "replied": false
+    }
+  ]
+}

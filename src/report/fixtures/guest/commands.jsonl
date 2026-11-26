@@ -1,0 +1,4 @@
+{"t":"2026-11-21T20:30:41Z","cmd":"cp /sample/evil.bin /tmp/u"}
+{"t":"2026-11-21T20:30:44Z","cmd":"/tmp/u"}
+{"t":
+{"t":"2026-11-21T20:31:05Z","event":"detached"}

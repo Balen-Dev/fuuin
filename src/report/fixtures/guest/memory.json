@@ -1,0 +1,66 @@
+{
+  "mode": "end",
+  "symbols": "kernel-symbols-aarch64.txt sha256=5f1c0d3e9a7b2c4d6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d",
+  "final_check": "missed: the guest shut down before the final check",
+  "tracking_gap": true,
+  "checkpoints": [
+    {
+      "t": "2026-11-21T20:30:12Z",
+      "trigger": "login",
+      "pause_ms": 41,
+      "pages": {
+        "code": 0,
+        "rodata": 0,
+        "data": 0,
+        "other": 0
+      },
+      "kernel_modified": false,
+      "findings": [],
+      "restored": [],
+      "data_pages": [],
+      "skipped": null
+    },
+    {
+      "t": "2026-11-21T20:31:05Z",
+      "trigger": "detach",
+      "pause_ms": 63,
+      "pages": {
+        "code": 2,
+        "rodata": 0,
+        "data": 14,
+        "other": 211
+      },
+      "kernel_modified": true,
+      "findings": [
+        {
+          "region": "code",
+          "class": "modified",
+          "symbol": "some_function",
+          "offset": 64,
+          "address": "0xffff800080123040",
+          "length": 8,
+          "before": "1f2003d51f2003d5",
+          "after": "00000094c0035fd6"
+        },
+        {
+          "region": "code",
+          "class": "self_patch",
+          "symbol": "static_key_slow_inc",
+          "offset": 24,
+          "address": "0xffff800080245018",
+          "length": 4,
+          "before": "1f2003d5",
+          "after": "05000014"
+        }
+      ],
+      "restored": [],
+      "data_pages": [
+        {
+          "symbol": "jiffies",
+          "address": "0xffff800081a40000"
+        }
+      ],
+      "skipped": null
+    }
+  ]
+}

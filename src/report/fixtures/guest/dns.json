@@ -1,0 +1,28 @@
+{
+  "queries": [
+    {
+      "t": 1763757042.118,
+      "name": "c2.example.net",
+      "type": "A",
+      "status": "refused",
+      "rcode": 5,
+      "answers": []
+    },
+    {
+      "t": 1763757043.402,
+      "name": "update.example.org",
+      "type": "AAAA",
+      "status": "no_answer",
+      "rcode": 0,
+      "answers": []
+    },
+    {
+      "t": 1763757044.5,
+      "name": "x</script><!--\u2028\u202e\u0000.example",
+      "type": "A",
+      "status": "refused",
+      "rcode": 5,
+      "answers": []
+    }
+  ]
+}

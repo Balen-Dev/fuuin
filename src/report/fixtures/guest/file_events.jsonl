@@ -1,0 +1,8 @@
+{"t":"2026-11-21T20:30:44Z","guest_t":"2026-11-21T20:30:44Z","n":1,"event":"create","path":"/etc/cron.d/x","kind":"file","pid":400,"sample":true}
+{"t":"2026-11-21T20:30:44Z","guest_t":"2026-11-21T20:30:44Z","n":2,"event":"close_write","path":"/etc/ld.so.preload","kind":"file","pid":400,"sample":true}
+{"t":"2026-11-21T20:30:45Z","guest_t":"2026-11-21T20:30:45Z","n":3,"event":"rename","path":"/tmp/y","old_path":"/tmp/x","kind":"file","pid":400,"sample":true}
+{"t":"2026-11-21T20:30:46Z","guest_t":"2026-11-21T20:30:46Z","n":6,"event":"delete","path":"/sample/evil.bin","kind":"file","pid":400,"sample":true}
+{"t":"2026-11-21T20:30:46Z","guest_t":"2026-11-21T20:30:46Z","n":7,"event":"rename","path":"/tmp/gone","old_path":"/tmp/u","kind":"file","pid":400,"sample":true}
+{"t":"2026-11-21T20:30:47Z","guest_t":"2026-11-21T20:30:47Z","n":8,"event":"create","path":"/tmp/</script><!--\u2028\u202e\u0000x","kind":"file","pid":400,"sample":true,"truncated":true}
+{"t":"2026-11-21T20:30:48Z","guest_t":"2026-11-21T20:30:48Z","n":9,"event":"create","path":"/tmp/e2e-marker","kind":"file","pid":420,"sample":false}
+{"t":"2026-11-21T20:30:49Z","guest_t":"2026-11-21T20:30:49Z","n":10,"event":"attrib","path":"/home/peter/.ssh/authorized_keys","kind":"file","pid":400,"sample":true}

@@ -1,0 +1,48 @@
+{
+  "helper": {
+    "version": "0.1.0",
+    "protocol": 1,
+    "boot": "c1"
+  },
+  "connected": "2026-11-21T19:00:09Z",
+  "disconnected": null,
+  "reconnects": 0,
+  "reconnects_after_checkpoint": 0,
+  "last_heartbeat": "2026-11-21T19:00:30Z",
+  "silent_s": 1,
+  "lines": {
+    "processes": 3,
+    "file_events": 2,
+    "syscalls": 2
+  },
+  "dropped": {
+    "proc": 0,
+    "file": 0,
+    "ksym": 0,
+    "syscalls": 0
+  },
+  "syscall_loss": {
+    "ring": 0,
+    "incomplete": 0,
+    "audit_lost": 0
+  },
+  "capped": [],
+  "bad_lines": 0,
+  "gaps": [],
+  "rejected": 0,
+  "tamper": [],
+  "audit_tamper_events": 0,
+  "overflow": 0,
+  "overflow_streams": [],
+  "unavailable": [],
+  "degraded": [],
+  "kallsyms": {
+    "status": "match",
+    "symbols": 42707,
+    "mismatched": 0,
+    "examples": []
+  },
+  "shutdown": null,
+  "sync_at_detach": "done",
+  "absent": null
+}

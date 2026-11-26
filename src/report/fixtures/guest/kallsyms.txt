@@ -1,0 +1,3 @@
+ffff800008070d60 T commit_creds
+ffff800009000000 T fuuin_fixture_hook
+ffff800009000100 t fuuin_fixture_hidden
