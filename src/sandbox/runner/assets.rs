@@ -2,7 +2,10 @@
 //!
 //! Artifacts are downloaded into a cache directory on demand and are only ever
 //! used when their SHA-256 matches the manifest embedded in this binary. A
-//! mismatch is always an error; it is never tolerated or silently retried.
+//! cached file that does not match (an older release, a corrupt copy) is
+//! removed and downloaded again in the same run, unless it came from
+//! `FUUIN_ASSET_DIR`; then it is removed and the run stops. A download that
+//! does not match is always an error.
 
 use crate::hash::{sha256_file, sha256_reader};
 use sha2::{Digest, Sha256};
@@ -346,7 +349,18 @@ pub fn ensure_assets_with(
             }
         }
         let _as = AsOwner::enter(owner)?;
-        let kernel = ensure_one(&manifest.kernel, manifest.kernel.name, false, cache_dir, dl)?;
+        // With FUUIN_ASSET_DIR the files are the user's own: a mismatch stops
+        // the run instead of fetching again.
+        let refetch = !dev.asset_dir_set;
+        let kernel = ensure_one(
+            &manifest.kernel,
+            manifest.kernel.name,
+            false,
+            refetch,
+            cache_dir,
+            dl,
+            &mut notes,
+        )?;
         let rootfs_spec = ArtifactSpec {
             name: manifest.rootfs.name,
             sha256: dev_hash.unwrap_or(manifest.rootfs.sha256),
@@ -361,15 +375,19 @@ pub fn ensure_assets_with(
             &rootfs_spec,
             &rootfs_cache_name,
             dev_hash.is_some(),
+            refetch,
             cache_dir,
             dl,
+            &mut notes,
         )?;
         if dev_hash.is_some() {
             prune_dev_siblings(cache_dir, rootfs_spec.name, &rootfs_cache_name);
             notes.push(DEV_IMAGE_NOTE.to_string());
         }
         let persona = match persona_spec {
-            Some(spec) => Some(ensure_one(spec, spec.name, false, cache_dir, dl)?),
+            Some(spec) => Some(ensure_one(
+                spec, spec.name, false, refetch, cache_dir, dl, &mut notes,
+            )?),
             None => None,
         };
         Ok(Assets {
@@ -521,12 +539,19 @@ pub fn verify_file(path: &Path, sha256: &str) -> io::Result<()> {
 }
 
 /// One artifact into the cache. Runs under the caller's [`AsOwner`] guard.
+///
+/// A cached file whose SHA-256 does not match is always removed. With
+/// `refetch` (artifacts come from the release, not `FUUIN_ASSET_DIR`) the
+/// pinned copy is then downloaded in the same run and a note says so;
+/// without it the run stops with an error.
 fn ensure_one(
     spec: &ArtifactSpec,
     cache_name: &str,
     dev: bool,
+    refetch: bool,
     cache_dir: &Path,
     dl: &dyn Downloader,
+    notes: &mut Vec<String>,
 ) -> io::Result<PathBuf> {
     if !valid_name(spec.name) || !valid_name(cache_name) {
         return Err(io::Error::new(
@@ -542,17 +567,24 @@ fn ensure_one(
                 return Ok(final_path);
             }
             fs::remove_file(&final_path)?;
-            let again = if dev {
-                "run again to copy the development image from FUUIN_ASSET_DIR"
-            } else {
-                "run again to download a fresh copy"
-            };
-            return Err(io::Error::other(format!(
-                "cached file {} was removed: expected sha256 {}, got {}; {again}",
-                final_path.display(),
-                spec.sha256,
-                actual
-            )));
+            if !refetch {
+                let again = if dev {
+                    "run again to copy the development image from FUUIN_ASSET_DIR"
+                } else {
+                    "run again to copy a fresh one from FUUIN_ASSET_DIR"
+                };
+                return Err(io::Error::other(format!(
+                    "cached file {} was removed: expected sha256 {}, got {}; {again}",
+                    final_path.display(),
+                    spec.sha256,
+                    actual
+                )));
+            }
+            notes.push(format!(
+                "cached {} did not match this release (an older or corrupt copy); \
+                 removed it and downloaded the pinned one",
+                final_path.display()
+            ));
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -1057,11 +1089,48 @@ mod tests {
     }
 
     #[test]
-    fn cached_file_with_wrong_checksum_is_removed_and_rejected() {
+    fn cached_file_with_wrong_checksum_is_replaced_by_a_download() {
+        // An older release's file under the same name (the guest-v1 rootfs
+        // after an upgrade) is removed and the pinned one fetched in one run.
+        let d = tmp();
+        fs::write(d.join("k"), b"kernel").unwrap();
+        fs::write(d.join("r"), b"old rootfs").unwrap();
+        let f = fake(false);
+        let a = ensure_assets_with(&manifest(), false, &d, None, None, &f, DevRootfs::default())
+            .unwrap();
+        assert_eq!(f.calls.get(), 1);
+        assert_eq!(a.rootfs, d.join("r"));
+        assert_eq!(sha256_file(&a.rootfs).unwrap(), hex(b"rootfs"));
+        assert!(!d.join("r.part").exists());
+        let path = d.join("r").display().to_string();
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains(&path) && n.contains("downloaded")),
+            "{:?}",
+            a.notes
+        );
+    }
+
+    #[test]
+    fn cached_mismatch_then_bad_download_leaves_nothing() {
+        let d = tmp();
+        fs::write(d.join("k"), b"corrupt").unwrap();
+        let f = fake(true);
+        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f, DevRootfs::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert!(!d.join("k").exists());
+        assert!(!d.join("k.part").exists());
+        assert_eq!(f.calls.get(), 1);
+    }
+
+    #[test]
+    fn cached_mismatch_with_asset_dir_is_removed_and_rejected_without_fetching() {
         let d = tmp();
         fs::write(d.join("k"), b"corrupt").unwrap();
         let f = fake(false);
-        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f, DevRootfs::default())
+        let err = ensure_assets_with(&manifest(), false, &d, None, None, &f, dev(true, None))
             .unwrap_err();
         let msg = err.to_string();
         let path = d.join("k");
@@ -1069,6 +1138,7 @@ mod tests {
         assert!(msg.contains(hex(b"kernel")), "{msg}");
         assert!(msg.contains(hex(b"corrupt")), "{msg}");
         assert!(msg.contains("cached") && msg.contains("removed"), "{msg}");
+        assert!(msg.contains("FUUIN_ASSET_DIR"), "{msg}");
         assert!(!d.join("k").exists());
         assert_eq!(f.calls.get(), 0);
     }
