@@ -243,6 +243,30 @@ mod tests {
     }
 
     #[test]
+    fn template_lists_the_new_sections() {
+        for want in [
+            "id: 'processes'",
+            "id: 'file_events'",
+            "id: 'syscalls'",
+            "Guest helper",
+            "Guest kernel symbols",
+        ] {
+            assert!(TEMPLATE.contains(want), "{want}");
+        }
+        for bad in [
+            "innerHTML",
+            "onerror",
+            "onclick",
+            "http://",
+            "https://",
+            "src=\"",
+            "href=\"",
+        ] {
+            assert!(!TEMPLATE.contains(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn sanitize_value_reaches_keys_and_nested_strings() {
         let mut v = serde_json::json!({"k\u{202E}": ["a\u{0}b", {"x": "\u{2066}"}], "n": 1});
         sanitize_value(&mut v);
