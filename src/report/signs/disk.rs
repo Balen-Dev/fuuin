@@ -145,7 +145,7 @@ const PERSISTENCE: &[(&str, Attack)] = &[
 ];
 
 /// The technique for a persistence location `path` is in, if any.
-fn persistence_technique(path: &str) -> Option<Attack> {
+pub(super) fn persistence_technique(path: &str) -> Option<Attack> {
     if matches!(file_name(path), ".bashrc" | ".profile") {
         return Some(SHELL);
     }

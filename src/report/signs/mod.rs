@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 mod disk;
+mod guest;
 
 pub use disk::{HOUSEKEEPING, is_housekeeping};
 use disk::{hidden_files, log_deleted, new_executables, persistence, system_binaries};
@@ -100,6 +101,8 @@ pub struct Sign {
 }
 
 const HOST: &str = "host-observed";
+/// The source of a sign read from the guest helper's files.
+pub const GUEST: &str = "guest-reported";
 /// How a coverage note for a file over the size cap starts.
 pub const TOO_LARGE: &str = "too large";
 /// Why the kernel signs did not run when only the login checkpoint exists.
@@ -131,6 +134,13 @@ impl Sign {
             attack: Vec::new(),
             note: None,
         }
+    }
+
+    /// A guest-reported sign with `status` and nothing else filled in.
+    fn guest(id: &'static str, title: &'static str, section: &'static str, status: Status) -> Sign {
+        let mut s = Sign::new(id, title, section, status);
+        s.source = GUEST;
+        s
     }
 
     fn size(mut self, size: Size) -> Sign {
@@ -166,7 +176,8 @@ impl Sign {
 
 /// Whether a connection to `dst` stays inside the sandbox: the session
 /// range `172.16.0.0/12`, multicast, broadcast, link-local, loopback and
-/// `0.0.0.0`. `None` when `dst` is not an IP address.
+/// `0.0.0.0` (or `::`); an IPv4-mapped IPv6 address is judged as its IPv4
+/// address. `None` when `dst` is not an IP address.
 pub fn is_local_destination(dst: &str) -> Option<bool> {
     if let Ok(ip) = dst.parse::<Ipv4Addr>() {
         let o = ip.octets();
@@ -180,21 +191,35 @@ pub fn is_local_destination(dst: &str) -> Option<bool> {
         );
     }
     if let Ok(ip) = dst.parse::<Ipv6Addr>() {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return is_local_destination(&v4.to_string());
+        }
         let first = ip.segments()[0];
-        return Some(ip.is_multicast() || first & 0xffc0 == 0xfe80 || ip.is_loopback());
+        return Some(
+            ip.is_multicast()
+                || first & 0xffc0 == 0xfe80
+                || ip.is_loopback()
+                || ip.is_unspecified(),
+        );
     }
     None
 }
 
-/// Whether the transcript shows the sample being run: some command
-/// mentions `/sample` or the sample's file name. Listing the folder counts.
+/// Whether the sample was seen to run: some command in the transcript
+/// mentions `/sample` or the sample's file name (listing the folder
+/// counts), or the guest helper saw a sample-tree process start.
 pub fn sample_ran(f: &Folder) -> bool {
     let name = f.meta.sample.name.as_str();
-    f.commands.iter().flatten().any(|line| {
+    let typed = f.commands.iter().flatten().any(|line| {
         line["cmd"]
             .as_str()
             .is_some_and(|cmd| cmd.contains("/sample") || (!name.is_empty() && cmd.contains(name)))
-    })
+    });
+    typed
+        || f.processes
+            .iter()
+            .flat_map(|p| &p.rows)
+            .any(|line| line["event"] == "start" && line["sample"] == true)
 }
 
 /// Every sign, in the fixed order the report lists them.
@@ -213,7 +238,11 @@ pub fn signs(f: &Folder) -> Vec<Sign> {
         log_deleted,
         vt_detections,
     ];
-    rules.iter().map(|rule| rule(f)).collect()
+    rules
+        .iter()
+        .map(|rule| rule(f))
+        .chain(guest::guest_signs(f))
+        .collect()
 }
 
 /// The size in a coverage note `too large (N bytes)`, when `file` was not
@@ -654,10 +683,26 @@ mod tests {
                 "new_executables",
                 "hidden_files",
                 "log_deleted",
-                "vt_detections"
+                "vt_detections",
+                "spawned_shell",
+                "process_tree",
+                "gained_root",
+                "guest_persistence",
+                "deleted_itself",
+                "process_injection",
+                "kernel_module",
+                "mounts",
+                "raw_sockets",
+                "kernel_interfaces",
+                "fileless_code",
+                "guest_outbound",
+                "kallsyms_mismatch",
+                "helper_died",
+                "audit_tampered",
+                "trace_gaps"
             ]
         );
-        for sign in &s {
+        for sign in s.iter().filter(|s| s.source != GUEST) {
             let want = if sign.id == "kernel_self_patch" {
                 Status::Clear
             } else {
@@ -720,7 +765,7 @@ mod tests {
     fn clean_fixture_fires_nothing() {
         let dir = fixture("clean");
         let s = signs_of(&dir);
-        assert_eq!(s.len(), 12);
+        assert_eq!(s.len(), 28);
         for sign in &s {
             assert!(
                 matches!(sign.status, Status::Clear | Status::NotChecked),
@@ -775,6 +820,9 @@ mod tests {
             ("fe80::1", Some(true)),
             ("::1", Some(true)),
             ("2606:4700::1111", Some(false)),
+            ("::", Some(true)),
+            ("::ffff:172.16.3.1", Some(true)),
+            ("::ffff:93.184.216.34", Some(false)),
             ("nope", None),
             ("", None),
         ] {

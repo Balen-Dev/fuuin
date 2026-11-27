@@ -200,7 +200,7 @@ mod tests {
         );
         assert!(v.summary.starts_with("Critical: 11 signs fired"), "{v:?}");
         assert!(r.sample_ran);
-        assert_eq!(r.signs.len(), 12);
+        assert_eq!(r.signs.len(), 28);
         assert_eq!(r.fuuin_version, crate::fuuin_version());
         assert_eq!(r.generated, crate::clock::rfc3339_utc(NOW));
         assert_eq!(r.session, read_folder(&dir).unwrap().meta.name);
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(json["verdict"]["band"], "critical");
         assert_eq!(json["verdict"]["score"], 100);
         assert_eq!(json["sample_ran"], true);
-        assert_eq!(json["signs"].as_array().unwrap().len(), 12);
+        assert_eq!(json["signs"].as_array().unwrap().len(), 28);
         assert!(json["coverage"][0]["file"].is_string());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -225,7 +225,7 @@ mod tests {
                 band: Band::None,
                 score: 0,
                 inconclusive: false,
-                summary: "None: 0 signs fired, 4 checks did not run".to_string(),
+                summary: "None: 0 signs fired, 20 checks did not run".to_string(),
             }
         );
         let _ = fs::remove_dir_all(&dir);
