@@ -21,9 +21,17 @@
 //! `memory.json` and `guest.json`.
 //!
 //! Every run also checks the derived report: `report.json` has a verdict band
-//! and all twelve signs, and `report.html` names the session folder. The
-//! memory-check runs expect `kernel_modified` clear; the killed run expects
-//! `unexpected_end` fired.
+//! and all twenty-eight signs, and `report.html` names the session folder. The
+//! memory-check runs expect `kernel_modified` and `helper_died` clear (the
+//! detach checkpoint resets the guest channel after the sync, and a guest
+//! shutdown closes it: neither is a death); the killed run expects
+//! `unexpected_end` fired. The guest-helper run expects the guest signs
+//! `spawned_shell`, `kallsyms_mismatch`, `helper_died`, `audit_tampered` and
+//! `trace_gaps` clear, and `report.html` to embed a trace row whose `exe` is
+//! the sample. The `helper_died` checks in the memory-check detach run (in
+//! `sandbox_end_to_end_no_net`) and the memory-check shutdown run need the
+//! helper image too, as the guest-helper run does: a rootfs without the
+//! helper gives `absent`, so the sign is `noted`.
 //!
 //! Needs the `fuuin` Lima VM set up by `scripts/install-macos.sh` (running or
 //! stopped), with the runner and `tcpdump` installed from this same source and
@@ -559,7 +567,7 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
         report["verdict"]["band"]
     );
     let signs = report["signs"].as_array().expect("report.json signs");
-    assert_eq!(signs.len(), 12, "report.json signs");
+    assert_eq!(signs.len(), 28, "report.json signs");
     println!("verdict: {}", report["verdict"]["summary"]);
     assert!(
         read_text(&dir.join("report.html")).contains(name.as_str()),
@@ -765,6 +773,9 @@ fn sandbox_end_to_end_no_net() {
     assert_eq!(cps.len(), 2, "login and detach: {cps:?}");
     assert_eq!(cps[1]["trigger"], "detach", "last checkpoint");
     assert_eq!(sign_status(&session, "kernel_modified"), "clear");
+    // The detach checkpoint resets the guest channel after the sync: not a
+    // death.
+    assert_eq!(sign_status(&session, "helper_died"), "clear");
 }
 
 /// The guest helper streams the sample's process and a file the console
@@ -878,6 +889,25 @@ fn sandbox_end_to_end_guest_helper() {
     assert_eq!(guest["sync_at_detach"], "done", "guest.json sync_at_detach");
     assert!(guest["shutdown"].is_null(), "guest.json shutdown");
     assert_kallsyms_match(&session, &meta, &guest);
+
+    // The guest signs over a clean run: the sample is one static binary
+    // (no shell or interpreter in its tree), the kernel table matches, the
+    // helper was there at the end, untampered, and every line arrived.
+    for id in [
+        "spawned_shell",
+        "kallsyms_mismatch",
+        "helper_died",
+        "audit_tampered",
+        "trace_gaps",
+    ] {
+        assert_eq!(sign_status(&session, id), "clear", "sign {id}");
+    }
+    // The embedded console and command lines hold the typed path too; an
+    // `exe` field only comes from the processes and syscalls rows.
+    assert!(
+        read_text(&session.join("report.html")).contains(r#""exe":"/sample/hello-elf""#),
+        "report.html embeds a trace row with exe /sample/hello-elf"
+    );
 
     let procs = jsonl(&session.join("processes.jsonl"));
     let start = procs
@@ -1092,6 +1122,8 @@ fn sandbox_end_to_end_memory_check_at_shutdown() {
         "last checkpoint: {cps:?}"
     );
     assert_eq!(sign_status(&session, "kernel_modified"), "clear");
+    // A guest shutdown closes the channel itself: not a death.
+    assert_eq!(sign_status(&session, "helper_died"), "clear");
     // The helper's own request from init's shutdown path comes after the
     // typed command's checkpoint, which already covers it. That checkpoint
     // also resets the guest channel, so the request often never gets
@@ -1154,6 +1186,9 @@ fn sandbox_end_to_end_guest_shutdown_checkpoint() {
         "no typed-shutdown checkpoint: {cps:?}"
     );
     assert_eq!(sign_status(&session, "kernel_modified"), "clear");
+    // The guest powered itself off: it closed the channel itself, not a
+    // death.
+    assert_eq!(sign_status(&session, "helper_died"), "clear");
 
     let guest = read_json(&session.join("guest.json"));
     println!("guest.json: {guest:#}");
