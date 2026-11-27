@@ -99,6 +99,9 @@ pub struct KallsymsCheck {
     /// Of those, the ones the guest lists at another address.
     pub moved: u64,
     pub examples: Vec<KsymExample>,
+    /// The first moved symbol in address order, which `examples` (the
+    /// first mismatched ones, mostly missing) may not reach.
+    pub first_moved: Option<KsymExample>,
     pub completeness: Completeness,
 }
 
@@ -286,6 +289,7 @@ pub fn kallsyms_check(text: &str, embedded: &KernelMap, guest: Option<&Value>) -
     let k = compare_kallsyms(text, embedded);
     let judged = matches!(k.status, KallsymsStatus::Match | KallsymsStatus::Mismatch);
     let mut moved = 0;
+    let mut first_moved = None;
     if judged {
         let mut at: HashSet<(u64, &str)> = HashSet::new();
         let mut by_name: HashMap<&str, Vec<u64>> = HashMap::new();
@@ -303,11 +307,16 @@ pub fn kallsyms_check(text: &str, embedded: &KernelMap, guest: Option<&Value>) -
             if at.contains(&(*addr, name)) {
                 continue;
             }
-            if by_name
+            let elsewhere = by_name
                 .get(name)
-                .is_some_and(|v| v.iter().any(|&a| !embedded_at.contains(&(a, name))))
-            {
+                .and_then(|v| v.iter().find(|&&a| !embedded_at.contains(&(a, name))));
+            if let Some(a) = elsewhere {
                 moved += 1;
+                first_moved.get_or_insert_with(|| KsymExample {
+                    name: name.to_string(),
+                    embedded: format!("{addr:#018x}"),
+                    guest: Some(format!("{a:#018x}")),
+                });
             }
         }
     }
@@ -327,6 +336,7 @@ pub fn kallsyms_check(text: &str, embedded: &KernelMap, guest: Option<&Value>) -
         mismatched: k.mismatched,
         moved,
         examples: k.examples,
+        first_moved,
         completeness,
     }
 }
@@ -378,6 +388,15 @@ impl GuestFile {
         }
     }
 
+    /// Whether `guest.json` lists this stream as `unavailable`: its
+    /// capture could not start in the guest.
+    fn unavailable_note(&self, g: &Value) -> Option<String> {
+        g["unavailable"]
+            .as_array()
+            .is_some_and(|u| u.iter().any(|s| s.as_str() == Some(self.stream)))
+            .then(|| format!("the guest could not start the {} capture", self.lines))
+    }
+
     /// Why the file is missing; `no_guest` when there is no `guest.json`
     /// to ask.
     fn missing_note(&self, guest: Option<&Value>, helper: &HelperState, no_guest: &str) -> String {
@@ -386,6 +405,9 @@ impl GuestFile {
         };
         if let HelperState::Absent { reason } = helper {
             return reason.clone();
+        }
+        if let Some(note) = self.unavailable_note(g) {
+            return note;
         }
         if self.sent(g).as_u64() == Some(0) {
             return format!("the helper sent no {} lines", self.lines);
@@ -415,6 +437,7 @@ impl GuestFile {
             }
         }
         if let Some(g) = guest {
+            parts.extend(self.unavailable_note(g));
             let capped = g["capped"]
                 .as_array()
                 .is_some_and(|c| c.iter().any(|s| s.as_str() == Some(self.stream)));
@@ -1226,6 +1249,27 @@ mod tests {
             Some("the helper sent no file events lines")
         );
         assert_eq!(status(&f, SYSCALLS_FILE).note.as_deref(), Some(NOT_WRITTEN));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_capture_is_in_the_note() {
+        let dir = fixture("guest-clean");
+        let mut g = guest_json(&dir);
+        g["unavailable"] = serde_json::json!(["sys"]);
+        write_guest_json(&dir, &g);
+        let f = read_folder(&dir).unwrap();
+        assert_eq!(
+            status(&f, SYSCALLS_FILE).note.as_deref(),
+            Some("the guest could not start the syscall capture")
+        );
+        assert_eq!(status(&f, PROCESSES_FILE).note, None);
+        fs::remove_file(dir.join(SYSCALLS_FILE)).unwrap();
+        let f = read_folder(&dir).unwrap();
+        assert_eq!(
+            status(&f, SYSCALLS_FILE).note.as_deref(),
+            Some("the guest could not start the syscall capture")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

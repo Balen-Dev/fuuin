@@ -209,17 +209,32 @@ pub fn is_local_destination(dst: &str) -> Option<bool> {
 /// mentions `/sample` or the sample's file name (listing the folder
 /// counts), or the guest helper saw a sample-tree process start.
 pub fn sample_ran(f: &Folder) -> bool {
+    !sample_ran_by(f).is_empty()
+}
+
+/// Which evidence showed the sample run: `"transcript"` when a typed
+/// command ran or listed it, `"processes"` when the guest helper saw a
+/// sample-tree process start. Empty when neither did.
+pub fn sample_ran_by(f: &Folder) -> Vec<&'static str> {
     let name = f.meta.sample.name.as_str();
     let typed = f.commands.iter().flatten().any(|line| {
         line["cmd"]
             .as_str()
             .is_some_and(|cmd| cmd.contains("/sample") || (!name.is_empty() && cmd.contains(name)))
     });
-    typed
-        || f.processes
-            .iter()
-            .flat_map(|p| &p.rows)
-            .any(|line| line["event"] == "start" && line["sample"] == true)
+    let seen = f
+        .processes
+        .iter()
+        .flat_map(|p| &p.rows)
+        .any(|line| line["event"] == "start" && line["sample"] == true);
+    let mut by = Vec::new();
+    if typed {
+        by.push("transcript");
+    }
+    if seen {
+        by.push("processes");
+    }
+    by
 }
 
 /// Every sign, in the fixed order the report lists them.

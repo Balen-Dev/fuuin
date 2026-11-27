@@ -721,11 +721,12 @@ fn kallsyms_detail(k: &KallsymsCheck) -> String {
         thousands(k.mismatched),
         thousands(k.moved)
     );
-    let example = k
-        .examples
-        .iter()
-        .find(|e| e.guest.is_some())
-        .or(k.examples.first());
+    // A moved symbol says more than a missing one, so prefer it.
+    let moved = k.examples.iter().find(|e| e.guest.is_some());
+    let example = match moved.or(k.first_moved.as_ref()) {
+        Some(e) if k.moved > 0 => Some(e),
+        _ => k.examples.first(),
+    };
     if let Some(e) = example {
         detail.push_str(&match &e.guest {
             Some(g) => format!(", e.g. {} {} → {g}", e.name, e.embedded),
@@ -826,6 +827,10 @@ fn helper_died(f: &Folder, _: &Facts) -> Sign {
     }
 }
 
+/// How the runner's `reject()` starts the tamper entry it writes for a
+/// connection that did not authenticate.
+const UNAUTHENTICATED: &str = "unauthenticated connection at ";
+
 fn audit_tampered(f: &Folder, _: &Facts) -> Sign {
     let s = |status| {
         guest_sign(
@@ -839,12 +844,15 @@ fn audit_tampered(f: &Folder, _: &Facts) -> Sign {
     let Some(g) = &f.guest else {
         return s(Status::NotChecked).note(Some(not_read(f, GUEST_JSON)));
     };
-    let tamper: Vec<&str> = g["tamper"]
+    // The runner writes one `unauthenticated connection at …` entry per
+    // rejected connection; a restarted helper cannot re-authenticate, so
+    // those alone are noted, never strong.
+    let (unauthenticated, tamper): (Vec<&str>, Vec<&str>) = g["tamper"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .collect();
+        .partition(|t| t.starts_with(UNAUTHENTICATED));
     let events = g["audit_tamper_events"].as_u64().unwrap_or(0);
     if !tamper.is_empty() {
         return s(Status::Fired).detail(some_of(&tamper));
@@ -856,7 +864,11 @@ fn audit_tampered(f: &Folder, _: &Facts) -> Sign {
             if events == 1 { "" } else { "s" }
         ));
     }
-    match g["rejected"].as_u64().unwrap_or(0) {
+    match g["rejected"]
+        .as_u64()
+        .unwrap_or(0)
+        .max(unauthenticated.len() as u64)
+    {
         0 => s(Status::Clear).detail("no tampering reported"),
         n => s(Status::Noted).detail(format!(
             "{} did not authenticate: a restarted helper or a forged client",
@@ -916,6 +928,12 @@ fn trace_gaps(f: &Folder, _: &Facts) -> Sign {
     }
     if g["sync_at_detach"] == "timed out" {
         parts.push("the sync at detach timed out".to_string());
+    }
+    for stream in g["unavailable"].as_array().into_iter().flatten() {
+        parts.push(format!(
+            "{} capture unavailable",
+            stream.as_str().unwrap_or("?")
+        ));
     }
     if parts.is_empty() {
         return s(Status::Clear).detail("every line arrived");
@@ -1041,13 +1059,11 @@ mod tests {
             "1 destination: 93.184.216.34, all failed"
         );
         let total = thousands(symbols::embedded().unwrap().symbols().len() as u64);
-        assert_eq!(
-            by_id(&s, "kallsyms_mismatch").detail,
-            format!(
-                "{total} of {total} code symbols missing or moved (1 moved), \
-                 e.g. __do_softirq 0xffff800008010000 (missing)"
-            )
-        );
+        // The example is the moved symbol, not the first missing one.
+        let k = &by_id(&s, "kallsyms_mismatch").detail;
+        let head = format!("{total} of {total} code symbols missing or moved (1 moved), ");
+        assert!(k.starts_with(&format!("{head}e.g. commit_creds 0x")), "{k}");
+        assert!(k.ends_with(" → 0xffff800008070d60"), "{k}");
         assert_eq!(
             by_id(&s, "helper_died").detail,
             "disconnected at 2026-11-21T20:30:50Z and did not come back"
@@ -1575,8 +1591,12 @@ mod tests {
         let a = sign_of(&dir, "audit_tampered");
         assert_eq!((a.status, a.size), (Status::Fired, Some(Size::Strong)));
         assert_eq!(attack_ids(&a), ["T1562.006"]);
+        // The detail lists only real tamper entries, never the runner's
+        // unauthenticated-connection lines.
+        assert_eq!(a.detail, "audit_tampered:enabled=0 at 2026-11-21T20:30:50Z");
+        // What the runner writes for a rejected connection alone.
         edit(&dir, "guest.json", |v| {
-            v["tamper"] = json!([]);
+            v["tamper"] = json!(["unauthenticated connection at 2026-11-21T20:30:30Z"]);
             v["audit_tamper_events"] = json!(0);
             v["rejected"] = json!(1);
         });
@@ -1589,10 +1609,39 @@ mod tests {
                 "1 connection did not authenticate: a restarted helper or a forged client"
             )
         );
-        edit(&dir, "guest.json", |v| v["audit_tamper_events"] = json!(2));
-        let a = sign_of(&dir, "audit_tampered");
-        assert_eq!((a.status, a.points), (Status::Fired, 40));
+        // Rejected counted, the entries cut by the runner's cap: still noted.
         edit(&dir, "guest.json", |v| {
+            v["tamper"] = json!([]);
+            v["rejected"] = json!(3);
+        });
+        let a = sign_of(&dir, "audit_tampered");
+        assert_eq!(a.status, Status::Noted);
+        assert!(a.detail.starts_with("3 connections did not"), "{a:?}");
+        // A real entry beside the unauthenticated ones fires, and only it
+        // is in the detail.
+        edit(&dir, "guest.json", |v| {
+            v["tamper"] = json!([
+                "unauthenticated connection at 2026-11-21T20:30:30Z",
+                "audit rules changed",
+            ]);
+        });
+        let a = sign_of(&dir, "audit_tampered");
+        assert_eq!(
+            (a.status, a.points, a.detail.as_str()),
+            (Status::Fired, 40, "audit rules changed")
+        );
+        // Audit tamper events alone fire.
+        edit(&dir, "guest.json", |v| {
+            v["tamper"] = json!(["unauthenticated connection at 2026-11-21T20:30:30Z"]);
+            v["audit_tamper_events"] = json!(2);
+        });
+        let a = sign_of(&dir, "audit_tampered");
+        assert_eq!(
+            (a.status, a.points, a.detail.as_str()),
+            (Status::Fired, 40, "2 audit tamper events")
+        );
+        edit(&dir, "guest.json", |v| {
+            v["tamper"] = json!([]);
             v["audit_tamper_events"] = json!(0);
             v["rejected"] = json!(0);
         });
@@ -1617,6 +1666,19 @@ mod tests {
             v["sync_at_detach"] = json!("timed out")
         });
         assert_eq!(sign_of(&dir2, "trace_gaps").status, Status::Noted);
+        // A stream whose capture never started is a hole too.
+        edit(&dir2, "guest.json", |v| {
+            v["sync_at_detach"] = json!("done");
+            v["unavailable"] = json!(["sys", "file"]);
+        });
+        let t = sign_of(&dir2, "trace_gaps");
+        assert_eq!(
+            (t.status, t.detail.as_str()),
+            (
+                Status::Noted,
+                "sys capture unavailable, file capture unavailable"
+            )
+        );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
     }

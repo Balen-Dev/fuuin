@@ -585,7 +585,7 @@
       c.append(el('p', 'sum', sum.replace(/\.?$/, '.')));
       var p = el('div', 'pill inc', R.sample_ran
         ? 'No sign fired, but some evidence was too large to read, so the checks that needed it did not run.'
-        : 'No sign fired. The check reads the command transcript for /sample or the sample’s name.');
+        : 'No sign fired. Neither the command transcript (/sample or the sample’s name) nor the guest helper’s process list showed the sample run.');
       c.append(p);
     } else {
       c.append(el('p', 'sum', sum.replace(/\.?$/, '.')));
@@ -593,9 +593,19 @@
       add(pill, b, el('span', '', 'score, the sum of the fired signs' + (num(V.score) === 100 ? ', capped at 100' : '')));
       c.append(pill);
       countUp(b, num(V.score) || 0);
-      if (R.sample_ran) c.append(el('div', 'ran', 'A command in the transcript ran or listed the sample.'));
-      else c.append(el('div', 'ran', 'No command in the transcript mentions the sample.'));
+      c.append(el('div', 'ran', ranLine()));
     }
+  }
+
+  /* which evidence showed the sample run, as Rust decided it */
+  function ranLine() {
+    var by = arr(D.sample_ran_by).map(str);
+    var t = by.indexOf('transcript') >= 0, p = by.indexOf('processes') >= 0;
+    if (t && p) return 'A command in the transcript ran or listed the sample, and the guest helper saw a process run it.';
+    if (t) return 'A command in the transcript ran or listed the sample.';
+    if (p) return 'The guest helper saw a process run the sample.';
+    if (R.sample_ran) return 'The sample was seen to run.';
+    return 'Neither the transcript nor the guest helper’s process list shows the sample run.';
   }
 
   function countUp(node, target) {
@@ -764,6 +774,8 @@
         { k: 'Lines per file', v: perKey(g.lines, ['processes', 'file_events', 'syscalls']) },
         { k: 'Dropped per stream', v: perKey(g.dropped, ['proc', 'file', 'ksym', 'syscalls']), cls: anyDropped ? 'red' : '' },
         { k: 'Capped streams', v: arr(g.capped).length ? arr(g.capped).map(str).join(', ') : 'None' },
+        arr(g.unavailable).length ? { k: 'Unavailable streams', v: arr(g.unavailable).map(str).join(', '), cls: 'red' } : null,
+        arr(g.degraded).length ? { k: 'Degraded mounts', v: arr(g.degraded).map(str).join(', '), mono: true, wide: true } : null,
         { k: 'Bad lines', v: fmtInt(g.bad_lines) },
         { k: 'Gaps', v: fmtInt(arr(g.gaps).length) },
         { k: 'Rejected connections', v: fmtInt(g.rejected), cls: num(g.rejected) ? 'red' : '' },

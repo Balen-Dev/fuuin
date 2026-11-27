@@ -62,7 +62,7 @@
       "accuracy": "best-effort: unsynced guest writes may be missing"
     },
     "guest.json": {
-      "bytes": 1046,
+      "bytes": 1104,
       "source": "guest-reported",
       "format": "json",
       "accuracy": null

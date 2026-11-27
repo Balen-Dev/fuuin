@@ -2,7 +2,9 @@
 //! template.
 
 use crate::report::folder::{Folder, Lines};
-use crate::report::signs::{HOUSEKEEPING, is_local_destination, last_checkpoint_index};
+use crate::report::signs::{
+    HOUSEKEEPING, is_local_destination, last_checkpoint_index, sample_ran_by,
+};
 use crate::report::verdict::ReportJson;
 use crate::ui::report::sanitize;
 use serde_json::{Map, Value, json};
@@ -184,6 +186,7 @@ pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
         "syscalls": syscalls,
         "kallsyms": f.kallsyms,
         "helper": f.helper,
+        "sample_ran_by": sample_ran_by(f),
         "cut": {
             "connections": cut_conns,
             "dns": cut_dns,
@@ -561,6 +564,69 @@ mod tests {
         assert_eq!(kept.len(), 20_000);
         assert_eq!(kept[0], 1);
         assert_eq!(data["cut"]["syscalls"], 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_ran_by_names_the_evidence() {
+        let dir = fixture("guest");
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!(["transcript", "processes"]));
+        fs::remove_file(dir.join("commands.jsonl")).unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!(["processes"]));
+        assert!(data["report"].get("sample_ran_by").is_none());
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = fixture("clean");
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!(["transcript"]));
+        fs::write(dir.join("commands.jsonl"), "{\"cmd\":\"whoami\"}\n").unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_sign_detail_is_raw_in_json_and_sanitised_on_the_page() {
+        let dir = fixture("guest-clean");
+        let hostile = "</script><!--\u{2028}\u{202E}\0x";
+        let line = json!({"n": 1, "event": "delete", "path": format!("/sample/{hostile}"),
+                          "kind": "file", "pid": 500, "sample": true});
+        fs::write(dir.join("file_events.jsonl"), format!("{line}\n")).unwrap();
+        let f = read_folder(&dir).unwrap();
+        let r = build(&f, 0);
+        let detail = |signs: &Value| {
+            signs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == "deleted_itself")
+                .unwrap()["detail"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let report: Value = serde_json::from_str(&crate::report::verdict::render_json(&r)).unwrap();
+        let raw = detail(&report["signs"]);
+        assert!(raw.contains(&format!("/sample/{hostile}")), "{raw:?}");
+
+        let data = data_object(&f, &r);
+        let page = detail(&data["report"]["signs"]);
+        assert!(page.contains('\u{FFFD}'), "{page:?}");
+        assert!(
+            !page.contains('\0') && !page.contains('\u{202E}'),
+            "{page:?}"
+        );
+        let html = render_html(&f, &r);
+        assert_eq!(
+            html.matches("</script>").count(),
+            TEMPLATE.matches("</script>").count()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

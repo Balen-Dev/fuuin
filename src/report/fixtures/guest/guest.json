@@ -39,6 +39,7 @@
   ],
   "rejected": 1,
   "tamper": [
+    "unauthenticated connection at 2026-11-21T20:30:30Z",
     "audit_tampered:enabled=0 at 2026-11-21T20:30:50Z"
   ],
   "audit_tamper_events": 1,
