@@ -64,6 +64,56 @@ pub const MAX_MEMORY_ROWS: usize = 500;
 /// At most this many rows of each guest trace (`processes.jsonl`,
 /// `file_events.jsonl`, `syscalls.jsonl`) are embedded.
 pub const MAX_TRACE_ROWS: usize = 20_000;
+/// At most this many bytes of serialised rows of each guest trace are
+/// embedded: the guest writes the rows, so a row cap alone would let a
+/// hostile sample make the page unopenable with long argument lists.
+pub const MAX_TRACE_BYTES: usize = 16 << 20;
+
+/// A guest trace cut for the page.
+struct Trace {
+    /// The kept rows (`null` for an absent file).
+    rows: Value,
+    /// How many rows were left out.
+    cut: usize,
+    /// How many of those were sample-tree rows.
+    cut_sample: usize,
+    /// Whether [`MAX_TRACE_BYTES`] did the cutting, not [`MAX_TRACE_ROWS`].
+    by_bytes: bool,
+}
+
+/// What is left of the row and byte caps while a trace is cut.
+struct Room {
+    rows: usize,
+    bytes: usize,
+    by_bytes: bool,
+}
+
+impl Room {
+    fn new() -> Self {
+        Room {
+            rows: MAX_TRACE_ROWS,
+            bytes: MAX_TRACE_BYTES,
+            by_bytes: false,
+        }
+    }
+
+    /// Takes `row` if it fits both caps; the first row that does not fit
+    /// closes the trace, so the kept rows are always a prefix.
+    fn take(&mut self, row: &Value) -> bool {
+        if self.rows == 0 {
+            return false;
+        }
+        let size = row.to_string().len();
+        if size > self.bytes {
+            self.by_bytes = true;
+            self.rows = 0;
+            return false;
+        }
+        self.rows -= 1;
+        self.bytes -= size;
+        true
+    }
+}
 
 /// A copy of `v` with its array `key` cut to the first `max` rows, and how
 /// many rows were cut. Only the kept rows are copied; `null` stays `null`.
@@ -106,32 +156,49 @@ fn cap_memory(mem: Option<&Value>) -> (Value, usize) {
     (out, cut)
 }
 
-/// The rows of a guest trace kept for the page, how many were cut, and how
-/// many of the cut were sample-tree rows (`"sample": true`). With
-/// `sample_first` the sample-tree rows are kept before the rest, then the
-/// kept rows are put back in `n` order (rows without a numeric `n` last);
-/// without it the first [`MAX_TRACE_ROWS`] rows are kept. `None` stays
-/// `null`.
-fn cap_trace(lines: Option<&Lines>, sample_first: bool) -> (Value, usize, usize) {
+/// The rows of a guest trace kept for the page, within [`MAX_TRACE_ROWS`]
+/// and [`MAX_TRACE_BYTES`]. With `sample_first` the sample-tree rows
+/// (`"sample": true`) are kept before the rest, then the kept rows are
+/// put back in `n` order (rows without a numeric `n` last); without it
+/// the first rows are kept. `None` stays `null`.
+fn cap_trace(lines: Option<&Lines>, sample_first: bool) -> Trace {
     let Some(lines) = lines else {
-        return (Value::Null, 0, 0);
+        return Trace {
+            rows: Value::Null,
+            cut: 0,
+            cut_sample: 0,
+            by_bytes: false,
+        };
     };
     let rows = &lines.rows;
-    if !sample_first {
-        let keep = rows.len().min(MAX_TRACE_ROWS);
-        return (json!(rows[..keep]), rows.len() - keep, 0);
-    }
+    let mut room = Room::new();
     let is_sample = |row: &&Value| row.get("sample") == Some(&Value::Bool(true));
-    let mut kept: Vec<&Value> = rows.iter().filter(is_sample).collect();
-    let cut_sample = kept.len().saturating_sub(MAX_TRACE_ROWS);
-    kept.truncate(MAX_TRACE_ROWS);
-    let room = MAX_TRACE_ROWS - kept.len();
-    kept.extend(rows.iter().filter(|row| !is_sample(row)).take(room));
-    kept.sort_by_key(|row| {
-        let n = row.get("n").and_then(Value::as_u64);
-        (n.is_none(), n)
-    });
-    (json!(kept), rows.len() - kept.len(), cut_sample)
+    let mut kept: Vec<&Value> = Vec::new();
+    let mut cut_sample = 0;
+    if sample_first {
+        let sample = rows.iter().filter(is_sample);
+        for row in sample {
+            if room.take(row) {
+                kept.push(row);
+            } else {
+                cut_sample += 1;
+            }
+        }
+    }
+    let rest = rows.iter().filter(|row| !sample_first || !is_sample(row));
+    kept.extend(rest.take_while(|row| room.take(row)));
+    if sample_first {
+        kept.sort_by_key(|row| {
+            let n = row.get("n").and_then(Value::as_u64);
+            (n.is_none(), n)
+        });
+    }
+    Trace {
+        rows: json!(kept),
+        cut: rows.len() - kept.len(),
+        cut_sample,
+        by_bytes: room.by_bytes,
+    }
 }
 
 /// The object the page renders from; absent files are `null`. Every
@@ -139,9 +206,10 @@ fn cap_trace(lines: Option<&Lines>, sample_first: bool) -> (Value, usize, usize)
 /// already cleaned and which keeps its newlines and tabs.
 ///
 /// Large tables are cut to their first rows (`MAX_*`), with the number cut
-/// in `cut`; the guest traces keep sample-tree rows first and count the
-/// sample-tree rows they still cut in `cut_sample`. Scoring has already
-/// read every row. What the page would otherwise decide is decided here:
+/// in `cut`; the guest traces keep sample-tree rows first, count the
+/// sample-tree rows they still cut in `cut_sample`, and say in
+/// `cut_by_bytes` when the byte budget rather than the row cap did it.
+/// Scoring has already read every row. What the page would otherwise decide is decided here:
 /// each connection's `inside` (from [`is_local_destination`]) and
 /// `memory_last`, the index of the last checkpoint that was not skipped.
 pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
@@ -164,9 +232,9 @@ pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
         }
         None => (Value::Null, 0),
     };
-    let (processes, cut_procs, sample_procs) = cap_trace(f.processes.as_ref(), true);
-    let (file_events, cut_files, sample_files) = cap_trace(f.file_events.as_ref(), true);
-    let (syscalls, cut_calls, _) = cap_trace(f.syscalls.as_ref(), false);
+    let processes = cap_trace(f.processes.as_ref(), true);
+    let file_events = cap_trace(f.file_events.as_ref(), true);
+    let syscalls = cap_trace(f.syscalls.as_ref(), false);
     let mut data = json!({
         "report": r,
         "meta": f.meta,
@@ -181,9 +249,9 @@ pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
         "files": f.files,
         "housekeeping": HOUSEKEEPING,
         "guest": f.guest,
-        "processes": processes,
-        "file_events": file_events,
-        "syscalls": syscalls,
+        "processes": processes.rows,
+        "file_events": file_events.rows,
+        "syscalls": syscalls.rows,
         "kallsyms": f.kallsyms,
         "helper": f.helper,
         "sample_ran_by": sample_ran_by(f),
@@ -193,14 +261,20 @@ pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
             "filesystem": cut_fs,
             "commands": cut_cmds,
             "memory_findings": cut_findings,
-            "processes": cut_procs,
-            "file_events": cut_files,
-            "syscalls": cut_calls,
+            "processes": processes.cut,
+            "file_events": file_events.cut,
+            "syscalls": syscalls.cut,
         },
         "cut_sample": {
-            "processes": sample_procs,
-            "file_events": sample_files,
+            "processes": processes.cut_sample,
+            "file_events": file_events.cut_sample,
         },
+        "cut_by_bytes": {
+            "processes": processes.by_bytes,
+            "file_events": file_events.by_bytes,
+            "syscalls": syscalls.by_bytes,
+        },
+        "trace_budget_mib": MAX_TRACE_BYTES >> 20,
     });
     sanitize_value(&mut data);
     if let Some(c) = &f.console {
@@ -253,6 +327,7 @@ mod tests {
             "id: 'syscalls'",
             "Guest helper",
             "Guest kernel symbols",
+            "cut_by_bytes",
         ] {
             assert!(TEMPLATE.contains(want), "{want}");
         }
@@ -481,6 +556,11 @@ mod tests {
             data["cut_sample"],
             json!({"processes": 0, "file_events": 0})
         );
+        assert_eq!(
+            data["cut_by_bytes"],
+            json!({"processes": false, "file_events": false, "syscalls": false})
+        );
+        assert_eq!(data["trace_budget_mib"], 16);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -537,9 +617,9 @@ mod tests {
             ],
             ..Lines::default()
         };
-        let (rows, cut, cut_sample) = cap_trace(Some(&lines), true);
+        let t = cap_trace(Some(&lines), true);
         assert_eq!(
-            rows,
+            t.rows,
             json!([
                 {"n": 1, "sample": true},
                 {"n": 2, "sample": false},
@@ -548,7 +628,62 @@ mod tests {
                 {"n": "x", "id": "text", "sample": false},
             ])
         );
-        assert_eq!((cut, cut_sample), (0, 0));
+        assert_eq!((t.cut, t.cut_sample, t.by_bytes), (0, 0, false));
+    }
+
+    /// A row of about `kib` KiB of serialised JSON.
+    fn fat_row(n: usize, sample: bool, kib: usize) -> Value {
+        json!({"n": n, "sample": sample, "argv": ["a".repeat(kib * 1024)]})
+    }
+
+    #[test]
+    fn byte_budget_cuts_fat_rows_before_the_row_cap() {
+        // 1,000 rows of ~40 KiB: the row cap allows them all, the 16 MiB
+        // budget allows about 409.
+        let lines = Lines {
+            rows: (1..=1_000).map(|n| fat_row(n, false, 40)).collect(),
+            ..Lines::default()
+        };
+        let t = cap_trace(Some(&lines), false);
+        let kept = t.rows.as_array().unwrap();
+        assert!(kept.len() < 1_000 && kept.len() > 300, "{}", kept.len());
+        let bytes: usize = kept.iter().map(|r| r.to_string().len()).sum();
+        assert!(bytes <= MAX_TRACE_BYTES);
+        assert!(bytes + lines.rows[kept.len()].to_string().len() > MAX_TRACE_BYTES);
+        assert_eq!(kept[0]["n"], 1);
+        assert_eq!(kept[kept.len() - 1]["n"], kept.len());
+        assert_eq!(
+            (t.cut, t.cut_sample, t.by_bytes),
+            (1_000 - kept.len(), 0, true)
+        );
+
+        // Sample-first: the budget goes to sample rows first; the rest of
+        // the sample rows count in cut_sample and no other row fits.
+        let lines = Lines {
+            rows: (1..=500)
+                .map(|n| fat_row(n, false, 40))
+                .chain((501..=1_000).map(|n| fat_row(n, true, 40)))
+                .collect(),
+            ..Lines::default()
+        };
+        let t = cap_trace(Some(&lines), true);
+        let kept = t.rows.as_array().unwrap();
+        assert!(kept.iter().all(|r| r["sample"] == true));
+        assert_eq!(kept[0]["n"], 501);
+        assert_eq!(t.cut, 1_000 - kept.len());
+        assert_eq!(t.cut_sample, 500 - kept.len());
+        assert!(t.by_bytes);
+    }
+
+    #[test]
+    fn row_cap_does_not_count_as_the_byte_budget() {
+        let lines = Lines {
+            rows: (1..=MAX_TRACE_ROWS + 1).map(|n| json!({"n": n})).collect(),
+            ..Lines::default()
+        };
+        let t = cap_trace(Some(&lines), false);
+        assert_eq!(t.rows.as_array().unwrap().len(), MAX_TRACE_ROWS);
+        assert_eq!((t.cut, t.by_bytes), (1, false));
     }
 
     #[test]

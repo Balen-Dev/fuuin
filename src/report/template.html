@@ -491,8 +491,12 @@
     var n = cutOf(k);
     if (!n) return;
     var cs = isObj(D.cut_sample) ? D.cut_sample : {}, of = fmtInt(shown) + ' of ' + fmtInt(shown + n), rest = '; the full list is in ' + file + '.';
-    var text = !sampleFirst ? 'Showing the first ' + of + rest
-      : num(cs[k]) ? 'Showing the first ' + fmtInt(shown) + ' sample-tree lines of ' + fmtInt(shown + n) + rest
+    /* the byte budget, not the row cap, did the cutting */
+    var byBytes = isObj(D.cut_by_bytes) && D.cut_by_bytes[k] === true, mib = num(D.trace_budget_mib);
+    var budget = byBytes && mib !== null ? ' (' + fmtInt(mib) + ' MiB)' : '';
+    var text = !sampleFirst ? 'Showing the first ' + of + budget + rest
+      : num(cs[k]) ? 'Showing the first ' + fmtInt(shown) + ' sample-tree lines' + budget + ' of ' + fmtInt(shown + n) + rest
+      : byBytes ? 'Showing the first ' + of + ' lines' + budget + ' (every sample-tree line is kept)' + rest
       : 'Showing ' + of + ' lines (every sample-tree line is kept)' + rest;
     body.append(el('div', 'callout', text));
   }
