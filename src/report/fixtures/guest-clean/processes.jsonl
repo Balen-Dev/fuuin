@@ -1,0 +1,3 @@
+{"t":"2026-11-21T19:00:15Z","guest_t":"2026-11-21T19:00:15Z","n":1,"event":"start","pid":500,"ppid":388,"uid":1000,"gid":1000,"exe":"/sample/report-viewer","cmd":["/sample/report-viewer"],"cwd":"/home/alice","sample":true}
+{"t":"2026-11-21T19:00:16Z","guest_t":"2026-11-21T19:00:16Z","n":2,"event":"exit","pid":500,"ppid":388,"uid":1000,"gid":1000,"exe":"/sample/report-viewer","cmd":[],"cwd":"","code":0,"signal":null,"sample":true}
+{"t":"2026-11-21T19:00:21Z","guest_t":"2026-11-21T19:00:21Z","n":3,"event":"start","pid":501,"ppid":388,"uid":1000,"gid":1000,"exe":"/bin/busybox","cmd":["ls","/sample/"],"cwd":"/home/alice","sample":false}

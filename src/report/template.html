@@ -118,7 +118,7 @@
   .panel { position:relative; margin-top:34px; border-radius:24px; background:linear-gradient(160deg, rgba(255,255,255,.06), rgba(255,255,255,.02));
     border:1px solid var(--edge); padding:28px; transform-style:preserve-3d; transition:transform .2s ease-out; box-shadow:var(--shadow); }
   .panelwrap { perspective:1400px; }
-  .tiles { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px; transform-style:preserve-3d; position:relative; }
+  .tiles { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:18px; transform-style:preserve-3d; position:relative; }
   .tile h4 { margin:0; font-size:14px; color:var(--muted); font-weight:600; }
   .tile .big { font-size:46px; font-weight:700; letter-spacing:-.03em; margin:6px 0 2px; transform:translateZ(40px); font-variant-numeric:tabular-nums; }
   .tile .big.off { color:var(--faint); }
@@ -176,6 +176,29 @@
   .tag.mod { background:rgba(255,181,71,.13); color:var(--amber); }
   .tag.del { background:rgba(255,90,95,.13); color:var(--red); }
   .tag.ev { background:rgba(91,156,255,.12); color:var(--blue); }
+
+  /* guest traces: the process tree, chips you can press, the failed-only toggle */
+  .ptree, .ptree ul { list-style:none; margin:0; padding:0; }
+  .ptree { background:var(--bg2); border:1px solid var(--edge); border-radius:14px; padding:10px 16px; }
+  .ptree ul { margin-left:6px; padding-left:18px; border-left:1px solid var(--edge); }
+  .ptree li { padding:7px 0 0; min-width:0; }
+  .ptree > li { padding-bottom:7px; }
+  .ptree .exe { font-family:var(--mono); font-size:13px; color:var(--ink); word-break:break-all; }
+  .ptree .cmd { font-family:var(--mono); font-size:12px; color:var(--muted); word-break:break-all; }
+  .ptree .meta { display:flex; flex-wrap:wrap; gap:2px 12px; font-size:12px; color:var(--faint); margin-top:2px; font-variant-numeric:tabular-nums; }
+  .ptree .suid { font:12px var(--mono); color:var(--muted); margin:3px 0 0 14px; }
+  .ptree .suid.red { color:var(--red); }
+  .chips button { font:12px var(--mono); padding:3px 9px; border-radius:8px; background:var(--glass); border:1px solid var(--edge); color:var(--muted); cursor:pointer; }
+  .chips button:hover { color:var(--ink); border-color:var(--edge2); }
+  .chips button b { font-weight:400; color:var(--faint); margin-left:6px; font-variant-numeric:tabular-nums; }
+  .chips .more { background:none; border-color:transparent; }
+  .toggle { display:inline-flex; align-items:center; gap:8px; background:var(--glass); border:1px solid var(--edge); border-radius:10px; padding:6px 12px; font-size:13px; color:var(--muted); cursor:pointer; }
+  .toggle::before { content:""; width:12px; height:12px; border-radius:4px; border:1.5px solid var(--edge2); }
+  .toggle[aria-pressed="true"] { color:var(--ink); }
+  .toggle[aria-pressed="true"]::before { background:var(--red); border-color:var(--red); }
+  .callout.bad { border-color:rgba(255,90,95,.35); background:rgba(255,90,95,.07); color:var(--ink); margin-top:12px; }
+  .amber { color:var(--amber); }
+  .grey { color:var(--grey); }
 
   /* memory map */
   .mapwrap { perspective:1000px; margin-top:6px; }
@@ -462,6 +485,92 @@
     if (n) body.append(el('div', 'callout', 'Showing the first ' + fmtInt(shown) + ' of ' + fmtInt(shown + n) + '; the full list is in ' + file + '.'));
   }
 
+  /* ---------- the guest helper's traces: shared pieces ---------- */
+  /* processes.jsonl and file_events.jsonl keep every sample-tree line first; syscalls.jsonl keeps its head */
+  function guestCutNote(body, shown, k, file, sampleFirst) {
+    var n = cutOf(k);
+    if (!n) return;
+    var cs = isObj(D.cut_sample) ? D.cut_sample : {}, of = fmtInt(shown) + ' of ' + fmtInt(shown + n), rest = '; the full list is in ' + file + '.';
+    /* the byte budget, not the row cap, did the cutting */
+    var byBytes = isObj(D.cut_by_bytes) && D.cut_by_bytes[k] === true, mib = num(D.trace_budget_mib);
+    var budget = byBytes && mib !== null ? ' (' + fmtInt(mib) + ' MiB)' : '';
+    var text = !sampleFirst ? 'Showing the first ' + of + budget + rest
+      : num(cs[k]) ? 'Showing the first ' + fmtInt(shown) + ' sample-tree lines' + budget + ' of ' + fmtInt(shown + n) + rest
+      : byBytes ? 'Showing the first ' + of + ' lines' + budget + ' (every sample-tree line is kept)' + rest
+      : 'Showing ' + of + ' lines (every sample-tree line is kept)' + rest;
+    body.append(el('div', 'callout', text));
+  }
+  function guestCoverageNote(body, file) {
+    var c = coverage(file);
+    if (c && c.note) body.append(el('div', 'callout info', sentence(c.note) + '.'));
+  }
+  /* a segment filter: keys[i] shown as labels[i]; onPick(key) on a press */
+  function segment(name, keys, labels, def, onPick) {
+    var seg = el('div', 'seg'), btns = [];
+    seg.setAttribute('role', 'group');
+    seg.setAttribute('aria-label', name);
+    keys.forEach(function (k, i) {
+      var b = el('button', k === def ? 'on' : '', labels[i]);
+      b.setAttribute('type', 'button');
+      b.setAttribute('aria-pressed', k === def ? 'true' : 'false');
+      b.addEventListener('click', function () {
+        btns.forEach(function (o, j) { o.classList.toggle('on', j === i); o.setAttribute('aria-pressed', j === i ? 'true' : 'false'); });
+        onPick(k);
+      });
+      btns.push(b);
+      seg.append(b);
+    });
+    return seg;
+  }
+  function searchBox(placeholder, label) {
+    var s = el('input', 'search');
+    s.setAttribute('type', 'search');
+    s.setAttribute('placeholder', placeholder);
+    s.setAttribute('aria-label', label);
+    return s;
+  }
+  function cutTag(node, row) {
+    if (row.truncated) { node.append(document.createTextNode(' ')); node.append(el('span', 'tag', 'cut')); }
+    return node;
+  }
+  function sampleTag(row) { return row.sample === true ? el('span', 'tag hot', 'sample') : ''; }
+  var FILE_TAG = { create: 'tag add', 'delete': 'tag del', rename: 'tag ev' };
+  function fileTag(ev) { return Object.prototype.hasOwnProperty.call(FILE_TAG, ev) ? FILE_TAG[ev] : 'tag mod'; }
+
+  var PROCS = Array.isArray(D.processes) ? D.processes.filter(isObj) : [];
+  /* how each pid ended: its last exit line; maps keyed by guest strings have no prototype */
+  var LAST_EXIT = Object.create(null), LAST_START = Object.create(null);
+  PROCS.forEach(function (p) {
+    if (p.event === 'exit') LAST_EXIT[str(p.pid)] = p;
+    if (p.event === 'start') LAST_START[str(p.pid)] = p;
+  });
+  function endOf(pid) {
+    var x = LAST_EXIT[str(pid)];
+    if (!x) return 'still running at the end';
+    if (num(x.signal) !== null) return 'killed by signal ' + x.signal;
+    if (num(x.code) !== null) return 'exit ' + x.code;
+    return 'exited';
+  }
+  /* the end of one start line: a later start of the same pid replaced it */
+  function endOfStart(p) { return LAST_START[str(p.pid)] === p ? endOf(p.pid) : 'replaced by exec'; }
+  function sampleStarts() { return PROCS.filter(function (p) { return p.event === 'start' && p.sample === true; }); }
+  function sampleTreeCount() {
+    var seen = Object.create(null);
+    sampleStarts().forEach(function (p) { seen[str(p.pid)] = true; });
+    return Object.keys(seen).length;
+  }
+  function traceTotal(k) { return Array.isArray(D[k]) ? D[k].length + cutOf(k) : 0; }
+
+  /* the helper's state as Rust decided it: {text, cls} */
+  function helperState(clock) {
+    var h = isObj(D.helper) ? D.helper : {}, at = clock ? fmtClock(h.at) : fmtTime(h.at);
+    if (h.state === 'connected') return { text: 'Connected', cls: '' };
+    if (h.state === 'died') return { text: (clock ? 'Helper died at ' : 'Died at ') + at, cls: 'red' };
+    if (h.state === 'silent') return { text: (clock ? 'Helper went silent at ' : 'Went silent at ') + at, cls: 'amber' };
+    if (h.state === 'absent') return { text: (clock ? 'Helper never connected: ' : 'Never connected: ') + str(h.reason), cls: '' };
+    return { text: 'No guest.json', cls: '' };
+  }
+
   /* ---------- hero ---------- */
   function renderHero() {
     var c = document.getElementById('heroc');
@@ -480,7 +589,7 @@
       c.append(el('p', 'sum', sum.replace(/\.?$/, '.')));
       var p = el('div', 'pill inc', R.sample_ran
         ? 'No sign fired, but some evidence was too large to read, so the checks that needed it did not run.'
-        : 'No sign fired. The check reads the command transcript for /sample or the sample’s name.');
+        : 'No sign fired. Neither the command transcript (/sample or the sample’s name) nor the guest helper’s process list showed the sample run.');
       c.append(p);
     } else {
       c.append(el('p', 'sum', sum.replace(/\.?$/, '.')));
@@ -488,9 +597,19 @@
       add(pill, b, el('span', '', 'score, the sum of the fired signs' + (num(V.score) === 100 ? ', capped at 100' : '')));
       c.append(pill);
       countUp(b, num(V.score) || 0);
-      if (R.sample_ran) c.append(el('div', 'ran', 'A command in the transcript ran or listed the sample.'));
-      else c.append(el('div', 'ran', 'No command in the transcript mentions the sample.'));
+      c.append(el('div', 'ran', ranLine()));
     }
+  }
+
+  /* which evidence showed the sample run, as Rust decided it */
+  function ranLine() {
+    var by = arr(D.sample_ran_by).map(str);
+    var t = by.indexOf('transcript') >= 0, p = by.indexOf('processes') >= 0;
+    if (t && p) return 'A command in the transcript ran or listed the sample, and the guest helper saw a process run it.';
+    if (t) return 'A command in the transcript ran or listed the sample.';
+    if (p) return 'The guest helper saw a process run the sample.';
+    if (R.sample_ran) return 'The sample was seen to run.';
+    return 'Neither the transcript nor the guest helper’s process list shows the sample run.';
   }
 
   function countUp(node, target) {
@@ -585,6 +704,10 @@
       tiles.append(tile('Disk', fmtInt(total), (total === 1 ? 'change' : 'changes') + ', ' + hk + ' ignored as guest housekeeping' +
         (cutOf('filesystem') ? ' in the first ' + fmtInt(ch.length) : '')));
     } else tiles.append(tile('Disk', '—', capFirst(coverageNote('filesystem.json')), true));
+    var hs = isObj(D.helper) ? str(D.helper.state) : 'unknown';
+    if (hs === 'died' || hs === 'absent' || hs === 'unknown' || hs === '') tiles.append(tile('Guest', '—', helperState(true).text, true));
+    else if (!Array.isArray(D.processes)) tiles.append(tile('Guest', '—', capFirst(coverageNote('processes.jsonl')), true));
+    else tiles.append(tile('Guest', fmtInt(sampleTreeCount()), plural(traceTotal('file_events'), 'file event') + ', ' + plural(traceTotal('syscalls'), 'syscall')));
 
     var wrap = el('div', 'panelwrap'), panel = el('div', 'panel');
     add(panel, el('div', 'glow'), tiles);
@@ -630,6 +753,42 @@
       { k: 'Disk', v: num(SETTINGS.disk_gib) !== null ? SETTINGS.disk_gib + ' GiB' : '' },
       { k: 'Memory check', v: mc === 'off' ? 'Off' : mc === 'end' ? 'At the end' : mc.indexOf('every=') === 0 ? 'Every ' + mc.slice(6) : mc }
     ]));
+    body.append(el('h3', 'sub', 'Guest helper'));
+    var g = isObj(D.guest) ? D.guest : null, hst = helperState(false);
+    var state = { k: 'State', v: hst.text, cls: hst.cls, wide: true };
+    if (!g) body.append(kv([state]));
+    else {
+      var hp = isObj(g.helper) ? g.helper : {};
+      /* the known keys in their own order, then any others */
+      var perKey = function (o, order) {
+        if (!isObj(o)) return '';
+        var ks = order.filter(function (k) { return k in o; }).concat(Object.keys(o).filter(function (k) { return order.indexOf(k) < 0; }));
+        return ks.map(function (k) { return words(k).toLowerCase() + ' ' + fmtInt(o[k]); }).join(', ');
+      };
+      var dropped = isObj(g.dropped) ? g.dropped : {};
+      var anyDropped = Object.keys(dropped).some(function (k) { return num(dropped[k]); });
+      var sd = isObj(g.shutdown) ? g.shutdown : null;
+      body.append(kv([
+        state,
+        { k: 'Helper', v: hp.version ? str(hp.version) + (hp.protocol !== null && hp.protocol !== undefined ? ', protocol ' + str(hp.protocol) : '') : '', mono: true },
+        { k: 'Connected', v: g.connected ? fmtTime(g.connected) : '' },
+        { k: 'Disconnected', v: g.disconnected ? fmtTime(g.disconnected) : '' },
+        { k: 'Last heartbeat', v: g.last_heartbeat ? fmtTime(g.last_heartbeat) + (num(g.silent_s) !== null ? ', silent ' + g.silent_s + ' s at the end' : '') : '' },
+        { k: 'Reconnects', v: num(g.reconnects) !== null ? fmtInt(g.reconnects) + (num(g.reconnects_after_checkpoint) ? ', ' + fmtInt(g.reconnects_after_checkpoint) + ' after a checkpoint' : '') : '' },
+        { k: 'Lines per file', v: perKey(g.lines, ['processes', 'file_events', 'syscalls']) },
+        { k: 'Dropped per stream', v: perKey(g.dropped, ['proc', 'file', 'ksym', 'syscalls']), cls: anyDropped ? 'red' : '' },
+        { k: 'Capped streams', v: arr(g.capped).length ? arr(g.capped).map(str).join(', ') : 'None' },
+        arr(g.unavailable).length ? { k: 'Unavailable streams', v: arr(g.unavailable).map(str).join(', '), cls: 'red' } : null,
+        arr(g.degraded).length ? { k: 'Degraded mounts', v: arr(g.degraded).map(str).join(', '), mono: true, wide: true } : null,
+        { k: 'Bad lines', v: fmtInt(g.bad_lines) },
+        { k: 'Gaps', v: fmtInt(arr(g.gaps).length) },
+        { k: 'Rejected connections', v: fmtInt(g.rejected), cls: num(g.rejected) ? 'red' : '' },
+        { k: 'Shutdown request', v: sd ? fmtTime(sd.requested) : 'None' },
+        { k: 'Shutdown checkpoint', v: sd ? capFirst(sd.checkpoint) : '' },
+        { k: 'Sync at detach', v: capFirst(g.sync_at_detach) }
+      ]));
+      arr(g.tamper).forEach(function (t) { body.append(el('div', 'callout bad', 'Tamper: ' + str(t))); });
+    }
     var notes = arr(META.notes);
     body.append(el('h3', 'sub', 'Notes'));
     if (notes.length) notes.forEach(function (n) { body.append(el('div', 'callout', capFirst(n))); });
@@ -679,7 +838,7 @@
   /* ---------- 4. Memory ---------- */
   function renderMemory(body) {
     var mem = D.memory;
-    if (!isObj(mem)) { missing(body, 'memory.json'); return 'did not run'; }
+    if (!isObj(mem)) { missing(body, 'memory.json'); guestKernelSymbols(body); return 'did not run'; }
     var fc = str(mem.final_check);
     if (mem.tracking_gap) body.append(el('div', 'callout', 'Tracking gap: an earlier snapshot was lost, so pages written before it were not compared.'));
     body.append(kv([
@@ -688,6 +847,7 @@
       { k: 'Tracking gap', v: mem.tracking_gap ? 'Yes' : 'No', cls: mem.tracking_gap ? 'red' : '' },
       { k: 'Symbol map', v: mem.symbols, mono: true, wide: true }
     ]));
+    guestKernelSymbols(body);
     var cps = arr(mem.checkpoints).filter(isObj);
     body.append(add(el('h3', 'sub', 'Checkpoints'), el('span', '', String(cps.length))));
     if (cps.length) {
@@ -735,6 +895,29 @@
     }
     if (baseline) return 'baseline only, nothing compared';
     return fnd.length ? plural(fnd.length, 'finding') : plural(cps.length, 'checkpoint');
+  }
+
+  /* the report's own check of the guest's kallsyms against the embedded map */
+  var KSYM_CLS = { mismatch: 'red', match: 'ok' };
+  function guestKernelSymbols(body) {
+    body.append(add(el('h3', 'sub', 'Guest kernel symbols'), el('span', '', 'the guest’s /proc/kallsyms against the embedded map')));
+    var k = D.kallsyms;
+    if (!isObj(k)) { missing(body, 'kallsyms.txt', true); return; }
+    var st = str(k.status);
+    body.append(kv([
+      { k: 'Status', v: words(st), cls: KSYM_CLS[st] || 'grey' },
+      { k: 'Symbols received', v: fmtInt(k.symbols) },
+      { k: 'Mismatched', v: fmtInt(k.mismatched), cls: num(k.mismatched) ? 'red' : '' },
+      { k: 'Moved', v: fmtInt(k.moved) },
+      { k: 'Completeness', v: words(k.completeness) }
+    ]));
+    var ex = arr(k.examples).filter(isObj);
+    if (!ex.length) return;
+    body.append(add(el('h3', 'sub', 'Mismatched symbols'), el('span', '', ex.length < (num(k.mismatched) || 0) ? 'the first ' + ex.length + ' of ' + fmtInt(k.mismatched) : String(ex.length))));
+    body.append(table([{ label: 'Symbol', cls: 'mono' }, { label: 'Embedded address', cls: 'mono nowrap' }, { label: 'Guest address', cls: 'mono nowrap' }],
+      ex.map(function (x) {
+        return [x.name, x.embedded, x.guest ? x.guest : el('span', 'red', 'missing')];
+      })));
   }
 
   /* redraws a section needs when its fold opens, by section id */
@@ -926,7 +1109,209 @@
     return plural(total, 'change');
   }
 
-  /* ---------- 7. Commands ---------- */
+  /* ---------- 7. Processes ---------- */
+  function renderProcesses(body) {
+    if (!Array.isArray(D.processes)) { missing(body, 'processes.jsonl'); return 'not read'; }
+    guestCoverageNote(body, 'processes.jsonl');
+    guestCutNote(body, D.processes.length, 'processes', 'processes.jsonl', true);
+    var head = fmtInt(sampleTreeCount()) + ' in the sample tree';
+
+    /* the sample tree: one node per start line, so an exec is a second node for the same pid */
+    var starts = sampleStarts(), byPid = Object.create(null);
+    var nodes = starts.map(function (p) {
+      var nd = { p: p, kids: [], setuid: [] }, k = str(p.pid);
+      (byPid[k] = byPid[k] || []).push(nd);
+      return nd;
+    });
+    /* the last start of `pid` before line n, or null: a parent always comes before its child, so no cycle */
+    function startBefore(pid, n) {
+      var at = null;
+      if (num(n) === null) return null;
+      (byPid[str(pid)] || []).forEach(function (nd) { if (num(nd.p.n) !== null && nd.p.n < n) at = nd; });
+      return at;
+    }
+    var roots = [];
+    nodes.forEach(function (nd) {
+      var parent = str(nd.p.ppid) === str(nd.p.pid) ? null : startBefore(nd.p.ppid, nd.p.n);
+      (parent ? parent.kids : roots).push(nd);
+    });
+    PROCS.forEach(function (p) {
+      var list = p.event === 'setuid' ? byPid[str(p.pid)] : null;
+      if (list) (startBefore(p.pid, p.n) || list[0]).setuid.push(p);
+    });
+
+    function drawNode(nd, rootUid) {
+      var p = nd.p, li = el('li');
+      li.append(el('div', 'exe', p.exe));
+      var cmd = arr(p.cmd).map(str).join(' ');
+      if (cmd || p.truncated) li.append(cutTag(el('div', 'cmd', cmd), p));
+      var meta = el('div', 'meta');
+      add(meta, el('span', '', 'pid ' + str(p.pid)),
+        el('span', p.uid === 0 && rootUid !== 0 ? 'red' : '', 'uid ' + str(p.uid)),
+        el('span', '', fmtClock(p.t)),
+        el('span', '', endOfStart(p)));
+      li.append(meta);
+      nd.setuid.forEach(function (s) {
+        li.append(el('div', 'suid' + (s.uid === 0 ? ' red' : ''), 'uid ' + str(s.from_uid) + ' → ' + str(s.uid) + ' at ' + fmtClock(s.t)));
+      });
+      return li;
+    }
+    body.append(add(el('h3', 'sub', 'Sample tree'), el('span', '', 'what the sample started, nested under its parent')));
+    if (roots.length) {
+      /* drawn with a stack, not recursion, so a long fork chain cannot overflow; past MAX_DEPTH levels it goes flat */
+      var MAX_DEPTH = 32, flat = false, tree = el('ul', 'ptree');
+      var stack = roots.slice().reverse().map(function (r) { return { nd: r, into: tree, depth: 0, rootUid: r.p.uid }; });
+      while (stack.length) {
+        var it = stack.pop(), li = drawNode(it.nd, it.rootUid), into = it.into, depth = it.depth;
+        into.append(li);
+        if (!it.nd.kids.length) continue;
+        if (depth < MAX_DEPTH) { into = el('ul'); li.append(into); depth++; } else flat = true;
+        for (var i = it.nd.kids.length - 1; i >= 0; i--) stack.push({ nd: it.nd.kids[i], into: into, depth: depth, rootUid: it.rootUid });
+      }
+      if (flat) body.append(el('div', 'callout info', 'The tree is more than ' + MAX_DEPTH + ' levels deep; deeper processes are listed flat, in order, under level ' + MAX_DEPTH + '.'));
+      body.append(tree);
+    } else body.append(emptyState('The helper saw no process run the sample', 'no start line in processes.jsonl is from the sample tree', true));
+
+    var all = PROCS.filter(function (p) { return p.event === 'start'; });
+    body.append(add(el('h3', 'sub', 'All processes'), el('span', '', fmtInt(all.length))));
+    if (!all.length) { body.append(emptyState('No processes', 'processes.jsonl has no start line', true)); return head; }
+    var only = 'sample', filters = el('div', 'filters'), search = searchBox('Filter by program, command line or directory', 'Filter processes'), shown = el('span', 'shown');
+    add(filters, segment('Which processes', ['sample', 'all'], ['Sample tree', 'All'], only, function (k) { only = k; apply(); }), search, shown);
+    body.append(filters);
+    var hay = [];
+    var tbl = table([
+      { label: 'Time', cls: 'nowrap' }, { label: 'Pid', cls: 'num' }, { label: 'Ppid', cls: 'num' }, { label: 'Uid', cls: 'num' },
+      { label: 'Program', cls: 'path' }, { label: 'Command line', cls: 'mono' }, { label: 'Directory', cls: 'path' }, { label: 'End', cls: 'nowrap' }, { label: 'Sample' }
+    ], all.map(function (p) {
+      var cmd = arr(p.cmd).map(str).join(' ');
+      hay.push([p.exe, cmd, p.cwd].map(str).join(' ').toLowerCase());
+      return [fmtClock(p.t), str(p.pid), str(p.ppid), el('span', p.uid === 0 && p.sample === true ? 'red' : '', str(p.uid)), p.exe, cutTag(el('span', '', cmd), p), p.cwd, endOfStart(p), sampleTag(p)];
+    }));
+    body.append(tbl);
+    function apply() {
+      var q = search.value.trim().toLowerCase(), n = 0;
+      tbl.rows.forEach(function (tr, i) {
+        var ok = (only === 'all' || all[i].sample === true) && (!q || hay[i].indexOf(q) >= 0);
+        tr.hidden = !ok;
+        if (ok) n++;
+      });
+      shown.textContent = n + ' of ' + all.length + ' shown';
+    }
+    search.addEventListener('input', apply);
+    apply();
+    return head;
+  }
+
+  /* ---------- 8. File timeline ---------- */
+  function renderFileEvents(body) {
+    if (!Array.isArray(D.file_events)) { missing(body, 'file_events.jsonl'); return 'not read'; }
+    guestCoverageNote(body, 'file_events.jsonl');
+    guestCutNote(body, D.file_events.length, 'file_events', 'file_events.jsonl', true);
+    var evs = D.file_events.filter(isObj), head = plural(traceTotal('file_events'), 'event');
+    if (!evs.length) { body.append(emptyState('No file events', 'the helper reported no file changes', true)); return head; }
+    var only = 'sample', kind = 'all', filters = el('div', 'filters'), search = searchBox('Filter by path', 'Filter file events'), shown = el('span', 'shown');
+    var KINDS = ['all', 'create', 'modify', 'close_write', 'delete', 'rename', 'attrib'];
+    add(filters,
+      segment('Which processes', ['sample', 'all'], ['Sample', 'All'], only, function (k) { only = k; apply(); }),
+      segment('Event kind', KINDS, KINDS.map(function (k) { return k === 'all' ? 'All' : k; }), kind, function (k) { kind = k; apply(); }),
+      search, shown);
+    body.append(filters);
+    var hay = [];
+    var tbl = table([
+      { label: 'Time', cls: 'nowrap' }, { label: 'Event' }, { label: 'Path', cls: 'path' }, { label: 'Kind' }, { label: 'Pid', cls: 'num' }, { label: 'Sample' }
+    ], evs.map(function (e) {
+      var ev = str(e.event), path = ev === 'rename' && e.old_path !== undefined ? str(e.old_path) + ' → ' + str(e.path) : str(e.path);
+      hay.push([e.path, e.old_path].map(str).join(' ').toLowerCase());
+      return [fmtClock(e.t), el('span', fileTag(ev), ev), cutTag(el('span', '', path), e), words(e.kind), str(e.pid), sampleTag(e)];
+    }));
+    body.append(tbl);
+    function apply() {
+      var q = search.value.trim().toLowerCase(), n = 0;
+      tbl.rows.forEach(function (tr, i) {
+        var e = evs[i];
+        var ok = (only === 'all' || e.sample === true) && (kind === 'all' || e.event === kind) && (!q || hay[i].indexOf(q) >= 0);
+        tr.hidden = !ok;
+        if (ok) n++;
+      });
+      shown.textContent = n + ' of ' + evs.length + ' shown';
+    }
+    search.addEventListener('input', apply);
+    apply();
+    return head;
+  }
+
+  /* ---------- 9. Syscalls ---------- */
+  function syscallDetail(c) {
+    var sa = c.sockaddr;
+    if ((c.syscall === 'execve' || c.syscall === 'execveat') && Array.isArray(c.argv)) return c.argv.map(str).join(' ');
+    if (isObj(sa)) return sa.family === 'unix' ? 'unix ' + str(sa.path) : str(sa.family) + ' ' + str(sa.addr) + ':' + str(sa.port);
+    return arr(c.paths).slice(0, 3).map(str).join(', ');
+  }
+  function renderSyscalls(body) {
+    if (!Array.isArray(D.syscalls)) { missing(body, 'syscalls.jsonl'); return 'not read'; }
+    var acc = isObj(META.files) && isObj(META.files['syscalls.jsonl']) ? META.files['syscalls.jsonl'].accuracy : null;
+    if (acc) body.append(el('div', 'callout info', 'Accuracy: ' + acc + '.'));
+    guestCoverageNote(body, 'syscalls.jsonl');
+    guestCutNote(body, D.syscalls.length, 'syscalls', 'syscalls.jsonl', false);
+    var calls = D.syscalls.filter(isObj), head = plural(traceTotal('syscalls'), 'call');
+    if (!calls.length) { body.append(emptyState('No syscalls', 'the helper reported no call from the sample tree', true)); return head; }
+
+    var filters = el('div', 'filters'), search = searchBox('Filter by syscall, program, path, argv or address', 'Filter syscalls'), shown = el('span', 'shown');
+    var failed = el('button', 'toggle', 'Failed only'), failedOnly = false;
+    failed.setAttribute('type', 'button');
+    failed.setAttribute('aria-pressed', 'false');
+    failed.addEventListener('click', function () {
+      failedOnly = !failedOnly;
+      failed.setAttribute('aria-pressed', failedOnly ? 'true' : 'false');
+      apply();
+    });
+
+    /* the names by count, most first; a press filters to exactly that name until the filter is edited */
+    var counts = Object.create(null), exact = '';
+    calls.forEach(function (c) { var k = str(c.syscall); counts[k] = (counts[k] || 0) + 1; });
+    var names = Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a] || (a < b ? -1 : a > b ? 1 : 0); });
+    body.append(add(el('h3', 'sub', 'By name'), el('span', '', 'press one to filter the table')));
+    var chips = el('div', 'chips');
+    names.slice(0, 12).forEach(function (k) {
+      var b = el('button', '', k);
+      b.setAttribute('type', 'button');
+      b.append(el('b', '', fmtInt(counts[k])));
+      b.addEventListener('click', function () { search.value = k; exact = k; apply(); });
+      chips.append(b);
+    });
+    if (names.length > 12) chips.append(el('span', 'more', '… and ' + fmtInt(names.length - 12) + ' more'));
+    body.append(chips);
+
+    body.append(el('h3', 'sub', 'Calls'));
+    add(filters, search, failed, shown);
+    body.append(filters);
+    var hay = [];
+    var tbl = table([
+      { label: 'Time', cls: 'nowrap' }, { label: 'Pid', cls: 'num' }, { label: 'Comm', cls: 'mono' }, { label: 'Syscall', cls: 'mono nowrap' },
+      { label: 'Result', cls: 'nowrap' }, { label: 'Detail', cls: 'path' }, { label: 'Directory', cls: 'path' }
+    ], calls.map(function (c) {
+      var detail = syscallDetail(c), ret = num(c.ret);
+      var res = c.success === true ? el('span', '', 'ok') : el('span', 'red', ret !== null && ret < 0 ? 'errno ' + (-ret) : str(c.ret));
+      hay.push([c.syscall, c.comm, c.exe, arr(c.paths).map(str).join(' '), arr(c.argv).map(str).join(' '), isObj(c.sockaddr) ? syscallDetail({ sockaddr: c.sockaddr }) : ''].map(str).join(' ').toLowerCase());
+      return [fmtClock(c.t), str(c.pid), c.comm, c.syscall, res, cutTag(el('span', '', detail), c), c.cwd];
+    }));
+    body.append(tbl);
+    function apply() {
+      var q = search.value.trim().toLowerCase(), n = 0;
+      tbl.rows.forEach(function (tr, i) {
+        var byName = exact && search.value === exact;
+        var ok = (!failedOnly || calls[i].success !== true) && (byName ? str(calls[i].syscall) === exact : !q || hay[i].indexOf(q) >= 0);
+        tr.hidden = !ok;
+        if (ok) n++;
+      });
+      shown.textContent = n + ' of ' + calls.length + ' shown';
+    }
+    search.addEventListener('input', apply);
+    apply();
+    return head;
+  }
+
+  /* ---------- 10. Commands ---------- */
   function renderCommands(body) {
     var cmds = D.commands;
     var c = coverage('commands.jsonl');
@@ -950,7 +1335,7 @@
     return plural(n, 'command') + (ev ? ', ' + plural(ev, 'event') : '');
   }
 
-  /* ---------- 8. Console ---------- */
+  /* ---------- 11. Console ---------- */
   function renderConsole(body) {
     var con = D.console;
     if (!isObj(con)) { missing(body, 'console.log'); return 'none'; }
@@ -1004,7 +1389,7 @@
     return plural(lines, 'line');
   }
 
-  /* ---------- 9. Files ---------- */
+  /* ---------- 12. Files ---------- */
   function renderFiles(body) {
     var files = arr(D.files).filter(isObj);
     if (!files.length) body.append(emptyState('No files listed', 'the folder listing is empty', true));
@@ -1035,6 +1420,9 @@
     { id: 'memory', title: 'Memory', render: renderMemory },
     { id: 'network', title: 'Network', render: renderNetwork },
     { id: 'disk', title: 'Disk', render: renderDisk },
+    { id: 'processes', title: 'Processes', render: renderProcesses },
+    { id: 'file_events', title: 'File timeline', render: renderFileEvents },
+    { id: 'syscalls', title: 'Syscalls', render: renderSyscalls },
     { id: 'commands', title: 'Commands', render: renderCommands },
     { id: 'console', title: 'Console', render: renderConsole },
     { id: 'files', title: 'Files', render: renderFiles }

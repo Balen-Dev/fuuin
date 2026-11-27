@@ -1,0 +1,98 @@
+{
+  "fuuin_version": "0.1.0",
+  "session_id": "7c1e9a24",
+  "name": "fuuin_evil.bin_2026-11-21_20-30-00",
+  "sample": {
+    "name": "evil.bin",
+    "sha256": "abababababababababababababababababababababababababababababababab",
+    "size": 18440
+  },
+  "started": "2026-11-21T20:30:00Z",
+  "ended": "2026-11-21T20:31:06Z",
+  "settings": {
+    "net": "off",
+    "user": "peter",
+    "hostname": "web-02",
+    "lived_in": true,
+    "cpus": 2,
+    "mem_mib": 1024,
+    "disk_gib": 4,
+    "memory_check": "end"
+  },
+  "end": {
+    "reason": "detached",
+    "unexpected": false,
+    "detail": ""
+  },
+  "files": {
+    "commands.jsonl": {
+      "bytes": 162,
+      "source": "host-observed",
+      "format": "jsonl",
+      "accuracy": null
+    },
+    "connections.json": {
+      "bytes": 835,
+      "source": "host-observed",
+      "format": "json",
+      "accuracy": null
+    },
+    "console.log": {
+      "bytes": 256,
+      "source": "host-observed",
+      "format": "text",
+      "accuracy": null
+    },
+    "dns.json": {
+      "bytes": 523,
+      "source": "host-observed",
+      "format": "json",
+      "accuracy": null
+    },
+    "file_events.jsonl": {
+      "bytes": 1274,
+      "source": "guest-reported",
+      "format": "jsonl",
+      "accuracy": null
+    },
+    "filesystem.json": {
+      "bytes": 3000,
+      "source": "host-observed",
+      "format": "json",
+      "accuracy": "best-effort: unsynced guest writes may be missing"
+    },
+    "guest.json": {
+      "bytes": 1104,
+      "source": "guest-reported",
+      "format": "json",
+      "accuracy": null
+    },
+    "kallsyms.txt": {
+      "bytes": 110,
+      "source": "guest-reported",
+      "format": "text",
+      "accuracy": null
+    },
+    "memory.json": {
+      "bytes": 1568,
+      "source": "host-observed",
+      "format": "json",
+      "accuracy": null
+    },
+    "processes.jsonl": {
+      "bytes": 3103,
+      "source": "guest-reported",
+      "format": "jsonl",
+      "accuracy": null
+    },
+    "syscalls.jsonl": {
+      "bytes": 3485,
+      "source": "guest-reported",
+      "format": "jsonl",
+      "accuracy": "sample process tree only; see guest.json for caps and gaps"
+    }
+  },
+  "notes": [
+    "a memory snapshot was lost after the guest was paused"
+  ]
+}

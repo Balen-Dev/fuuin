@@ -1,8 +1,10 @@
 //! The report page: the evidence embedded as one JSON object in a fixed
 //! template.
 
-use crate::report::folder::Folder;
-use crate::report::signs::{HOUSEKEEPING, is_local_destination, last_checkpoint_index};
+use crate::report::folder::{Folder, Lines};
+use crate::report::signs::{
+    HOUSEKEEPING, is_local_destination, last_checkpoint_index, sample_ran_by,
+};
 use crate::report::verdict::ReportJson;
 use crate::ui::report::sanitize;
 use serde_json::{Map, Value, json};
@@ -59,6 +61,60 @@ pub const MAX_COMMANDS: usize = 20_000;
 /// embedded.
 pub const MAX_MEMORY_ROWS: usize = 500;
 
+/// At most this many rows of each guest trace (`processes.jsonl`,
+/// `file_events.jsonl`, `syscalls.jsonl`) are embedded.
+pub const MAX_TRACE_ROWS: usize = 20_000;
+/// At most this many bytes of serialised rows of each guest trace are
+/// embedded: the guest writes the rows, so a row cap alone would let a
+/// hostile sample make the page unopenable with long argument lists.
+pub const MAX_TRACE_BYTES: usize = 16 << 20;
+
+/// A guest trace cut for the page.
+struct Trace {
+    /// The kept rows (`null` for an absent file).
+    rows: Value,
+    /// How many rows were left out.
+    cut: usize,
+    /// How many of those were sample-tree rows.
+    cut_sample: usize,
+    /// Whether [`MAX_TRACE_BYTES`] did the cutting, not [`MAX_TRACE_ROWS`].
+    by_bytes: bool,
+}
+
+/// What is left of the row and byte caps while a trace is cut.
+struct Room {
+    rows: usize,
+    bytes: usize,
+    by_bytes: bool,
+}
+
+impl Room {
+    fn new() -> Self {
+        Room {
+            rows: MAX_TRACE_ROWS,
+            bytes: MAX_TRACE_BYTES,
+            by_bytes: false,
+        }
+    }
+
+    /// Takes `row` if it fits both caps; the first row that does not fit
+    /// closes the trace, so the kept rows are always a prefix.
+    fn take(&mut self, row: &Value) -> bool {
+        if self.rows == 0 {
+            return false;
+        }
+        let size = row.to_string().len();
+        if size > self.bytes {
+            self.by_bytes = true;
+            self.rows = 0;
+            return false;
+        }
+        self.rows -= 1;
+        self.bytes -= size;
+        true
+    }
+}
+
 /// A copy of `v` with its array `key` cut to the first `max` rows, and how
 /// many rows were cut. Only the kept rows are copied; `null` stays `null`.
 fn cap_rows(v: Option<&Value>, key: &str, max: usize) -> (Value, usize) {
@@ -100,15 +156,62 @@ fn cap_memory(mem: Option<&Value>) -> (Value, usize) {
     (out, cut)
 }
 
+/// The rows of a guest trace kept for the page, within [`MAX_TRACE_ROWS`]
+/// and [`MAX_TRACE_BYTES`]. With `sample_first` the sample-tree rows
+/// (`"sample": true`) are kept before the rest, then the kept rows are
+/// put back in `n` order (rows without a numeric `n` last); without it
+/// the first rows are kept. `None` stays `null`.
+fn cap_trace(lines: Option<&Lines>, sample_first: bool) -> Trace {
+    let Some(lines) = lines else {
+        return Trace {
+            rows: Value::Null,
+            cut: 0,
+            cut_sample: 0,
+            by_bytes: false,
+        };
+    };
+    let rows = &lines.rows;
+    let mut room = Room::new();
+    let is_sample = |row: &&Value| row.get("sample") == Some(&Value::Bool(true));
+    let mut kept: Vec<&Value> = Vec::new();
+    let mut cut_sample = 0;
+    if sample_first {
+        let sample = rows.iter().filter(is_sample);
+        for row in sample {
+            if room.take(row) {
+                kept.push(row);
+            } else {
+                cut_sample += 1;
+            }
+        }
+    }
+    let rest = rows.iter().filter(|row| !sample_first || !is_sample(row));
+    kept.extend(rest.take_while(|row| room.take(row)));
+    if sample_first {
+        kept.sort_by_key(|row| {
+            let n = row.get("n").and_then(Value::as_u64);
+            (n.is_none(), n)
+        });
+    }
+    Trace {
+        rows: json!(kept),
+        cut: rows.len() - kept.len(),
+        cut_sample,
+        by_bytes: room.by_bytes,
+    }
+}
+
 /// The object the page renders from; absent files are `null`. Every
 /// string is sanitised except the console text, which `clean_console`
 /// already cleaned and which keeps its newlines and tabs.
 ///
 /// Large tables are cut to their first rows (`MAX_*`), with the number cut
-/// in `cut`; scoring has already read every row. What the page would
-/// otherwise decide is decided here: each connection's `inside` (from
-/// [`is_local_destination`]) and `memory_last`, the index of the last
-/// checkpoint that was not skipped.
+/// in `cut`; the guest traces keep sample-tree rows first, count the
+/// sample-tree rows they still cut in `cut_sample`, and say in
+/// `cut_by_bytes` when the byte budget rather than the row cap did it.
+/// Scoring has already read every row. What the page would otherwise decide is decided here:
+/// each connection's `inside` (from [`is_local_destination`]) and
+/// `memory_last`, the index of the last checkpoint that was not skipped.
 pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
     let (mut connections, cut_conns) =
         cap_rows(f.connections.as_ref(), "connections", MAX_CONNECTIONS);
@@ -129,6 +232,9 @@ pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
         }
         None => (Value::Null, 0),
     };
+    let processes = cap_trace(f.processes.as_ref(), true);
+    let file_events = cap_trace(f.file_events.as_ref(), true);
+    let syscalls = cap_trace(f.syscalls.as_ref(), false);
     let mut data = json!({
         "report": r,
         "meta": f.meta,
@@ -142,13 +248,33 @@ pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
         "console": f.console,
         "files": f.files,
         "housekeeping": HOUSEKEEPING,
+        "guest": f.guest,
+        "processes": processes.rows,
+        "file_events": file_events.rows,
+        "syscalls": syscalls.rows,
+        "kallsyms": f.kallsyms,
+        "helper": f.helper,
+        "sample_ran_by": sample_ran_by(f),
         "cut": {
             "connections": cut_conns,
             "dns": cut_dns,
             "filesystem": cut_fs,
             "commands": cut_cmds,
             "memory_findings": cut_findings,
+            "processes": processes.cut,
+            "file_events": file_events.cut,
+            "syscalls": syscalls.cut,
         },
+        "cut_sample": {
+            "processes": processes.cut_sample,
+            "file_events": file_events.cut_sample,
+        },
+        "cut_by_bytes": {
+            "processes": processes.by_bytes,
+            "file_events": file_events.by_bytes,
+            "syscalls": syscalls.by_bytes,
+        },
+        "trace_budget_mib": MAX_TRACE_BYTES >> 20,
     });
     sanitize_value(&mut data);
     if let Some(c) = &f.console {
@@ -191,6 +317,31 @@ mod tests {
     fn template_has_one_placeholder() {
         assert_eq!(TEMPLATE.matches(PLACEHOLDER).count(), 1);
         assert!(TEMPLATE.contains(&format!("{DATA_OPEN}{PLACEHOLDER}</script>")));
+    }
+
+    #[test]
+    fn template_lists_the_new_sections() {
+        for want in [
+            "id: 'processes'",
+            "id: 'file_events'",
+            "id: 'syscalls'",
+            "Guest helper",
+            "Guest kernel symbols",
+            "cut_by_bytes",
+        ] {
+            assert!(TEMPLATE.contains(want), "{want}");
+        }
+        for bad in [
+            "innerHTML",
+            "onerror",
+            "onclick",
+            "http://",
+            "https://",
+            "src=\"",
+            "href=\"",
+        ] {
+            assert!(!TEMPLATE.contains(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -277,7 +428,10 @@ mod tests {
         assert_eq!(data["memory_last"], 1);
         assert_eq!(
             data["cut"],
-            json!({"connections": 0, "dns": 0, "filesystem": 0, "commands": 0, "memory_findings": 0})
+            json!({
+                "connections": 0, "dns": 0, "filesystem": 0, "commands": 0,
+                "memory_findings": 0, "processes": 0, "file_events": 0, "syscalls": 0,
+            })
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -354,6 +508,272 @@ mod tests {
         assert!(data["memory"].is_null() && data["virustotal"].is_null());
         assert!(data["memory_last"].is_null());
         assert!(data["dns"].is_object() && data["console"].is_object());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_page_is_safe_and_has_the_guest_keys() {
+        let dir = fixture("guest");
+        let f = read_folder(&dir).unwrap();
+        let r = build(&f, 0);
+        let page = render_html(&f, &r);
+        assert_eq!(
+            page.matches("</script>").count(),
+            TEMPLATE.matches("</script>").count()
+        );
+        assert!(!page.contains("<img"));
+        let start = page.find(DATA_OPEN).unwrap() + DATA_OPEN.len();
+        let end = start + page[start..].find("</script>").unwrap();
+        assert!(!page[start..end].contains('<'));
+        let data: Value = serde_json::from_str(&page[start..end]).unwrap();
+
+        let procs = data["processes"].as_array().unwrap();
+        assert_eq!(procs.len(), 15);
+        let files = data["file_events"].as_array().unwrap();
+        assert_eq!(files.len(), 8);
+        let calls = data["syscalls"].as_array().unwrap();
+        assert_eq!(calls.len(), 12);
+        assert!(data["guest"].is_object());
+        assert_eq!(data["kallsyms"]["status"], "mismatch");
+        assert_eq!(data["helper"]["state"], "died");
+        assert!(data["helper"]["at"].is_string());
+
+        let hostile = "</script><!--\u{2028}\u{FFFD}\u{FFFD}x";
+        let word = procs.iter().find(|p| p["pid"] == 407).unwrap()["cmd"][1].clone();
+        assert_eq!(word, hostile);
+        assert_eq!(files[5]["path"], format!("/tmp/{hostile}"));
+        assert_eq!(calls[0]["comm"], hostile);
+        assert_eq!(calls[10]["sockaddr"]["path"], "/run/</script>");
+
+        assert_eq!(
+            data["cut"],
+            json!({
+                "connections": 0, "dns": 0, "filesystem": 0, "commands": 0,
+                "memory_findings": 0, "processes": 0, "file_events": 0, "syscalls": 0,
+            })
+        );
+        assert_eq!(
+            data["cut_sample"],
+            json!({"processes": 0, "file_events": 0})
+        );
+        assert_eq!(
+            data["cut_by_bytes"],
+            json!({"processes": false, "file_events": false, "syscalls": false})
+        );
+        assert_eq!(data["trace_budget_mib"], 16);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `n` of each embedded row of `key`, in order.
+    fn ns(data: &Value, key: &str) -> Vec<u64> {
+        data[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["n"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn sample_tree_rows_are_kept_first() {
+        let dir = fixture("guest-clean");
+        let line = |n: usize, sample: bool| {
+            format!("{{\"n\":{n},\"event\":\"start\",\"pid\":{n},\"sample\":{sample}}}\n")
+        };
+        let lines: String = (1..=25_000)
+            .map(|n| line(n, false))
+            .chain((25_001..=25_100).map(|n| line(n, true)))
+            .collect();
+        fs::write(dir.join("processes.jsonl"), lines).unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        let kept = ns(&data, "processes");
+        assert_eq!(kept.len(), 20_000);
+        assert!(kept.is_sorted());
+        assert!((25_001..=25_100).all(|n| kept.contains(&n)));
+        assert_eq!(kept[..19_900], (1..=19_900).collect::<Vec<u64>>()[..]);
+        assert_eq!(data["cut"]["processes"], 5_100);
+        assert_eq!(data["cut_sample"]["processes"], 0);
+
+        let lines: String = (1..=20_100).map(|n| line(n, true)).collect();
+        fs::write(dir.join("processes.jsonl"), lines).unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["processes"].as_array().unwrap().len(), 20_000);
+        assert_eq!(data["cut"]["processes"], 100);
+        assert_eq!(data["cut_sample"]["processes"], 100);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn odd_n_rows_sort_last_in_input_order() {
+        let lines = Lines {
+            rows: vec![
+                json!({"n": 3, "sample": false}),
+                json!({"id": "missing", "sample": false}),
+                json!({"n": 1, "sample": true}),
+                json!({"n": "x", "id": "text", "sample": false}),
+                json!({"n": 2, "sample": false}),
+            ],
+            ..Lines::default()
+        };
+        let t = cap_trace(Some(&lines), true);
+        assert_eq!(
+            t.rows,
+            json!([
+                {"n": 1, "sample": true},
+                {"n": 2, "sample": false},
+                {"n": 3, "sample": false},
+                {"id": "missing", "sample": false},
+                {"n": "x", "id": "text", "sample": false},
+            ])
+        );
+        assert_eq!((t.cut, t.cut_sample, t.by_bytes), (0, 0, false));
+    }
+
+    /// A row of about `kib` KiB of serialised JSON.
+    fn fat_row(n: usize, sample: bool, kib: usize) -> Value {
+        json!({"n": n, "sample": sample, "argv": ["a".repeat(kib * 1024)]})
+    }
+
+    #[test]
+    fn byte_budget_cuts_fat_rows_before_the_row_cap() {
+        // 1,000 rows of ~40 KiB: the row cap allows them all, the 16 MiB
+        // budget allows about 409.
+        let lines = Lines {
+            rows: (1..=1_000).map(|n| fat_row(n, false, 40)).collect(),
+            ..Lines::default()
+        };
+        let t = cap_trace(Some(&lines), false);
+        let kept = t.rows.as_array().unwrap();
+        assert!(kept.len() < 1_000 && kept.len() > 300, "{}", kept.len());
+        let bytes: usize = kept.iter().map(|r| r.to_string().len()).sum();
+        assert!(bytes <= MAX_TRACE_BYTES);
+        assert!(bytes + lines.rows[kept.len()].to_string().len() > MAX_TRACE_BYTES);
+        assert_eq!(kept[0]["n"], 1);
+        assert_eq!(kept[kept.len() - 1]["n"], kept.len());
+        assert_eq!(
+            (t.cut, t.cut_sample, t.by_bytes),
+            (1_000 - kept.len(), 0, true)
+        );
+
+        // Sample-first: the budget goes to sample rows first; the rest of
+        // the sample rows count in cut_sample and no other row fits.
+        let lines = Lines {
+            rows: (1..=500)
+                .map(|n| fat_row(n, false, 40))
+                .chain((501..=1_000).map(|n| fat_row(n, true, 40)))
+                .collect(),
+            ..Lines::default()
+        };
+        let t = cap_trace(Some(&lines), true);
+        let kept = t.rows.as_array().unwrap();
+        assert!(kept.iter().all(|r| r["sample"] == true));
+        assert_eq!(kept[0]["n"], 501);
+        assert_eq!(t.cut, 1_000 - kept.len());
+        assert_eq!(t.cut_sample, 500 - kept.len());
+        assert!(t.by_bytes);
+    }
+
+    #[test]
+    fn row_cap_does_not_count_as_the_byte_budget() {
+        let lines = Lines {
+            rows: (1..=MAX_TRACE_ROWS + 1).map(|n| json!({"n": n})).collect(),
+            ..Lines::default()
+        };
+        let t = cap_trace(Some(&lines), false);
+        assert_eq!(t.rows.as_array().unwrap().len(), MAX_TRACE_ROWS);
+        assert_eq!((t.cut, t.by_bytes), (1, false));
+    }
+
+    #[test]
+    fn syscalls_keep_the_first_rows() {
+        let dir = fixture("guest-clean");
+        let lines: String = (1..=20_005)
+            .map(|n| format!("{{\"n\":{n},\"pid\":400,\"syscall\":\"openat\"}}\n"))
+            .collect();
+        fs::write(dir.join("syscalls.jsonl"), lines).unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        let kept = ns(&data, "syscalls");
+        assert_eq!(kept.len(), 20_000);
+        assert_eq!(kept[0], 1);
+        assert_eq!(data["cut"]["syscalls"], 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_ran_by_names_the_evidence() {
+        let dir = fixture("guest");
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!(["transcript", "processes"]));
+        fs::remove_file(dir.join("commands.jsonl")).unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!(["processes"]));
+        assert!(data["report"].get("sample_ran_by").is_none());
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = fixture("clean");
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!(["transcript"]));
+        fs::write(dir.join("commands.jsonl"), "{\"cmd\":\"whoami\"}\n").unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_sign_detail_is_raw_in_json_and_sanitised_on_the_page() {
+        let dir = fixture("guest-clean");
+        let hostile = "</script><!--\u{2028}\u{202E}\0x";
+        let line = json!({"n": 1, "event": "delete", "path": format!("/sample/{hostile}"),
+                          "kind": "file", "pid": 500, "sample": true});
+        fs::write(dir.join("file_events.jsonl"), format!("{line}\n")).unwrap();
+        let f = read_folder(&dir).unwrap();
+        let r = build(&f, 0);
+        let detail = |signs: &Value| {
+            signs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == "deleted_itself")
+                .unwrap()["detail"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let report: Value = serde_json::from_str(&crate::report::verdict::render_json(&r)).unwrap();
+        let raw = detail(&report["signs"]);
+        assert!(raw.contains(&format!("/sample/{hostile}")), "{raw:?}");
+
+        let data = data_object(&f, &r);
+        let page = detail(&data["report"]["signs"]);
+        assert!(page.contains('\u{FFFD}'), "{page:?}");
+        assert!(
+            !page.contains('\0') && !page.contains('\u{202E}'),
+            "{page:?}"
+        );
+        let html = render_html(&f, &r);
+        assert_eq!(
+            html.matches("</script>").count(),
+            TEMPLATE.matches("</script>").count()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absent_guest_files_are_null() {
+        let dir = fixture("clean");
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        for key in ["guest", "processes", "file_events", "syscalls", "kallsyms"] {
+            assert!(data[key].is_null(), "{key}");
+        }
+        assert_eq!(data["helper"], json!({"state": "unknown"}));
         let _ = fs::remove_dir_all(&dir);
     }
 }

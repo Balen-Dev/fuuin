@@ -1,0 +1,59 @@
+{
+  "helper": {
+    "version": "0.1.0",
+    "protocol": 1,
+    "boot": "b1"
+  },
+  "connected": "2026-11-21T20:30:10Z",
+  "disconnected": "2026-11-21T20:30:50Z",
+  "reconnects": 1,
+  "reconnects_after_checkpoint": 1,
+  "last_heartbeat": "2026-11-21T20:30:46Z",
+  "silent_s": 20,
+  "lines": {
+    "processes": 15,
+    "file_events": 8,
+    "syscalls": 12
+  },
+  "dropped": {
+    "proc": 2,
+    "file": 0,
+    "ksym": 0,
+    "syscalls": 312
+  },
+  "syscall_loss": {
+    "ring": 300,
+    "incomplete": 2,
+    "audit_lost": 10
+  },
+  "capped": [
+    "proc"
+  ],
+  "bad_lines": 1,
+  "gaps": [
+    {
+      "stream": "file",
+      "from": 4,
+      "to": 5
+    }
+  ],
+  "rejected": 1,
+  "tamper": [
+    "unauthenticated connection at 2026-11-21T20:30:30Z",
+    "audit_tampered:enabled=0 at 2026-11-21T20:30:50Z"
+  ],
+  "audit_tamper_events": 1,
+  "overflow": 0,
+  "overflow_streams": [],
+  "unavailable": [],
+  "degraded": [],
+  "kallsyms": {
+    "status": "mismatch",
+    "symbols": 3,
+    "mismatched": 42705,
+    "examples": []
+  },
+  "shutdown": null,
+  "sync_at_detach": "not connected",
+  "absent": null
+}

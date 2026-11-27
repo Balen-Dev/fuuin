@@ -1,0 +1,2 @@
+{"t":"2026-11-21T19:00:15Z","guest_t":"2026-11-21T19:00:15Z","n":1,"event":"create","path":"/tmp/viewer.lock","kind":"file","pid":500,"sample":true}
+{"t":"2026-11-21T19:00:21Z","guest_t":"2026-11-21T19:00:21Z","n":2,"event":"create","path":"/home/alice/.ash_history","kind":"file","pid":null,"sample":false}

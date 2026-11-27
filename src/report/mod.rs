@@ -195,7 +195,7 @@ mod tests {
         }
         let json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(dir.join(JSON_NAME)).unwrap()).unwrap();
-        assert_eq!(json["signs"].as_array().unwrap().len(), 12);
+        assert_eq!(json["signs"].as_array().unwrap().len(), 28);
         assert!(
             fs::read_to_string(dir.join(HTML_NAME))
                 .unwrap()

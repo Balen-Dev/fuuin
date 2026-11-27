@@ -1,0 +1,16 @@
+{"t":"2026-11-21T20:30:44Z","guest_t":"2026-11-21T20:30:44Z","n":1,"event":"start","pid":400,"ppid":388,"uid":1000,"gid":1000,"exe":"/tmp/u","cmd":["/tmp/u"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:44Z","guest_t":"2026-11-21T20:30:44Z","n":2,"event":"start","pid":401,"ppid":400,"uid":1000,"gid":1000,"exe":"/bin/busybox","cmd":["sh","-c","python3 /tmp/w.py"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:45Z","guest_t":"2026-11-21T20:30:45Z","n":3,"event":"start","pid":402,"ppid":401,"uid":1000,"gid":1000,"exe":"/usr/bin/python3","cmd":["python3","/tmp/w.py"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:45Z","guest_t":"2026-11-21T20:30:45Z","n":4,"event":"start","pid":403,"ppid":402,"uid":1000,"gid":1000,"exe":"/tmp/worker1","cmd":["worker1"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:45Z","guest_t":"2026-11-21T20:30:45Z","n":5,"event":"start","pid":404,"ppid":403,"uid":1000,"gid":1000,"exe":"/tmp/worker2","cmd":["worker2"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:46Z","guest_t":"2026-11-21T20:30:46Z","n":6,"event":"start","pid":405,"ppid":402,"uid":1000,"gid":1000,"exe":"/tmp/worker3","cmd":["worker3"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:46Z","guest_t":"2026-11-21T20:30:46Z","n":7,"event":"start","pid":406,"ppid":402,"uid":1000,"gid":1000,"exe":"/tmp/worker4","cmd":["worker4"],"cwd":"/home/peter","sample":true,"truncated":true}
+{"t":"2026-11-21T20:30:46Z","guest_t":"2026-11-21T20:30:46Z","n":8,"event":"start","pid":407,"ppid":402,"uid":1000,"gid":1000,"exe":"/tmp/worker5","cmd":["worker5","</script><!--\u2028\u202e\u0000x"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:46Z","guest_t":"2026-11-21T20:30:46Z","n":9,"event":"start","pid":408,"ppid":402,"uid":1000,"gid":1000,"exe":"/tmp/worker6","cmd":["worker6"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:46Z","n":
+{"t":"2026-11-21T20:30:46Z","guest_t":"2026-11-21T20:30:46Z","n":10,"event":"start","pid":409,"ppid":402,"uid":1000,"gid":1000,"exe":"/tmp/worker7","cmd":["worker7"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:46Z","guest_t":"2026-11-21T20:30:46Z","n":11,"event":"start","pid":410,"ppid":402,"uid":1000,"gid":1000,"exe":"/tmp/worker8","cmd":["worker8"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:46Z","guest_t":"2026-11-21T20:30:46Z","n":12,"event":"start","pid":411,"ppid":402,"uid":1000,"gid":1000,"exe":"/tmp/worker9","cmd":["worker9"],"cwd":"/home/peter","sample":true}
+{"t":"2026-11-21T20:30:47Z","guest_t":"2026-11-21T20:30:47Z","n":13,"event":"setuid","pid":401,"ppid":400,"uid":0,"gid":0,"exe":"/bin/busybox","cmd":[],"cwd":"","from_uid":1000,"sample":true}
+{"t":"2026-11-21T20:30:48Z","guest_t":"2026-11-21T20:30:48Z","n":14,"event":"exit","pid":400,"ppid":388,"uid":1000,"gid":1000,"exe":"/tmp/u","cmd":[],"cwd":"","code":0,"signal":null,"sample":true}
+{"t":"2026-11-21T20:30:49Z","guest_t":"2026-11-21T20:30:49Z","n":15,"event":"start","pid":420,"ppid":388,"uid":1000,"gid":1000,"exe":"/bin/busybox","cmd":["ls"],"cwd":"/home/peter","sample":false}
