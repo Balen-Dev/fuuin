@@ -17,43 +17,83 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// GitHub release tag that hosts the kernel, rootfs and persona artifacts.
+/// GitHub release tag that hosts the aarch64 kernel, rootfs and persona artifacts.
 pub const GUEST_RELEASE_TAG: &str = "guest-v2";
 
-/// One pinned artifact: file name and expected lowercase hex SHA-256.
+/// GitHub release tag that hosts the x86_64 artifacts. Each architecture has
+/// its own release series, so one can move without touching the other.
+pub const GUEST_RELEASE_TAG_X86_64: &str = "guest-x86_64-v1";
+
+/// One pinned artifact: file name, expected lowercase hex SHA-256 and size in
+/// bytes. A size of 0 means the size is not checked (test fixtures and the
+/// development rootfs override).
 pub struct ArtifactSpec {
     pub name: &'static str,
     pub sha256: &'static str,
+    pub size: u64,
 }
 
-/// The artifacts required for one architecture.
+/// The artifacts required for one architecture and the release they live in.
 pub struct Manifest {
+    pub tag: &'static str,
     pub kernel: ArtifactSpec,
     pub rootfs: ArtifactSpec,
     pub persona: Option<ArtifactSpec>,
 }
 
 static AARCH64: Manifest = Manifest {
+    tag: GUEST_RELEASE_TAG,
     kernel: ArtifactSpec {
         name: "vmlinux-aarch64",
         sha256: "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591",
+        size: 17111552,
     },
     rootfs: ArtifactSpec {
         name: "rootfs-aarch64.ext4",
         sha256: "b9886de8c1fecdba0edc5e6ffca4c1238fb347eedfc84d6452a647a1a159da68",
+        size: 268435456,
     },
     persona: Some(ArtifactSpec {
         name: "persona-aarch64.tar",
         sha256: "7b81c35177f4ffd32675537ca85cad0691cf9479e5922fa62b3e46d891f12984",
+        size: 552960,
+    }),
+};
+
+static X86_64: Manifest = Manifest {
+    tag: GUEST_RELEASE_TAG_X86_64,
+    kernel: ArtifactSpec {
+        name: "vmlinux-x86_64",
+        sha256: "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+        size: 44279576,
+    },
+    rootfs: ArtifactSpec {
+        name: "rootfs-x86_64.ext4",
+        sha256: "8473fdf5cc380e565d3bfbd2c579538a8f9c5503c8f1c733892d602bc0fda953",
+        size: 268435456,
+    },
+    persona: Some(ArtifactSpec {
+        name: "persona-x86_64.tar",
+        sha256: "93bcca3624e54812bd823d67bd7b87ab43b392b47e180cc9b9c5cac00ca59b97",
+        size: 552960,
     }),
 };
 
 /// Returns the embedded manifest for `arch`, if artifacts are published for it.
+/// The host architecture (`std::env::consts::ARCH`) selects it at run time.
 pub fn manifest_for(arch: &str) -> Option<&'static Manifest> {
     match arch {
         "aarch64" => Some(&AARCH64),
+        "x86_64" => Some(&X86_64),
         _ => None,
     }
+}
+
+/// The release tag the host architecture downloads from. An architecture
+/// without a manifest falls back to the aarch64 tag; [`ensure_assets`]
+/// refuses it before any download happens.
+pub fn release_tag_for_host() -> &'static str {
+    manifest_for(std::env::consts::ARCH).map_or(GUEST_RELEASE_TAG, |m| m.tag)
 }
 
 /// Paths of verified assets in the cache, with the pinned SHA-256 each copy
@@ -364,6 +404,11 @@ pub fn ensure_assets_with(
         let rootfs_spec = ArtifactSpec {
             name: manifest.rootfs.name,
             sha256: dev_hash.unwrap_or(manifest.rootfs.sha256),
+            size: if dev_hash.is_some() {
+                0
+            } else {
+                manifest.rootfs.size
+            },
         };
         // A development image is cached under its own name, so it never replaces
         // or is mistaken for the release image, and a rebuilt image gets a new one.
@@ -595,6 +640,24 @@ fn ensure_one(
         let _ = fs::remove_file(&part);
         return Err(e);
     }
+    // The size is checked before the hash: a truncated or oversized download
+    // is named as such instead of as a checksum mismatch.
+    if spec.size != 0 {
+        let got = match fs::symlink_metadata(&part) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(e);
+            }
+        };
+        if got != spec.size {
+            let _ = fs::remove_file(&part);
+            return Err(io::Error::other(format!(
+                "{}: {got} bytes, expected {} (the download or copy is incomplete)",
+                spec.name, spec.size
+            )));
+        }
+    }
     let actual = match open_regular(&part).and_then(sha256_reader) {
         Ok(h) => h,
         Err(e) => {
@@ -676,9 +739,9 @@ pub const GUEST_RELEASE_REPO: &str = "Balen-Dev/fuuin";
 /// is the real gate; this only stops a runaway download filling the disk.
 const MAX_ARTIFACT_BYTES: &str = "1073741824";
 
-/// Public HTTPS URL of a guest artifact in its pinned release.
-pub fn guest_artifact_url(name: &str) -> String {
-    format!("https://github.com/{GUEST_RELEASE_REPO}/releases/download/{GUEST_RELEASE_TAG}/{name}")
+/// Public HTTPS URL of a guest artifact in the release `tag`.
+pub fn guest_artifact_url(tag: &str, name: &str) -> String {
+    format!("https://github.com/{GUEST_RELEASE_REPO}/releases/download/{tag}/{name}")
 }
 
 /// curl arguments that fetch `url` into `dest` over HTTPS only (redirects
@@ -743,11 +806,13 @@ fn curl_invocation(url: &str, dest: &Path, owner: Option<(u32, u32)>) -> CurlInv
 /// [`ensure_assets_with`] created first (`create_new`, `O_NOFOLLOW`).
 pub struct ReleaseDownloader {
     pub owner: Option<(u32, u32)>,
+    /// Release tag the artifacts are fetched from (the host architecture's).
+    pub tag: &'static str,
 }
 
 impl Downloader for ReleaseDownloader {
     fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
-        let url = guest_artifact_url(name);
+        let url = guest_artifact_url(self.tag, name);
         let out = curl_invocation(&url, dest, self.owner)
             .command()
             .output()
@@ -760,8 +825,9 @@ impl Downloader for ReleaseDownloader {
             })?;
         if !out.status.success() {
             return Err(io::Error::other(format!(
-                "download of {name} from {url} failed: {} (the {GUEST_RELEASE_TAG} release must exist and the repository must be public; or set FUUIN_ASSET_DIR to a directory holding the artifacts)",
-                String::from_utf8_lossy(&out.stderr).trim()
+                "download of {name} from {url} failed: {} (the {} release must exist and the repository must be public; or set FUUIN_ASSET_DIR to a directory holding the artifacts)",
+                String::from_utf8_lossy(&out.stderr).trim(),
+                self.tag
             )));
         }
         Ok(())
@@ -783,7 +849,10 @@ impl Downloader for LocalDirDownloader {
 pub fn downloader_from_env(owner: Option<(u32, u32)>) -> Box<dyn Downloader> {
     match std::env::var_os("FUUIN_ASSET_DIR") {
         Some(dir) => Box::new(LocalDirDownloader(PathBuf::from(dir))),
-        None => Box::new(ReleaseDownloader { owner }),
+        None => Box::new(ReleaseDownloader {
+            owner,
+            tag: release_tag_for_host(),
+        }),
     }
 }
 
@@ -1037,13 +1106,16 @@ mod tests {
 
     fn manifest() -> Manifest {
         Manifest {
+            tag: "test",
             kernel: ArtifactSpec {
                 name: "k",
                 sha256: hex(b"kernel"),
+                size: 0,
             },
             rootfs: ArtifactSpec {
                 name: "r",
                 sha256: hex(b"rootfs"),
+                size: 0,
             },
             persona: None,
         }
@@ -1462,6 +1534,7 @@ mod tests {
         m.persona = Some(ArtifactSpec {
             name: "p",
             sha256: hex(b"persona"),
+            size: 0,
         });
         struct F(Cell<Vec<String>>);
         impl Downloader for F {
@@ -1512,19 +1585,95 @@ mod tests {
     fn unpublished_arch_is_error() {
         let d = tmp();
         let f = fake(false);
-        let err = ensure_assets("x86_64", false, &d, None, None, &f).unwrap_err();
-        assert!(err.to_string().contains("x86_64"));
+        let err = ensure_assets("riscv64", false, &d, None, None, &f).unwrap_err();
+        assert!(err.to_string().contains("riscv64"));
+    }
+
+    #[test]
+    fn both_architectures_have_a_manifest_with_their_own_tag() {
+        let a = manifest_for("aarch64").unwrap();
+        let x = manifest_for("x86_64").unwrap();
+        assert_eq!(a.tag, "guest-v2");
+        assert_eq!(x.tag, "guest-x86_64-v1");
+        assert_eq!(x.kernel.name, "vmlinux-x86_64");
+        assert_eq!(x.rootfs.name, "rootfs-x86_64.ext4");
+        assert_eq!(x.persona.as_ref().unwrap().name, "persona-x86_64.tar");
+        assert_eq!(
+            a.kernel.sha256,
+            "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591"
+        );
+        assert_eq!(a.kernel.size, 17111552);
+        assert_eq!(a.rootfs.size, 268435456);
+        assert_eq!(a.persona.as_ref().unwrap().size, 552960);
+        assert_eq!(
+            x.kernel.sha256,
+            "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
+        );
+        assert_eq!(x.kernel.size, 44279576);
+        assert!(manifest_for("riscv64").is_none());
+        for m in [a, x] {
+            for s in [&m.kernel, &m.rootfs, m.persona.as_ref().unwrap()] {
+                assert_eq!(s.sha256.len(), 64, "{}", s.name);
+                assert!(
+                    s.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{}",
+                    s.name
+                );
+                assert!(s.size > 0, "{} has no size", s.name);
+                assert!(guest_artifact_url(m.tag, s.name).contains(&format!("/{}/", m.tag)));
+            }
+        }
+    }
+
+    #[test]
+    fn this_host_has_a_manifest() {
+        let m = manifest_for(std::env::consts::ARCH).expect("a manifest for this host");
+        assert_eq!(release_tag_for_host(), m.tag);
+    }
+
+    #[test]
+    fn wrong_size_is_an_error_naming_the_artifact_before_the_hash() {
+        let d = tmp();
+        let mut m = manifest();
+        m.kernel.name = "vmlinux";
+        m.kernel.size = 5;
+        struct Short;
+        impl Downloader for Short {
+            fn fetch(&self, name: &str, dest: &Path) -> io::Result<()> {
+                fs::write(
+                    dest,
+                    if name == "vmlinux" {
+                        &b"ker"[..]
+                    } else {
+                        b"rootfs"
+                    },
+                )
+            }
+        }
+        let err = ensure_assets_with(&m, false, &d, None, None, &Short, DevRootfs::default())
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("vmlinux"), "{msg}");
+        assert!(msg.contains("3 bytes"), "{msg}");
+        assert!(msg.contains("expected 5"), "{msg}");
+        assert!(!msg.contains("sha256"), "{msg}");
+        assert!(fs::symlink_metadata(d.join("vmlinux.part")).is_err());
+        assert!(fs::symlink_metadata(d.join("vmlinux")).is_err());
     }
 
     #[test]
     fn guest_url_points_at_the_pinned_release() {
         assert_eq!(
-            guest_artifact_url("vmlinux-aarch64"),
+            guest_artifact_url("guest-v2", "vmlinux-aarch64"),
             "https://github.com/Balen-Dev/fuuin/releases/download/guest-v2/vmlinux-aarch64"
+        );
+        assert_eq!(
+            guest_artifact_url("guest-x86_64-v1", "vmlinux-x86_64"),
+            "https://github.com/Balen-Dev/fuuin/releases/download/guest-x86_64-v1/vmlinux-x86_64"
         );
         let m = manifest_for("aarch64").unwrap();
         for spec in [&m.kernel, &m.rootfs, m.persona.as_ref().unwrap()] {
-            assert!(guest_artifact_url(spec.name).contains("/guest-v2/"));
+            assert!(guest_artifact_url(m.tag, spec.name).contains("/guest-v2/"));
         }
     }
 

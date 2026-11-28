@@ -1,0 +1,149 @@
+name: x86 guest
+
+# Boots the x86_64 guest on a GitHub hosted runner: builds fuuin, installs
+# Firecracker and jailer, fetches or builds the x86_64 guest artifacts,
+# generates the x86_64 kernel symbol map (uploaded as a workflow artifact),
+# then runs the sandbox boot and end to end tests against real MicroVMs.
+#
+# GitHub's documentation calls nested virtualization on hosted runners
+# unsupported, but ubuntu-latest exposes /dev/kvm and it works once the device
+# is made accessible to the runner user (the udev rule from GitHub's changelog
+# of 2024-04-02, "Hardware accelerated Android virtualization now available").
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      guest_source:
+        description: "Where the x86_64 rootfs and persona pack come from"
+        type: choice
+        options: [download, build]
+        default: download
+
+permissions:
+  contents: read
+
+concurrency:
+  group: x86-guest-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  GUEST_TAG: guest-x86_64-v1
+
+jobs:
+  x86-guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+
+      - name: Build fuuin
+        run: cargo build --release
+
+      - name: Unit tests (the placeholder map and its pin must agree)
+        run: cargo test
+
+      - name: Install Firecracker, jailer and the runner's packages
+        run: bash scripts/install-linux.sh --no-doctor
+
+      - name: Doctor before the kernel map exists (informational)
+        run: /usr/local/bin/fuuin --doctor || true
+
+      - name: Guest artifacts
+        env:
+          GUEST_SOURCE: ${{ inputs.guest_source || 'download' }}
+        run: |
+          set -euo pipefail
+          bash guest/fetch-kernel.sh x86_64
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GUEST_TAG}"
+          build=0
+          if [ "$GUEST_SOURCE" = build ]; then
+            build=1
+          else
+            for f in rootfs-x86_64.ext4 persona-x86_64.tar SHA256SUMS; do
+              if ! curl -fsSL --proto '=https' --tlsv1.2 -o "guest/out/dl-$f" "$base/$f"; then
+                echo "::notice::${GUEST_TAG} has no $f yet; building the guest on the runner instead"
+                rm -f guest/out/dl-*
+                build=1
+                break
+              fi
+            done
+          fi
+          if [ "$build" = 0 ]; then
+            mv guest/out/dl-rootfs-x86_64.ext4 guest/out/rootfs-x86_64.ext4
+            mv guest/out/dl-persona-x86_64.tar guest/out/persona-x86_64.tar
+            grep -E '  (rootfs-x86_64\.ext4|persona-x86_64\.tar)$' guest/out/dl-SHA256SUMS > guest/out/release-sums
+            (cd guest/out && sha256sum -c release-sums)
+            grep -v -E '  (rootfs-x86_64\.ext4|persona-x86_64\.tar)$' guest/out/SHA256SUMS > guest/out/SHA256SUMS.tmp || true
+            cat guest/out/release-sums >> guest/out/SHA256SUMS.tmp
+            sort -k2 guest/out/SHA256SUMS.tmp > guest/out/SHA256SUMS
+            rm -f guest/out/SHA256SUMS.tmp guest/out/release-sums guest/out/dl-SHA256SUMS
+          else
+            bash guest/build-rootfs.sh x86_64
+            bash guest/persona/build-persona.sh x86_64
+            bash guest/verify-rootfs.sh x86_64
+            # A rootfs built here differs from the pinned one: tell the runner.
+            echo "FUUIN_DEV_ROOTFS_SHA256=$(grep '  rootfs-x86_64.ext4$' guest/out/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          fi
+          (cd guest/out && sha256sum -c SHA256SUMS)
+          echo "FUUIN_ASSET_DIR=$PWD/guest/out" >> "$GITHUB_ENV"
+
+      - name: Kernel symbol map
+        run: FUUIN_BIN=target/release/fuuin bash guest/make-kernel-symbols-x86.sh
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: kernel-symbols-x86_64
+          path: guest/kernel-symbols-x86_64.txt
+          if-no-files-found: error
+
+      - name: Pin check
+        run: |
+          set -euo pipefail
+          sha="$(sha256sum guest/kernel-symbols-x86_64.txt | cut -d' ' -f1)"
+          # The pin is None, or Some("<sha256>") on the line after the constant's name.
+          pin="$(grep -A1 -E '^pub const PIN_X86_64: Option<&str> =' src/sandbox/runner/evidence/memory/symbols.rs | grep -oE '[0-9a-f]{64}' || true)"
+          if git diff --quiet -- guest/kernel-symbols-x86_64.txt; then
+            echo "the committed x86_64 map is the one this guest produces (sha256 $sha)"
+          elif [ -z "$pin" ]; then
+            echo "::warning::guest/kernel-symbols-x86_64.txt in the tree is the placeholder; the map generated here (sha256 $sha, uploaded as the kernel-symbols-x86_64 artifact) is used for the tests below. Commit it and pin it as PIN_X86_64 in symbols.rs."
+            python3 -I scripts/pin-x86-map.py "$sha" src/sandbox/runner/evidence/memory/symbols.rs
+            cargo fmt --check
+            cargo test --lib symbols::
+            cargo build --release
+            /usr/local/bin/fuuin --doctor || true
+            sudo install -m 0755 target/release/fuuin /usr/local/bin/fuuin
+            target/release/fuuin --doctor
+          else
+            echo "::error::the committed x86_64 kernel map (pinned $pin) differs from the one this guest produces ($sha); regenerate it with guest/make-kernel-symbols-x86.sh and re-pin"
+            exit 1
+          fi
+
+      - name: Sandbox boot and end to end tests
+        run: bash scripts/run-sandbox-tests.sh
+
+      - name: Keep the transcripts of a failed run
+        if: failure()
+        run: |
+          mkdir -p /tmp/fuuin-logs
+          cp run-sandbox-tests.log /tmp/fuuin-logs/ 2>/dev/null || true
+          cp -r /tmp/fuuin-e2e-* /tmp/fuuin-logs/ 2>/dev/null || true
+          ls -la /tmp/fuuin-logs
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: failure()
+        with:
+          name: sandbox-test-logs
+          path: /tmp/fuuin-logs
+          if-no-files-found: ignore

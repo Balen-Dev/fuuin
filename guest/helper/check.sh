@@ -1,9 +1,16 @@
 #!/bin/sh
 # Runs fmt, clippy and tests inside the same toolchain image the guest build uses.
-# Pinned image tag (Task 9's Dockerfile reuses it): rust:1.100-alpine3.22
+# Pinned image tag (the guest Dockerfile reuses it): rust:1.100-alpine3.22
+# Usage: check.sh [aarch64|x86_64]  (default: aarch64). The tests select the
+# syscall table by target architecture, so run both before a release.
 set -eu
 cd "$(dirname "$0")"
-exec docker run --rm --platform linux/arm64 \
+case "${1:-aarch64}" in
+  aarch64|arm64) PLATFORM=linux/arm64 ;;
+  x86_64|amd64)  PLATFORM=linux/amd64 ;;
+  *) echo "check.sh: unsupported arch $1" >&2; exit 2 ;;
+esac
+exec docker run --rm --platform "$PLATFORM" \
   -v "$PWD":/work -w /work \
   -e CARGO_TARGET_DIR=/tmp/target \
   rust:1.100-alpine3.22 sh -ec '

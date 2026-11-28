@@ -1,6 +1,8 @@
-//! End to end on the Mac: `fuuin --sandbox` drives Lima, boots a MicroVM,
-//! bridges the console, ends the session, saves its evidence folder on the
-//! Mac, and leaves nothing behind in the VM. `#[ignore]`d.
+//! End to end: `fuuin --sandbox` boots a MicroVM (through Lima on the Mac,
+//! under `sudo` on Linux), bridges the console, ends the session, saves its
+//! evidence folder, and leaves nothing behind on the Linux host. `#[ignore]`d.
+//! Runs on either guest architecture: the sample binary and the expected
+//! syscall number and kernel map name follow the host (`tests/common/mod.rs`).
 //!
 //! Runs: plain and guided sessions that detach (expected end, exit 0), and a
 //! plain one with `--memory-check end`; one where the analyst powers the guest
@@ -53,10 +55,15 @@
 //!   FUUIN_ASSET_DIR=/path/in/the/vm FUUIN_DEV_ROOTFS_SHA256=<sha256> \
 //!     cargo test --test sandbox_e2e -- --ignored --nocapture
 //!
+//! On Linux the same tests run natively: the Linux host is the machine
+//! itself, `on_host` runs its scripts with a local shell, and `sudo` must
+//! not prompt (run `sudo -v` first, or use a passwordless sudo as on CI).
+//! `scripts/run-sandbox-tests.sh` runs them with the right environment.
+//!
 //! The front runs under a pseudo-terminal (`forkpty`) so the session sees a
 //! real TTY end to end: front, `limactl shell`, ssh, sudo, runner, bridge.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -68,51 +75,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// A 166-byte static aarch64 ELF: write(1, "sample-ran-ok\n", 14); exit(0).
-fn tiny_elf() -> Vec<u8> {
-    const MSG: &[u8] = b"sample-ran-ok\n";
-    let code: [u32; 8] = [
-        0xd280_0020,                             // movz x0, #1
-        0x1000_00e1,                             // adr  x1, msg (+28)
-        0xd280_0002 | ((MSG.len() as u32) << 5), // movz x2, #len
-        0xd280_0808,                             // movz x8, #64 (write)
-        0xd400_0001,                             // svc  #0
-        0xd280_0000,                             // movz x0, #0
-        0xd280_0ba8,                             // movz x8, #93 (exit)
-        0xd400_0001,                             // svc  #0
-    ];
-    let base: u64 = 0x40_0000;
-    let entry_off: u64 = 64 + 56;
-    let total = entry_off + 32 + MSG.len() as u64;
-    let mut e = Vec::new();
-    e.extend_from_slice(b"\x7fELF\x02\x01\x01\0");
-    e.extend_from_slice(&[0; 8]);
-    e.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    e.extend_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
-    e.extend_from_slice(&1u32.to_le_bytes());
-    e.extend_from_slice(&(base + entry_off).to_le_bytes()); // e_entry
-    e.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
-    e.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
-    e.extend_from_slice(&0u32.to_le_bytes()); // e_flags
-    e.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
-    e.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    e.extend_from_slice(&1u16.to_le_bytes()); // e_phnum
-    e.extend_from_slice(&[0; 6]); // shentsize, shnum, shstrndx
-    // PT_LOAD, R+X, whole file
-    e.extend_from_slice(&1u32.to_le_bytes());
-    e.extend_from_slice(&5u32.to_le_bytes());
-    e.extend_from_slice(&0u64.to_le_bytes());
-    e.extend_from_slice(&base.to_le_bytes());
-    e.extend_from_slice(&base.to_le_bytes());
-    e.extend_from_slice(&total.to_le_bytes());
-    e.extend_from_slice(&total.to_le_bytes());
-    e.extend_from_slice(&0x1000u64.to_le_bytes());
-    for w in code {
-        e.extend_from_slice(&w.to_le_bytes());
-    }
-    e.extend_from_slice(MSG);
-    assert_eq!(e.len() as u64, total);
-    e
+mod common;
+use common::{EXECVE_NR, MAP_NAME, tiny_elf};
+
+#[test]
+fn tiny_elf_is_a_static_elf_of_this_architecture() {
+    common::assert_tiny_elf_is_native();
 }
 
 /// A child process attached to the slave side of a fresh pty.
@@ -146,13 +114,15 @@ impl PtyChild {
         let mut master: libc::c_int = -1;
         // SAFETY: forkpty with a valid winsize; the child only calls
         // async-signal-safe functions (setenv is fine in a fresh
-        // single-threaded image for our purposes) before execv.
+        // single-threaded image for our purposes) before execv. The raw
+        // pointer suits both libc signatures (`*mut` on macOS, `*const` on
+        // Linux).
         let pid = unsafe {
             libc::forkpty(
                 &mut master,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                &raw mut ws,
             )
         };
         assert!(
@@ -297,16 +267,26 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-fn in_vm(script: &str) -> String {
-    let out = Command::new("limactl")
-        .args(["shell", "--workdir", "/", "fuuin", "--", "sh", "-c", script])
-        .output()
-        .expect("limactl shell");
+/// Runs `script` on the Linux host: inside the Lima VM on the Mac, with a
+/// local shell on Linux (the scripts use `sudo` for the root parts).
+fn on_host(script: &str) -> String {
+    let out = if cfg!(target_os = "macos") {
+        Command::new("limactl")
+            .args(["shell", "--workdir", "/", "fuuin", "--", "sh", "-c", script])
+            .output()
+            .expect("limactl shell")
+    } else {
+        Command::new("sh")
+            .args(["-c", script])
+            .current_dir("/")
+            .output()
+            .expect("sh -c")
+    };
     assert!(out.status.success(), "{script}: {out:?}");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// One session in the VM at a time (see the module docs).
+/// One session on the Linux host at a time (see the module docs).
 static VM: Mutex<()> = Mutex::new(());
 
 fn vm_lock() -> MutexGuard<'static, ()> {
@@ -441,7 +421,7 @@ fn assert_memory_json(session: &Path) -> Vec<Value> {
     // The embedded symbol map classifies the findings: a clean session is clean.
     let symbols = mem["symbols"].as_str().expect("memory.json symbols");
     assert!(
-        symbols.starts_with("kernel-symbols-aarch64.txt sha256="),
+        symbols.starts_with(&format!("{MAP_NAME} sha256=")),
         "symbols: {symbols}"
     );
     assert_eq!(last["kernel_modified"], false, "kernel_modified: {last}");
@@ -617,7 +597,7 @@ fn end_of(meta: &Value) -> (&str, bool) {
 }
 
 #[test]
-#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+#[ignore = "needs KVM, Firecracker and the guest assets (the Lima VM on the Mac); see module docs"]
 fn sandbox_end_to_end_no_net() {
     let _vm = vm_lock();
     let scratch = Scratch::new("detach");
@@ -654,7 +634,9 @@ fn sandbox_end_to_end_no_net() {
         transcript.contains("Evidence from the session was saved to"),
         "saved-folder line"
     );
-    assert!(transcript.contains("limactl stop fuuin"), "stop hint");
+    if cfg!(target_os = "macos") {
+        assert!(transcript.contains("limactl stop fuuin"), "stop hint");
+    }
     assert!(!transcript.contains("e2e-root-pw"), "password echoed");
     assert_no_leftovers();
 
@@ -783,7 +765,7 @@ fn sandbox_end_to_end_no_net() {
 /// run with `FUUIN_ASSET_DIR` and `FUUIN_DEV_ROOTFS_SHA256` until one is
 /// published (see the module docs).
 #[test]
-#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+#[ignore = "needs KVM, Firecracker and the guest assets (the Lima VM on the Mac); see module docs"]
 fn sandbox_end_to_end_guest_helper() {
     let _vm = vm_lock();
     let scratch = Scratch::new("guest");
@@ -960,7 +942,7 @@ fn sandbox_end_to_end_guest_helper() {
         raw.starts_with("{\"t\":") && at.windows(2).all(|w| w[0] < w[1]),
         "syscalls.jsonl field order: {raw}"
     );
-    assert_eq!(exec["nr"], 221, "execve nr on aarch64");
+    assert_eq!(exec["nr"], EXECVE_NR, "execve nr of this architecture");
     assert_eq!(exec["ret"], 0, "execve ret");
     assert_eq!(exec["success"], true, "execve success");
     assert_eq!(exec["comm"], "hello-elf", "execve comm");
@@ -1038,7 +1020,7 @@ fn sandbox_end_to_end_guest_helper() {
 
 /// A shutdown the analyst typed is an expected end: exit 0, not 3.
 #[test]
-#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+#[ignore = "needs KVM, Firecracker and the guest assets (the Lima VM on the Mac); see module docs"]
 fn sandbox_end_to_end_poweroff_is_expected() {
     let _vm = vm_lock();
     let scratch = Scratch::new("poweroff");
@@ -1091,7 +1073,7 @@ fn sandbox_end_to_end_poweroff_is_expected() {
 /// A typed poweroff with the memory check on: the final checkpoint runs at
 /// shutdown, before the guest is gone.
 #[test]
-#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+#[ignore = "needs KVM, Firecracker and the guest assets (the Lima VM on the Mac); see module docs"]
 fn sandbox_end_to_end_memory_check_at_shutdown() {
     let _vm = vm_lock();
     let scratch = Scratch::new("memshutdown");
@@ -1146,7 +1128,7 @@ fn sandbox_end_to_end_memory_check_at_shutdown() {
 /// The host did not see a shutdown typed, so the end is unexpected (exit 3).
 /// Needs a rootfs with the helper (see the module docs).
 #[test]
-#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+#[ignore = "needs KVM, Firecracker and the guest assets (the Lima VM on the Mac); see module docs"]
 fn sandbox_end_to_end_guest_shutdown_checkpoint() {
     let _vm = vm_lock();
     let scratch = Scratch::new("guestshutdown");
@@ -1281,7 +1263,7 @@ fn assert_kallsyms_match(session: &Path, meta: &Value, guest: &Value) {
 
 /// Firecracker dying under the session is an unexpected end: exit 3.
 #[test]
-#[ignore = "needs the fuuin Lima VM, KVM and the runner installed; see module docs"]
+#[ignore = "needs KVM, Firecracker and the guest assets (the Lima VM on the Mac); see module docs"]
 fn sandbox_end_to_end_killed_firecracker_is_unexpected() {
     let _vm = vm_lock();
     let scratch = Scratch::new("kill");
@@ -1294,7 +1276,7 @@ fn sandbox_end_to_end_killed_firecracker_is_unexpected() {
     let at = front.wait_for("sample-ran-ok", at, Duration::from_secs(30));
     // Anchored on the process name, so the pattern does not also match the
     // `sudo`/`sh -c` command lines that carry it.
-    in_vm("sudo pkill -f '^[^ ]*firecracker --id'");
+    on_host("sudo pkill -f '^[^ ]*firecracker --id'");
     let code = front.wait_exit(Duration::from_secs(120));
     let transcript = strip_ansi(&front.text());
     println!("----- kill transcript -----\n{transcript}\n----- end -----");
@@ -1322,21 +1304,26 @@ fn sandbox_end_to_end_killed_firecracker_is_unexpected() {
     assert_eq!(sign_status(&session, "unexpected_end"), "fired");
 }
 
-/// Nothing of a session is left in the VM: mounts, session dirs, VMM
-/// processes, shared memory, or an evidence folder that was not exported.
+/// Nothing of a session is left on the Linux host: mounts, session dirs,
+/// VMM processes, shared memory, or (in the Lima VM, whose runner exports
+/// to the Mac) an evidence folder that was not exported.
 fn assert_no_leftovers() {
-    let left = in_vm(
+    let evidence = if cfg!(target_os = "macos") {
+        "echo evidence:; sudo ls -A /var/lib/fuuin/sessions 2>/dev/null || true; "
+    } else {
+        "echo evidence:; "
+    };
+    let left = on_host(&format!(
         "echo mounts:; grep /run/fuuin /proc/mounts || true; \
          echo sessions:; sudo ls -A /run/fuuin 2>/dev/null || true; \
          echo procs:; pgrep -a 'firecracker|jailer' || true; \
          echo shm:; ls -A /dev/shm | grep '^fuuin-' || true; \
-         echo evidence:; sudo ls -A /var/lib/fuuin/sessions 2>/dev/null || true; \
-         echo end",
-    );
+         {evidence}echo end",
+    ));
     println!("----- post-run checks -----\n{left}----- end -----");
     assert_eq!(
         left.split_whitespace().collect::<Vec<_>>(),
         ["mounts:", "sessions:", "procs:", "shm:", "evidence:", "end"],
-        "leftovers in the VM"
+        "leftovers on the Linux host"
     );
 }

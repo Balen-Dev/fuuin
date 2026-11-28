@@ -2,5 +2,6 @@
 
 pub mod checkpoint;
 pub mod diff;
+pub mod image;
 pub mod sparse;
 pub mod symbols;

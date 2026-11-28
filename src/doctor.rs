@@ -61,8 +61,8 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
     match platform {
         Platform::MacOs => vec![
             check(
-                "Apple Silicon",
-                check_apple_silicon,
+                "Host architecture",
+                check_host_arch,
                 "sandbox mode needs an M-series Mac (nested virtualization is not available on Intel)",
             ),
             check(
@@ -101,9 +101,19 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
         ],
         Platform::Linux => vec![
             check(
+                "Host architecture",
+                check_host_arch,
+                "sandbox mode runs on aarch64 and x86_64 Linux hosts with KVM",
+            ),
+            check(
+                "WSL2",
+                check_wsl,
+                "on Windows, Fuuin runs inside the WSL2 distro as a Linux program (see README, Windows 11)",
+            ),
+            check(
                 "/dev/kvm present and accessible",
                 check_dev_kvm,
-                "enable virtualization in firmware and add your user to the kvm group: sudo usermod -aG kvm $USER (then log in again)",
+                "enable virtualization and make /dev/kvm accessible (the message above says how)",
             ),
             check("firecracker on PATH", check_firecracker, INSTALL_LINUX),
             check("jailer on PATH", check_jailer, INSTALL_LINUX),
@@ -111,6 +121,11 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
                 "Required tools",
                 check_required_tools,
                 "install the packages listed above with your package manager",
+            ),
+            check(
+                "Kernel symbol map",
+                check_kernel_map,
+                "generate the map for this architecture and rebuild fuuin (the message above names the script)",
             ),
             check("UFW forward policy", check_ufw, UFW_HINT),
             check(
@@ -131,11 +146,53 @@ fn check_unsupported() -> CheckResult {
     CheckResult::Fail("this platform cannot run the sandbox".into())
 }
 
-fn check_apple_silicon() -> CheckResult {
-    if cfg!(target_arch = "aarch64") {
-        CheckResult::Pass("aarch64".into())
+/// The guest runs on the host's architecture; guest artifacts exist for
+/// aarch64 and x86_64.
+pub fn check_host_arch() -> CheckResult {
+    match std::env::consts::ARCH {
+        arch @ ("aarch64" | "x86_64") => CheckResult::Pass(arch.into()),
+        other => CheckResult::Fail(format!("{other} is not supported")),
+    }
+}
+
+/// WSL2 shows itself in the kernel release (`microsoft`) or through the
+/// interop binfmt entry.
+pub fn wsl_from(osrelease: &str, interop_exists: bool) -> bool {
+    interop_exists || osrelease.to_ascii_lowercase().contains("microsoft")
+}
+
+/// True inside a WSL2 distro.
+pub fn is_wsl() -> bool {
+    let rel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    wsl_from(
+        &rel,
+        Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists(),
+    )
+}
+
+fn check_wsl() -> CheckResult {
+    if is_wsl() {
+        CheckResult::Pass("WSL2: Fuuin runs inside this distro as a Linux program".into())
     } else {
-        CheckResult::Fail("not aarch64".into())
+        CheckResult::Skip("not WSL".into())
+    }
+}
+
+/// What to do about a missing or inaccessible `/dev/kvm`.
+pub fn kvm_hint(wsl: bool) -> String {
+    if wsl {
+        "inside WSL2 /dev/kvm needs nested virtualization, on by default on Windows 11; on Windows 10 add nestedVirtualization=true under [wsl2] in %UserProfile%\\.wslconfig, run wsl --shutdown from Windows and open the distro again. WSL2 distros usually have no kvm group and no udev: run sudo chmod 666 /dev/kvm, and to keep it across restarts add command = chmod 666 /dev/kvm under [boot] in /etc/wsl.conf".to_string()
+    } else {
+        "enable virtualization in firmware and add your user to the kvm group: sudo usermod -aG kvm $USER (then log in again)".to_string()
+    }
+}
+
+/// The kernel map compiled in for this architecture must be a real one.
+fn check_kernel_map() -> CheckResult {
+    use crate::sandbox::runner::evidence::memory::symbols;
+    match symbols::embedded() {
+        Ok(_) => CheckResult::Pass(symbols::embedded_label()),
+        Err(e) => CheckResult::Fail(e),
     }
 }
 
@@ -352,11 +409,11 @@ fn check_unsaved_sessions() -> CheckResult {
 fn check_dev_kvm() -> CheckResult {
     let p = Path::new("/dev/kvm");
     if !p.exists() {
-        return CheckResult::Fail("/dev/kvm does not exist".into());
+        return CheckResult::Fail(format!("/dev/kvm does not exist; {}", kvm_hint(is_wsl())));
     }
     match File::open(p) {
         Ok(_) => CheckResult::Pass("accessible".into()),
-        Err(e) => CheckResult::Fail(format!("cannot open /dev/kvm: {e}")),
+        Err(e) => CheckResult::Fail(format!("cannot open /dev/kvm: {e}; {}", kvm_hint(is_wsl()))),
     }
 }
 
@@ -469,7 +526,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "Apple Silicon",
+                "Host architecture",
                 "macOS 15 or newer",
                 "limactl installed",
                 "Lima instance \"fuuin\"",
@@ -526,14 +583,67 @@ mod tests {
         assert_eq!(
             names,
             [
+                "Host architecture",
+                "WSL2",
                 "/dev/kvm present and accessible",
                 "firecracker on PATH",
                 "jailer on PATH",
                 "Required tools",
+                "Kernel symbol map",
                 "UFW forward policy",
                 "Leftovers from crashed sessions",
             ]
         );
         assert_eq!(checks_for(Platform::Unsupported).len(), 1);
+    }
+
+    #[test]
+    fn host_arch_check_accepts_both_guest_architectures() {
+        assert_eq!(
+            check_host_arch(),
+            CheckResult::Pass(std::env::consts::ARCH.to_string())
+        );
+        assert!(matches!(std::env::consts::ARCH, "aarch64" | "x86_64"));
+    }
+
+    #[test]
+    fn wsl_detection() {
+        assert!(wsl_from("5.15.167.4-microsoft-standard-WSL2", false));
+        assert!(wsl_from("6.6.87.2-Microsoft-standard-WSL2+", false));
+        assert!(wsl_from("6.6.0", true));
+        assert!(!wsl_from("6.6.0-arch1-1", false));
+        assert!(!wsl_from("", false));
+        let _ = is_wsl();
+    }
+
+    #[test]
+    fn kvm_hints() {
+        let wsl = kvm_hint(true);
+        assert!(wsl.contains(".wslconfig"), "{wsl}");
+        assert!(wsl.contains("nestedVirtualization=true"), "{wsl}");
+        assert!(wsl.contains("wsl --shutdown"), "{wsl}");
+        assert!(wsl.contains("chmod 666 /dev/kvm"), "{wsl}");
+        assert!(wsl.contains("/etc/wsl.conf"), "{wsl}");
+        assert!(!wsl.contains("usermod"), "{wsl}");
+        let native = kvm_hint(false);
+        assert!(native.contains("usermod -aG kvm"), "{native}");
+        assert!(!native.contains(".wslconfig"), "{native}");
+    }
+
+    #[test]
+    fn kernel_map_check_follows_the_embedded_map() {
+        use crate::sandbox::runner::evidence::memory::symbols;
+        match check_kernel_map() {
+            CheckResult::Pass(s) => {
+                assert!(!symbols::embedded_is_placeholder());
+                assert_eq!(s, symbols::embedded_label());
+            }
+            CheckResult::Fail(s) => {
+                assert!(symbols::embedded_is_placeholder());
+                assert!(s.contains("placeholder"), "{s}");
+                assert!(s.contains("guest/make-kernel-symbols-x86.sh"), "{s}");
+            }
+            CheckResult::Skip(s) => panic!("never skipped: {s}"),
+        }
     }
 }

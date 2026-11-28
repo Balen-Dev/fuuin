@@ -66,10 +66,10 @@ fn in_opt(r: Option<Range>, a: u64) -> bool {
     r.is_some_and(|r| contains(r, a))
 }
 
-/// A kernel iomem range must lie inside `GPA_BASE..GPA_BASE + 64 GiB` and
-/// be at most 1 GiB long.
-fn check_range(r: Range, what: &str) -> Result<(), String> {
-    let inside = r.0 >= GPA_BASE && r.1 < GPA_BASE + MAX_GPA_SPAN;
+/// A kernel iomem range must lie inside `base..base + 64 GiB` and be at
+/// most 1 GiB long.
+fn check_range(r: Range, what: &str, base: u64) -> Result<(), String> {
+    let inside = r.0 >= base && r.1 < base + MAX_GPA_SPAN;
     if !inside || r.1 - r.0 >= MAX_RANGE_BYTES {
         return Err(format!(
             "kernel map's {what} range {:#x}-{:#x} is outside guest RAM or too long",
@@ -97,7 +97,14 @@ struct Anchors {
 }
 
 impl KernelMap {
+    /// Parses a map of this host's guest layout (see [`GPA_BASE`]).
     pub fn parse(text: &str) -> Result<KernelMap, String> {
+        Self::parse_with_base(text, GPA_BASE)
+    }
+
+    /// Parses a map whose kernel ranges must lie in guest RAM starting at
+    /// `base`: 0 for an x86_64 guest, `0x8000_0000` for an aarch64 one.
+    pub fn parse_with_base(text: &str, base: u64) -> Result<KernelMap, String> {
         #[derive(PartialEq)]
         enum Sec {
             None,
@@ -145,7 +152,7 @@ impl KernelMap {
                         _ => continue,
                     };
                     if slot.is_none() {
-                        check_range((a, b), name)?;
+                        check_range((a, b), name, base)?;
                         *slot = Some((a, b));
                     }
                 }
@@ -295,29 +302,85 @@ fn split_code(kcode: Range, voff: u64, a: &Anchors) -> Result<(Range, Option<Ran
     Ok((kcode, None))
 }
 
-/// File name of the pinned kernel map, as `memory.json` records it.
-pub const EMBEDDED_NAME: &str = "kernel-symbols-aarch64.txt";
+/// The aarch64 guest's kernel map (`guest/kernel-symbols-aarch64.txt`,
+/// produced by `guest/make-kernel-symbols.sh`) and its pin from
+/// `guest/PINNED.md`; a unit test checks the text against the pin.
+pub const MAP_AARCH64: &str = include_str!("../../../../../guest/kernel-symbols-aarch64.txt");
+pub const PIN_AARCH64: &str = "3957ab1c9ada5a37550407f861de3319f27e11eda91b44b091523cf8daa8079f";
 
-/// SHA-256 of the embedded map, pinned next to the kernel in
-/// `guest/PINNED.md`; a unit test checks the embedded text against it.
-pub const EMBEDDED_SHA256: &str =
-    "3957ab1c9ada5a37550407f861de3319f27e11eda91b44b091523cf8daa8079f";
+/// The x86_64 guest's kernel map (`guest/kernel-symbols-x86_64.txt`,
+/// produced by `guest/make-kernel-symbols-x86.sh` on an x86_64 Linux host
+/// with KVM). Until that script has run the file is a placeholder (see
+/// [`is_placeholder`]) and the pin is `None`; a unit test enforces that
+/// the two agree.
+pub const MAP_X86_64: &str = include_str!("../../../../../guest/kernel-symbols-x86_64.txt");
+pub const PIN_X86_64: Option<&str> = None;
 
-/// The kernel map of the pinned aarch64 guest, compiled into the binary
-/// (`guest/kernel-symbols-aarch64.txt`, produced by
-/// `guest/make-kernel-symbols.sh`). Every build carries the map, so a
-/// memory check never runs without it.
-pub const EMBEDDED: &str = include_str!("../../../../../guest/kernel-symbols-aarch64.txt");
+/// First line prefix of a placeholder map file.
+pub const PLACEHOLDER_MARK: &str = "# placeholder";
 
-/// Parses the embedded map. It is pinned text, but it still goes through
-/// the bounded parser.
-pub fn embedded() -> Result<KernelMap, String> {
-    KernelMap::parse(EMBEDDED)
+/// File name of this host's kernel map, as `memory.json` records it.
+pub const EMBEDDED_NAME: &str = if cfg!(target_arch = "x86_64") {
+    "kernel-symbols-x86_64.txt"
+} else {
+    "kernel-symbols-aarch64.txt"
+};
+
+/// SHA-256 pin of this host's map; `None` while the map is a placeholder.
+pub const EMBEDDED_SHA256: Option<&str> = if cfg!(target_arch = "x86_64") {
+    PIN_X86_64
+} else {
+    Some(PIN_AARCH64)
+};
+
+/// The kernel map of this host's guest, compiled into the binary. Both maps
+/// are always compiled in so tests cover both on any host; the guest runs
+/// on the host's architecture, which selects this one.
+pub const EMBEDDED: &str = if cfg!(target_arch = "x86_64") {
+    MAP_X86_64
+} else {
+    MAP_AARCH64
+};
+
+/// True for a map file that is only a placeholder (its first line starts
+/// with [`PLACEHOLDER_MARK`]). A placeholder never parses as a map.
+pub fn is_placeholder(text: &str) -> bool {
+    text.lines()
+        .next()
+        .is_some_and(|l| l.trim_start().starts_with(PLACEHOLDER_MARK))
 }
 
-/// `memory.json`'s `symbols` value for the embedded map.
+/// True when this host's embedded map is a placeholder.
+pub fn embedded_is_placeholder() -> bool {
+    is_placeholder(EMBEDDED)
+}
+
+/// Parses a map text for a guest whose RAM starts at `base`, refusing a
+/// placeholder with a message that names the script to run.
+pub fn embedded_from(text: &str, base: u64) -> Result<KernelMap, String> {
+    if is_placeholder(text) {
+        return Err(
+            "the x86_64 kernel map is a placeholder: run guest/make-kernel-symbols-x86.sh \
+             on an x86_64 Linux host with KVM"
+                .to_string(),
+        );
+    }
+    KernelMap::parse_with_base(text, base)
+}
+
+/// Parses this host's embedded map. It is pinned text, but it still goes
+/// through the bounded parser; a placeholder is an error.
+pub fn embedded() -> Result<KernelMap, String> {
+    embedded_from(EMBEDDED, GPA_BASE)
+}
+
+/// `memory.json`'s `symbols` value for the embedded map: its file name and
+/// the SHA-256 of the text actually compiled in (so a freshly generated,
+/// not yet pinned map labels itself truthfully).
 pub fn embedded_label() -> String {
-    format!("{EMBEDDED_NAME} sha256={EMBEDDED_SHA256}")
+    use sha2::{Digest, Sha256};
+    let sha = format!("{:x}", Sha256::digest(EMBEDDED.as_bytes()));
+    format!("{EMBEDDED_NAME} sha256={sha}")
 }
 
 #[cfg(test)]
@@ -469,12 +532,50 @@ ffff800009c90000 D _sdata\n";
             "80200000-813bffff : Kernel code",
             "10200000-113bffff : Kernel code",
         );
-        assert!(KernelMap::parse(&low).unwrap_err().contains("Kernel code"));
+        assert!(
+            KernelMap::parse_with_base(&low, 0x8000_0000)
+                .unwrap_err()
+                .contains("Kernel code")
+        );
+        assert!(KernelMap::parse_with_base(&low, 0).is_ok());
         let high = MAP.replace(
             "81860000-818fffff : Kernel bss",
             "1081860000-10818fffff : Kernel bss",
         );
         assert!(KernelMap::parse(&high).unwrap_err().contains("Kernel bss"));
+    }
+
+    /// The shape of the x86_64 guest kernel (6.1.155, loaded at 16 MiB, RAM
+    /// from 0): four iomem lines, `_text` and `_stext` at the same address.
+    const X86: &str = "# iomem\n\
+00001000-0009fbff : System RAM\n\
+00100000-bfffffff : System RAM\n\
+  01000000-01e01fff : Kernel code\n\
+  02000000-02248fff : Kernel rodata\n\
+  02400000-0252b0ff : Kernel data\n\
+  027ea000-029fffff : Kernel bss\n\
+# kallsyms\n\
+ffffffff81000000 T _text\n\
+ffffffff81000000 T _stext\n\
+ffffffff81000040 T secondary_startup_64\n\
+ffffffff81e00932 T _etext\n\
+ffffffff82000000 D __start_rodata\n\
+ffffffff82249000 D __end_rodata\n\
+ffffffff82400000 D _sdata\n";
+
+    #[test]
+    fn x86_layout_with_four_iomem_lines_parses() {
+        let m = KernelMap::parse_with_base(X86, 0).unwrap();
+        assert_eq!(m.virt_to_phys(0xffff_ffff_8100_0000), Some(0x100_0000));
+        assert_eq!(m.region(0x100_0000), Region::Code);
+        assert_eq!(m.region(0x1e0_2000), Region::Other);
+        assert_eq!(m.region(0x200_0000), Region::Rodata);
+        assert_eq!(m.region(0x240_0000), Region::Data);
+        assert_eq!(m.region(0x27e_a000), Region::Bss);
+        assert_eq!(m.kernel_bounds(), (0x100_0000, 0x29f_ffff));
+        let d = m.describe(0x100_0040);
+        assert!(d.contains("secondary_startup_64"), "{d}");
+        assert!(KernelMap::parse_with_base(X86, 0x8000_0000).is_err());
     }
 
     #[test]
@@ -573,18 +674,68 @@ ffff800009c90000 D _sdata\n";
     }
 
     #[test]
-    fn embedded_map_matches_its_pin_and_parses() {
+    fn x86_64_map_is_either_the_placeholder_or_pinned_and_real() {
+        use sha2::{Digest, Sha256};
+        if is_placeholder(MAP_X86_64) {
+            assert!(PIN_X86_64.is_none(), "a placeholder map must not be pinned");
+            assert!(embedded_from(MAP_X86_64, 0).is_err());
+        } else {
+            let pin = PIN_X86_64.expect("a real x86_64 map must be pinned (PIN_X86_64)");
+            let sha = format!("{:x}", Sha256::digest(MAP_X86_64.as_bytes()));
+            assert_eq!(sha, pin, "guest/kernel-symbols-x86_64.txt changed: re-pin");
+            let m = KernelMap::parse_with_base(MAP_X86_64, 0).unwrap();
+            // The x86_64 vmlinux loads at 16 MiB and `_stext` is `_text`.
+            assert_eq!(m.virt_to_phys(0xffff_ffff_8100_0000), Some(0x100_0000));
+            assert_eq!(m.region(0x100_0000), Region::Code);
+        }
+    }
+
+    #[test]
+    fn placeholder_is_never_a_map() {
+        let text = "# placeholder: no map here\n# second line\n";
+        assert!(is_placeholder(text));
+        assert!(KernelMap::parse_with_base(text, 0).is_err());
+        let err = embedded_from(text, 0).unwrap_err();
+        assert!(err.contains("placeholder"), "{err}");
+        assert!(err.contains("guest/make-kernel-symbols-x86.sh"), "{err}");
+        assert!(!is_placeholder(MAP_AARCH64));
+        assert!(!is_placeholder(""));
+        assert!(!is_placeholder("# iomem\n"));
+    }
+
+    #[test]
+    fn embedded_name_and_pin_follow_the_host() {
+        assert_eq!(
+            EMBEDDED_NAME,
+            format!("kernel-symbols-{}.txt", std::env::consts::ARCH)
+        );
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(EMBEDDED, MAP_X86_64);
+            assert_eq!(EMBEDDED_SHA256, PIN_X86_64);
+        } else {
+            assert_eq!(EMBEDDED, MAP_AARCH64);
+            assert_eq!(EMBEDDED_SHA256, Some(PIN_AARCH64));
+        }
+        assert_eq!(embedded_is_placeholder(), is_placeholder(EMBEDDED));
+        assert_eq!(embedded().is_err(), embedded_is_placeholder());
+    }
+
+    #[test]
+    fn embedded_label_is_the_text_hash_not_the_pin() {
         use sha2::{Digest, Sha256};
         let sha = format!("{:x}", Sha256::digest(EMBEDDED.as_bytes()));
+        assert_eq!(embedded_label(), format!("{EMBEDDED_NAME} sha256={sha}"));
+    }
+
+    #[test]
+    fn aarch64_map_matches_its_pin_and_parses() {
+        use sha2::{Digest, Sha256};
+        let sha = format!("{:x}", Sha256::digest(MAP_AARCH64.as_bytes()));
         assert_eq!(
-            sha, EMBEDDED_SHA256,
+            sha, PIN_AARCH64,
             "guest/kernel-symbols-aarch64.txt changed: re-pin"
         );
-        assert_eq!(
-            embedded_label(),
-            format!("kernel-symbols-aarch64.txt sha256={EMBEDDED_SHA256}")
-        );
-        let m = embedded().unwrap();
+        let m = embedded_from(MAP_AARCH64, 0x8000_0000).unwrap();
         // The arm64 guest: `_stext` at the start of `Kernel code`, `_etext`
         // splitting code from rodata (no `__end_rodata` in its kallsyms).
         let (lo, hi) = m.kernel_bounds();

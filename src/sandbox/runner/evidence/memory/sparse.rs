@@ -7,8 +7,39 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
 pub const PAGE: u64 = 4096;
-/// Guest physical address of memory file offset 0.
-pub const GPA_BASE: u64 = 0x8000_0000;
+
+/// Guest architecture, which fixes where Firecracker puts guest RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    Aarch64,
+    X86_64,
+}
+
+/// The guest runs on the host's architecture.
+pub const HOST: Arch = if cfg!(target_arch = "x86_64") {
+    Arch::X86_64
+} else {
+    Arch::Aarch64
+};
+
+/// Guest physical address of memory file offset 0 for `arch`: Firecracker's
+/// `DRAM_MEM_START` on aarch64, and 0 on x86_64.
+pub const fn gpa_base(arch: Arch) -> u64 {
+    match arch {
+        Arch::Aarch64 => 0x8000_0000,
+        Arch::X86_64 => 0,
+    }
+}
+
+/// Guest physical address of memory file offset 0 on this host.
+pub const GPA_BASE: u64 = gpa_base(HOST);
+
+/// x86_64 only: Firecracker (v1.18.0, `MMIO32_MEM_START`) keeps the last
+/// 1 GiB below 4 GiB for 32-bit MMIO. Guest RAM beyond 3 GiB continues at
+/// 4 GiB while the snapshot file stays contiguous, so file offsets from
+/// `X86_64_GAP_START` map to addresses from `X86_64_GAP_END`.
+pub const X86_64_GAP_START: u64 = 0xc000_0000;
+pub const X86_64_GAP_END: u64 = 0x1_0000_0000;
 
 /// `(offset, len)` of every data extent, sorted and merged.
 pub fn data_extents(file: &File) -> io::Result<Vec<(u64, u64)>> {
@@ -70,12 +101,32 @@ pub fn read_page(file: &File, offset: u64) -> io::Result<[u8; 4096]> {
     Ok(buf)
 }
 
+/// Guest physical address of a memory file offset on this host.
 pub fn gpa_of(offset: u64) -> u64 {
-    GPA_BASE + offset
+    gpa_of_with(offset, HOST)
 }
 
+/// Memory file offset of a guest physical address on this host; `None`
+/// below RAM or inside the x86_64 MMIO gap.
 pub fn offset_of(gpa: u64) -> Option<u64> {
-    gpa.checked_sub(GPA_BASE)
+    offset_of_with(gpa, HOST)
+}
+
+pub fn gpa_of_with(offset: u64, arch: Arch) -> u64 {
+    match arch {
+        Arch::Aarch64 => gpa_base(arch) + offset,
+        Arch::X86_64 if offset >= X86_64_GAP_START => X86_64_GAP_END + (offset - X86_64_GAP_START),
+        Arch::X86_64 => offset,
+    }
+}
+
+pub fn offset_of_with(gpa: u64, arch: Arch) -> Option<u64> {
+    match arch {
+        Arch::Aarch64 => gpa.checked_sub(gpa_base(arch)),
+        Arch::X86_64 if gpa >= X86_64_GAP_END => Some(X86_64_GAP_START + (gpa - X86_64_GAP_END)),
+        Arch::X86_64 if gpa >= X86_64_GAP_START => None,
+        Arch::X86_64 => Some(gpa),
+    }
 }
 
 #[cfg(test)]
@@ -132,9 +183,37 @@ mod tests {
 
     #[test]
     fn gpa_mapping() {
-        assert_eq!(gpa_of(0x20_0000), 0x8020_0000);
-        assert_eq!(offset_of(0x7fff_f000), None);
-        assert_eq!(offset_of(0x8020_0000), Some(0x20_0000));
+        assert_eq!(gpa_of(0), GPA_BASE);
+        assert_eq!(offset_of(GPA_BASE + 0x20_0000), Some(0x20_0000));
+        assert_eq!(gpa_of_with(0x20_0000, Arch::Aarch64), 0x8020_0000);
+        assert_eq!(offset_of_with(0x7fff_f000, Arch::Aarch64), None);
+        assert_eq!(offset_of_with(0x8020_0000, Arch::Aarch64), Some(0x20_0000));
+    }
+
+    #[test]
+    fn x86_64_offsets_skip_the_32bit_gap() {
+        assert_eq!(gpa_of_with(0, Arch::X86_64), 0);
+        assert_eq!(gpa_of_with(0x100_0000, Arch::X86_64), 0x100_0000);
+        assert_eq!(gpa_of_with(0xbfff_f000, Arch::X86_64), 0xbfff_f000);
+        assert_eq!(gpa_of_with(0xc000_0000, Arch::X86_64), 0x1_0000_0000);
+        assert_eq!(gpa_of_with(0xc000_1000, Arch::X86_64), 0x1_0000_1000);
+        assert_eq!(offset_of_with(0xbfff_f000, Arch::X86_64), Some(0xbfff_f000));
+        assert_eq!(offset_of_with(0xc000_0000, Arch::X86_64), None);
+        assert_eq!(offset_of_with(0xf000_0000, Arch::X86_64), None);
+        assert_eq!(
+            offset_of_with(0x1_0000_0000, Arch::X86_64),
+            Some(0xc000_0000)
+        );
+        assert_eq!(gpa_of_with(0, Arch::Aarch64), 0x8000_0000);
+        assert_eq!(gpa_base(Arch::X86_64), 0);
+        assert_eq!(gpa_base(Arch::Aarch64), 0x8000_0000);
+        let host = if cfg!(target_arch = "x86_64") {
+            Arch::X86_64
+        } else {
+            Arch::Aarch64
+        };
+        assert_eq!(HOST, host);
+        assert_eq!(GPA_BASE, gpa_base(host));
     }
 
     #[test]

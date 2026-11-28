@@ -7,7 +7,7 @@
 # Idempotent: packages whose tools are present are not reinstalled, and pinned
 # binaries already present at the right version are kept.
 #
-# Usage: scripts/install-linux.sh [--release [--version X.Y.Z]] [--dry-run]
+# Usage: scripts/install-linux.sh [--release [--version X.Y.Z]] [--dry-run] [--no-doctor]
 #
 # --release downloads over public HTTPS with curl (no login). Without
 # --version it installs the version in the Cargo.toml next to this script, or
@@ -135,9 +135,21 @@ as_root() {
   if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
 
+is_wsl() {
+  grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]
+}
+
 check_kvm() {
-  [ -e /dev/kvm ] || die "/dev/kvm does not exist. Enable virtualization (VT-x/AMD-V) in firmware and load the kvm module (modprobe kvm_intel or kvm_amd)."
+  if [ ! -e /dev/kvm ]; then
+    if is_wsl; then
+      die "/dev/kvm does not exist inside WSL2: nested virtualization is off. Windows 11 has it on by default. On Windows 10 add [wsl2] nestedVirtualization=true to %UserProfile%\\.wslconfig, run wsl --shutdown from Windows and open the distro again."
+    fi
+    die "/dev/kvm does not exist. Enable virtualization (VT-x/AMD-V) in firmware and load the kvm module (modprobe kvm_intel or kvm_amd)."
+  fi
   if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+    if is_wsl; then
+      die "/dev/kvm is not readable and writable by $(id -un). WSL2 distros usually have no kvm group and no udev: run sudo chmod 666 /dev/kvm, and to keep it across restarts add command = chmod 666 /dev/kvm under [boot] in /etc/wsl.conf. Then rerun."
+    fi
     die "/dev/kvm is not readable and writable by $(id -un). Join the kvm group: sudo usermod -aG kvm \"$(id -un)\" then log out and in again, and rerun."
   fi
 }
@@ -209,20 +221,22 @@ install_fuuin_release() {
 }
 
 usage() {
-  echo "Usage: $0 [--release [--version X.Y.Z]] [--dry-run]"
+  echo "Usage: $0 [--release [--version X.Y.Z]] [--dry-run] [--no-doctor]"
   echo "  --release        download the prebuilt fuuin from the GitHub release instead of building"
   echo "  --version X.Y.Z  release version for --release (default: the version in Cargo.toml, else the latest release)"
   echo "  --dry-run        print the plan and change nothing"
+  echo "  --no-doctor      skip the fuuin --doctor run at the end (CI runs it separately)"
 }
 
 main() {
-  local root release=0 dry=0 version="" arch
+  local root release=0 dry=0 version="" arch doctor=1
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   while [ $# -gt 0 ]; do
     case "$1" in
       --release) release=1 ;;
       --version) shift; version="${1:-}"; [ -n "$version" ] || die "--version needs a value" ;;
       --dry-run) dry=1 ;;
+      --no-doctor) doctor=0 ;;
       -h | --help) usage; exit 0 ;;
       *) usage >&2; die "unknown argument: $1" ;;
     esac
@@ -250,7 +264,7 @@ main() {
     else
       say "cargo build --release in $root and install to $BIN_DIR/fuuin"
     fi
-    say "run fuuin --doctor"
+    [ "$doctor" -eq 1 ] && say "run fuuin --doctor"
     exit 0
   fi
 
@@ -269,10 +283,12 @@ main() {
   fi
 
   case "$arch" in
-    x86_64) echo "note: the guest artifacts are published for aarch64 only; --sandbox on x86_64 will say so. Hash mode (fuuin --check FILE) works regardless." ;;
+    x86_64) echo "note: the x86_64 guest artifacts come from the guest-x86_64-v1 release; the first --sandbox run downloads them." ;;
   esac
 
-  "$BIN_DIR/fuuin" --doctor
+  if [ "$doctor" -eq 1 ]; then
+    "$BIN_DIR/fuuin" --doctor
+  fi
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

@@ -3,13 +3,15 @@
 # the pinned kernel and rootfs, by booting the guest once inside the Lima VM
 # with `fuuin __kernel-symbols`. Run on the Mac after scripts/install-macos.sh
 # (the VM's /usr/local/bin/fuuin must be a build that has the command).
+# The x86_64 map is produced by its sibling, make-kernel-symbols-x86.sh, on an
+# x86_64 Linux host with KVM.
 #
 # The runner fetches the guest artifacts as usual: from its cache, from the
 # release named by GUEST_RELEASE_TAG, or from FUUIN_ASSET_DIR when set (a
 # directory inside the VM holding the artifacts), which is passed through.
 #
 # Writes guest/kernel-symbols-aarch64.txt, which is committed and compiled
-# into the binary (EMBEDDED in src/sandbox/runner/evidence/memory/symbols.rs),
+# into the binary (MAP_AARCH64 in src/sandbox/runner/evidence/memory/symbols.rs),
 # and prints the sha256 and size to paste into guest/PINNED.md and
 # EMBEDDED_SHA256 there; a unit test checks the file against that pin.
 # The runner's parser needs only the `Kernel code` and `Kernel data` iomem
@@ -63,6 +65,6 @@ SIZE="$(wc -c < "$DEST" | tr -d ' ')"
 echo "make-kernel-symbols: wrote $DEST"
 echo "sha256: $SHA"
 echo "size:   $SIZE bytes"
-echo "Paste the sha256 into EMBEDDED_SHA256 (src/sandbox/runner/evidence/memory/symbols.rs)"
+echo "Paste the sha256 into PIN_AARCH64 (src/sandbox/runner/evidence/memory/symbols.rs)"
 echo "and the sha256 and size into guest/PINNED.md (Kernel symbol map), then rebuild:"
 echo "the map is compiled into the binary (scripts/install-macos.sh rebuilds the VM's)."

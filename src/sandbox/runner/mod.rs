@@ -674,6 +674,7 @@ fn session_main(
                     let sha256 = crate::hash::sha256_file(&opts.sample)?;
                     let m = evidence::meta::Meta {
                         fuuin_version: crate::fuuin_version().to_string(),
+                        arch: std::env::consts::ARCH.to_string(),
                         session_id: sess.id().to_string(),
                         name: spec.name.clone(),
                         sample: evidence::meta::SampleMeta {
@@ -1419,9 +1420,11 @@ fn no_symbols_console_note(err: &str) -> String {
     )
 }
 
-/// Builds the checkpointer from the kernel Image bytes and the embedded
-/// symbol map. A map that does not parse (not expected: a unit test pins
-/// the embedded text) is a note, and the check runs without it.
+/// Builds the checkpointer from the kernel image bytes (laid out as guest
+/// RAM holds them, see `memory::image`) and the embedded symbol map. A
+/// map that does not parse (not expected: a unit test pins the embedded
+/// text) is a note, and the check runs without it; so is an image whose
+/// layout cannot be read, and the baseline then has only the login pages.
 fn start_memory_check<'a>(
     opts: &RunOpts,
     image: Vec<u8>,
@@ -1430,7 +1433,16 @@ fn start_memory_check<'a>(
     cap_mib: u64,
     notes: &mut Vec<String>,
 ) -> evidence::memory::checkpoint::Checkpointer<'a> {
-    use evidence::memory::{checkpoint::Checkpointer, symbols};
+    use evidence::memory::{checkpoint::Checkpointer, image, symbols};
+    let (image_load_gpa, image) = match image::flatten(&image) {
+        Ok(laid_out) => laid_out,
+        Err(e) => {
+            let msg = format!("kernel image not usable as the memory baseline: {e}");
+            note(crate::ui::report::sanitize(&msg));
+            notes.push(msg);
+            (evidence::memory::checkpoint::IMAGE_LOAD_GPA, Vec::new())
+        }
+    };
     let (map, label) = match symbols::embedded() {
         Ok(m) => (Some(m), Some(symbols::embedded_label())),
         Err(e) => {
@@ -1444,7 +1456,7 @@ fn start_memory_check<'a>(
         snap_dir,
         cap_mib << 20,
         u64::from(opts.mem_mib) << 20,
-        image,
+        (image_load_gpa, image),
         map,
         opts.memory_check,
     );

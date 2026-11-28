@@ -49,7 +49,7 @@ use crate::tree::Pids;
 /// unistd.h, as generated into arm64's unistd_64.h). aarch64 has no `open`,
 /// `unlink`, `rename`, `chmod` or `fork`: the `at` forms are the real ones.
 /// `mprotect` is only traced with `PROT_EXEC` in its protection argument.
-pub const SYSCALLS: &[(&str, u32)] = &[
+pub const SYSCALLS_AARCH64: &[(&str, u32)] = &[
     // Process.
     ("execve", 221),
     ("execveat", 281),
@@ -96,9 +96,107 @@ pub const SYSCALLS: &[(&str, u32)] = &[
     ("process_vm_writev", 271),
 ];
 
-const NR_EXECVE: u32 = 221;
-const NR_EXECVEAT: u32 = 281;
-const NR_MPROTECT: u32 = 226;
+/// The traced syscalls and their x86_64 numbers (arch/x86/entry/syscalls/
+/// syscall_64.tbl, kernel 6.1): the aarch64 set plus the legacy calls x86_64
+/// still has (`open`, `unlink`, `fork` and the like, which an old libc or a
+/// hand-written sample uses next to the `at` forms) and `accept`. Only the
+/// 64-bit ABI is traced: the guest kernel's 32-bit compat ABI (`int 0x80`,
+/// 32-bit ELFs, `AUDIT_ARCH_I386`) has its own numbers and is not covered
+/// by these rules yet.
+pub const SYSCALLS_X86_64: &[(&str, u32)] = &[
+    // Process.
+    ("execve", 59),
+    ("execveat", 322),
+    ("ptrace", 101),
+    ("kill", 62),
+    ("tkill", 200),
+    ("prctl", 157),
+    ("setuid", 105),
+    ("setgid", 106),
+    ("setresuid", 117),
+    ("setresgid", 119),
+    ("setsid", 112),
+    ("fork", 57),
+    ("vfork", 58),
+    // Files.
+    ("open", 2),
+    ("openat", 257),
+    ("openat2", 437),
+    ("creat", 85),
+    ("unlink", 87),
+    ("unlinkat", 263),
+    ("rename", 82),
+    ("renameat", 264),
+    ("renameat2", 316),
+    ("link", 86),
+    ("linkat", 265),
+    ("symlink", 88),
+    ("symlinkat", 266),
+    ("chmod", 90),
+    ("fchmodat", 268),
+    ("chown", 92),
+    ("fchownat", 260),
+    ("mkdir", 83),
+    ("rmdir", 84),
+    ("access", 21),
+    ("readlink", 89),
+    ("mknod", 133),
+    ("mount", 165),
+    ("umount2", 166),
+    ("memfd_create", 319),
+    ("truncate", 76),
+    ("ftruncate", 77),
+    // Network.
+    ("socket", 41),
+    ("connect", 42),
+    ("bind", 49),
+    ("listen", 50),
+    ("accept", 43),
+    ("accept4", 288),
+    ("sendto", 44),
+    ("sendmsg", 46),
+    // Kernel-facing.
+    ("init_module", 175),
+    ("finit_module", 313),
+    ("bpf", 321),
+    ("perf_event_open", 298),
+    ("kexec_load", 246),
+    ("reboot", 169),
+    ("mprotect", 10),
+    ("process_vm_writev", 311),
+];
+
+/// The table of the architecture this helper is built for: the guest runs
+/// on the host's architecture, so the helper traces its own.
+pub const SYSCALLS: &[(&str, u32)] = if cfg!(target_arch = "x86_64") {
+    SYSCALLS_X86_64
+} else {
+    SYSCALLS_AARCH64
+};
+
+/// Name of the architecture whose table and audit arch value are built in.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const ARCH: &str = if cfg!(target_arch = "x86_64") {
+    "x86_64"
+} else {
+    "aarch64"
+};
+
+const NR_EXECVE: u32 = if cfg!(target_arch = "x86_64") {
+    59
+} else {
+    221
+};
+const NR_EXECVEAT: u32 = if cfg!(target_arch = "x86_64") {
+    322
+} else {
+    281
+};
+const NR_MPROTECT: u32 = if cfg!(target_arch = "x86_64") {
+    10
+} else {
+    226
+};
 /// `PROT_EXEC` (asm-generic/mman-common.h).
 const PROT_EXEC: u32 = 0x4;
 
@@ -149,8 +247,14 @@ const AUDIT_ARCH: u32 = 11;
 const AUDIT_ARG2: u32 = 202;
 const AUDIT_EQUAL: u32 = 0x4000_0000;
 const AUDIT_BIT_MASK: u32 = 0x0800_0000;
-/// `EM_AARCH64 (183) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`.
-const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+/// The audit arch value of this helper's architecture:
+/// `EM_AARCH64 (183) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE` or
+/// `EM_X86_64 (62) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`.
+const AUDIT_ARCH_NATIVE: u32 = if cfg!(target_arch = "x86_64") {
+    0xC000_003E
+} else {
+    0xC000_00B7
+};
 const AUDIT_BITMASK_SIZE: usize = 64;
 const AUDIT_MAX_FIELDS: usize = 64;
 /// `sizeof(struct audit_status)` and `sizeof(struct audit_rule_data)`.
@@ -182,7 +286,7 @@ const MAX_ARGV_JSON: usize = 24 * 1024;
 /// dropped `EXECVE` records of the event.
 const MARK_ARGV_TRUNCATED: u16 = u16::MAX;
 
-/// The name of an aarch64 syscall number in [`SYSCALLS`].
+/// The name of a syscall number of this architecture in [`SYSCALLS`].
 fn name_of(nr: u32) -> Option<&'static str> {
     SYSCALLS.iter().find(|&&(_, n)| n == nr).map(|&(s, _)| s)
 }
@@ -1002,9 +1106,9 @@ fn rule(nrs: &[u32], fields: &[(u32, u32, u32)]) -> Vec<u8> {
     w.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
-const ARCH_FIELD: (u32, u32, u32) = (AUDIT_ARCH, AUDIT_EQUAL, AUDIT_ARCH_AARCH64);
+const ARCH_FIELD: (u32, u32, u32) = (AUDIT_ARCH, AUDIT_EQUAL, AUDIT_ARCH_NATIVE);
 
-/// Every traced syscall but `mprotect`, aarch64 only.
+/// Every traced syscall but `mprotect`, this architecture only.
 fn main_rule() -> Vec<u8> {
     let nrs: Vec<u32> = SYSCALLS
         .iter()
@@ -1426,8 +1530,38 @@ mod tests {
         "type=EOE msg=audit(1795269732.001:2060): ",
     ];
 
+    /// The host's audit arch value as the kernel prints it.
+    fn native_arch() -> String {
+        format!("{AUDIT_ARCH_NATIVE:x}")
+    }
+
+    /// A fixture written with aarch64 numbers (`arch=c00000b7 syscall=56`)
+    /// rewritten with this host's: the tests then pass on either
+    /// architecture, each against its own table.
+    fn native(text: &str) -> String {
+        let mut out = text.replace("arch=c00000b7", &format!("arch={}", native_arch()));
+        let host = |name: &str| SYSCALLS.iter().find(|(s, _)| *s == name).map(|&(_, n)| n);
+        for &(name, a64) in SYSCALLS_AARCH64 {
+            let from = format!("syscall={a64} ");
+            if out.contains(&from) {
+                let to = format!("syscall={} ", host(name).expect(name));
+                out = out.replace(&from, &to);
+            }
+        }
+        out
+    }
+
+    /// The host's number of a traced syscall name.
+    fn nr_of(name: &str) -> u32 {
+        SYSCALLS
+            .iter()
+            .find(|(s, _)| *s == name)
+            .map(|&(_, n)| n)
+            .expect(name)
+    }
+
     fn records(lines: &[&str]) -> Vec<Record> {
-        lines.iter().map(|l| parse_record(l)).collect()
+        lines.iter().map(|l| parse_record(&native(l))).collect()
     }
 
     fn line_of(lines: &[&str]) -> SysLine {
@@ -1444,6 +1578,10 @@ mod tests {
         assert_eq!(r.ty, AUDIT_SYSCALL);
         assert_eq!(r.serial, 2041);
         assert_eq!(r.get("arch"), Some("c00000b7"));
+        assert_eq!(
+            parse_record(&native(OPENAT[0])).get("arch").unwrap(),
+            native_arch()
+        );
         assert_eq!(parse_record(OPENAT[5]).ty, AUDIT_EOE);
         // The netlink form: the type is the nlmsg_type, the text has no prefix.
         let raw = OPENAT[1].split_once("msg=").unwrap().1;
@@ -1453,7 +1591,7 @@ mod tests {
 
         let l = line(OPENAT);
         assert_eq!(l.syscall, "openat");
-        assert_eq!(l.nr, 56);
+        assert_eq!(l.nr, nr_of("openat"));
         assert_eq!(l.args, ["0xffffff9c", "0xaaaae2f0", "0x241", "0x1b6"]);
         assert_eq!(l.ret, 3);
         assert!(l.success);
@@ -1472,7 +1610,7 @@ mod tests {
     fn execve_fills_argv() {
         let l = line(EXECVE);
         assert_eq!(l.syscall, "execve");
-        assert_eq!(l.nr, 221);
+        assert_eq!(l.nr, nr_of("execve"));
         assert_eq!(
             l.argv.as_deref(),
             Some(&["/bin/sh".to_string(), "-c".into(), "echo hi".into()][..])
@@ -1522,7 +1660,7 @@ mod tests {
     fn connect_decodes_sockaddr() {
         let l = line(CONNECT);
         assert_eq!(l.syscall, "connect");
-        assert_eq!(l.nr, 203);
+        assert_eq!(l.nr, nr_of("connect"));
         assert_eq!(l.ret, -111);
         assert!(!l.success);
         let sa = l.sockaddr.expect("sockaddr");
@@ -1691,8 +1829,73 @@ mod tests {
     }
 
     #[test]
+    fn x86_64_table_has_the_legacy_calls() {
+        let nr = |n: &str| {
+            SYSCALLS_X86_64
+                .iter()
+                .find(|(s, _)| *s == n)
+                .map(|&(_, nr)| nr)
+        };
+        // Spot checks against arch/x86/entry/syscalls/syscall_64.tbl (v6.1).
+        assert_eq!(nr("open"), Some(2));
+        assert_eq!(nr("unlink"), Some(87));
+        assert_eq!(nr("fork"), Some(57));
+        assert_eq!(nr("vfork"), Some(58));
+        assert_eq!(nr("execve"), Some(59));
+        assert_eq!(nr("execveat"), Some(322));
+        assert_eq!(nr("mprotect"), Some(10));
+        assert_eq!(nr("accept"), Some(43));
+        assert_eq!(nr("openat"), Some(257));
+        assert_eq!(nr("openat2"), Some(437));
+        assert_eq!(nr("process_vm_writev"), Some(311));
+        for legacy in [
+            "open", "creat", "unlink", "rename", "link", "symlink", "chmod", "chown", "mkdir",
+            "rmdir", "access", "readlink", "mknod", "fork", "vfork", "accept",
+        ] {
+            assert!(nr(legacy).is_some(), "{legacy} is traced on x86_64");
+        }
+        // Every aarch64 call is traced on x86_64 too.
+        for &(name, _) in SYSCALLS_AARCH64 {
+            assert!(nr(name).is_some(), "{name} is in the x86_64 table");
+        }
+        assert_eq!(SYSCALLS_X86_64.len(), 56, "40 shared, 15 legacy, accept");
+        let mut seen = std::collections::HashSet::new();
+        for &(name, n) in SYSCALLS_X86_64 {
+            assert!(seen.insert(n), "duplicate number for {name}");
+            assert!(n < 64 * 32, "{name} fits the rule bitmap");
+        }
+    }
+
+    #[test]
+    fn name_of_uses_the_host_table() {
+        assert_eq!(name_of(NR_EXECVE), Some("execve"));
+        assert_eq!(name_of(NR_EXECVEAT), Some("execveat"));
+        assert_eq!(name_of(NR_MPROTECT), Some("mprotect"));
+        assert_eq!(name_of(u32::MAX), None);
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(SYSCALLS.len(), SYSCALLS_X86_64.len());
+            assert_eq!((NR_EXECVE, NR_EXECVEAT, NR_MPROTECT), (59, 322, 10));
+            assert_eq!(AUDIT_ARCH_NATIVE, 0xC000_003E);
+            assert_eq!(ARCH, "x86_64");
+            assert_eq!(name_of(2), Some("open"));
+        } else {
+            assert_eq!(SYSCALLS.len(), SYSCALLS_AARCH64.len());
+            assert_eq!((NR_EXECVE, NR_EXECVEAT, NR_MPROTECT), (221, 281, 226));
+            assert_eq!(AUDIT_ARCH_NATIVE, 0xC000_00B7);
+            assert_eq!(ARCH, "aarch64");
+            assert_eq!(name_of(2), None, "no io_setup in the table, no open either");
+        }
+        assert_eq!(ARCH, std::env::consts::ARCH);
+    }
+
+    #[test]
     fn aarch64_has_no_open_only_openat() {
-        let nr = |n: &str| SYSCALLS.iter().find(|(s, _)| *s == n).map(|&(_, nr)| nr);
+        let nr = |n: &str| {
+            SYSCALLS_AARCH64
+                .iter()
+                .find(|(s, _)| *s == n)
+                .map(|&(_, nr)| nr)
+        };
         assert_eq!(nr("openat"), Some(56));
         assert_eq!(nr("openat2"), Some(437));
         for gone in ["open", "unlink", "rename", "chmod", "fork", "creat"] {
@@ -1703,9 +1906,9 @@ mod tests {
         assert_eq!(nr("connect"), Some(203));
         assert_eq!(nr("mprotect"), Some(226));
         assert_eq!(nr("renameat"), Some(38));
-        assert_eq!(SYSCALLS.len(), 40, "the spec's set");
+        assert_eq!(SYSCALLS_AARCH64.len(), 40, "the spec's set");
         let mut seen = std::collections::HashSet::new();
-        for &(name, n) in SYSCALLS {
+        for &(name, n) in SYSCALLS_AARCH64 {
             assert!(seen.insert(n), "duplicate number for {name}");
             assert!(n < 64 * 32, "{name} fits the rule bitmap");
         }
@@ -1804,7 +2007,7 @@ mod tests {
         let t0 = Instant::now();
         let mut a = Assembler::new();
         let rec = |ty: u16, body: &str| parse_payload(ty, &format!("audit(1.0:77): {body}"));
-        a.push(rec(AUDIT_SYSCALL, "arch=c00000b7 syscall=221 success=yes exit=0 a0=1 a1=2 a2=3 a3=0 items=1 ppid=388 pid=412 uid=1000 comm=\"x\" exe=\"/sample/x\""), t0);
+        a.push(rec(AUDIT_SYSCALL, &native("arch=c00000b7 syscall=221 success=yes exit=0 a0=1 a1=2 a2=3 a3=0 items=1 ppid=388 pid=412 uid=1000 comm=\"x\" exe=\"/sample/x\"")), t0);
         // 300 records of 1 KiB arguments: well past the record and byte caps.
         let arg = "a".repeat(1000);
         a.push(rec(AUDIT_EXECVE, &format!("argc=300 a0=\"{arg}\"")), t0);
@@ -1845,11 +2048,11 @@ mod tests {
         let rec = |ty: u16, body: String| parse_payload(ty, &format!("audit(1.0:9): {body}"));
         let mut recs = vec![rec(
             AUDIT_SYSCALL,
-            format!(
+            native(&format!(
                 "arch=c00000b7 syscall=221 success=yes exit=0 a0=1 a1=2 a2=3 a3=0 items=8 ppid=1 pid=7 uid=0 comm={} exe={}",
                 ctl(64),
                 ctl(8192)
-            ),
+            )),
         )];
         recs.push(rec(AUDIT_CWD, format!("cwd={}", ctl(8192))));
         for i in 0..MAX_PATH_ITEMS + 4 {
@@ -2114,15 +2317,19 @@ mod tests {
         assert_eq!(word(&r, 0), 0x04, "AUDIT_FILTER_EXIT");
         assert_eq!(word(&r, 1), 2, "AUDIT_ALWAYS");
         assert_eq!(word(&r, 2), 1, "one field");
-        // openat (56): word 1, bit 24; openat2 (437): word 13, bit 21.
-        assert_ne!(word(&r, 3 + 1) & (1 << 24), 0);
-        assert_ne!(word(&r, 3 + 13) & (1 << 21), 0);
-        // mprotect (226: word 7, bit 2) has its own rule.
-        assert_eq!(word(&r, 3 + 7) & (1 << 2), 0);
+        // Each number sets bit (nr % 32) of word (nr / 32) of the mask, as
+        // AUDIT_BIT/AUDIT_WORD lay it out: openat is 56 (word 1, bit 24) on
+        // aarch64 and 257 (word 8, bit 1) on x86_64.
+        let set = |nr: u32| word(&r, 3 + (nr / 32) as usize) & (1 << (nr % 32)) != 0;
+        assert!(set(nr_of("openat")));
+        assert!(set(nr_of("openat2")));
+        assert!(set(nr_of("execve")));
+        // mprotect has its own rule.
+        assert!(!set(NR_MPROTECT));
         let bits: u32 = (0..64).map(|i| word(&r, 3 + i).count_ones()).sum();
         assert_eq!(bits as usize, SYSCALLS.len() - 1);
         assert_eq!(word(&r, 67), 11, "fields[0] = AUDIT_ARCH @268");
-        assert_eq!(word(&r, 131), 0xC000_00B7, "values[0] @524");
+        assert_eq!(word(&r, 131), AUDIT_ARCH_NATIVE, "values[0] @524");
         assert_eq!(
             word(&r, 195),
             0x4000_0000,
@@ -2132,7 +2339,10 @@ mod tests {
 
         let m = mprotect_rule(true);
         assert_eq!(word(&m, 2), 2);
-        assert_eq!(word(&m, 3 + 7), 1 << 2);
+        assert_eq!(
+            word(&m, 3 + (NR_MPROTECT / 32) as usize),
+            1 << (NR_MPROTECT % 32)
+        );
         assert_eq!(
             (word(&m, 68), word(&m, 132), word(&m, 196)),
             (202, 4, 0x0800_0000),

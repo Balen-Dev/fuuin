@@ -1,17 +1,35 @@
 #!/usr/bin/env bash
-# Verify guest/out/rootfs-<arch>.ext4 by loop-mounting it read-only inside the
-# Lima VM. Usage: guest/verify-rootfs.sh [arch]
+# Verify guest/out/rootfs-<arch>.ext4 by loop-mounting it read-only: inside the
+# Lima VM on macOS, or directly on a Linux host (sudo mount) when limactl is
+# absent. Usage: guest/verify-rootfs.sh [arch]
 set -uo pipefail
-ARCH="${1:-aarch64}"
+ARCH="${1:-$(uname -m)}"
+case "$ARCH" in arm64) ARCH=aarch64 ;; amd64) ARCH=x86_64 ;; esac
+case "$ARCH" in
+  aarch64) MACHINE="ARM aarch64" ;;
+  x86_64)  MACHINE="x86-64" ;;
+  *) echo "verify: unsupported arch $ARCH" >&2; exit 2 ;;
+esac
 LIMA_INSTANCE="${FUUIN_LIMA_INSTANCE:-fuuin}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 IMG="$HERE/out/rootfs-$ARCH.ext4"
 [ -f "$IMG" ] || { echo "verify: $IMG missing" >&2; exit 2; }
 
 R="/tmp/fuuin-verify-$$"
-limactl shell "$LIMA_INSTANCE" -- mkdir -p "$R"
-limactl copy "$IMG" "$LIMA_INSTANCE:$R/rootfs.ext4" >/dev/null
-limactl shell "$LIMA_INSTANCE" -- env R="$R" bash -s <<'VM'
+if command -v limactl >/dev/null 2>&1; then
+  limactl shell "$LIMA_INSTANCE" -- mkdir -p "$R"
+  limactl copy "$IMG" "$LIMA_INSTANCE:$R/rootfs.ext4" >/dev/null
+  run_checks() { limactl shell "$LIMA_INSTANCE" -- env R="$R" MACHINE="$MACHINE" bash -s; }
+  cleanup() { limactl shell "$LIMA_INSTANCE" -- rm -rf "$R" 2>/dev/null; }
+elif [ "$(uname -s)" = Linux ]; then
+  mkdir -p "$R"
+  cp "$IMG" "$R/rootfs.ext4"
+  run_checks() { env R="$R" MACHINE="$MACHINE" bash -s; }
+  cleanup() { rm -rf "$R" 2>/dev/null; }
+else
+  echo "verify: need Lima (macOS) or a Linux host" >&2; exit 2
+fi
+run_checks <<'VM'
 fail=0
 ok()  { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
@@ -36,6 +54,7 @@ n=$(sudo grep -rIil fuuin "$M/etc" "$M/sbin" "$M/usr/sbin" "$M/usr/lib/lsb-compa
 [ -f "$M/usr/sbin/sysmond" ] && [ -x "$M/usr/sbin/sysmond" ] && ok "sysmond present and executable" || bad "sysmond missing/not executable"
 [ "$(stat -c %a:%u "$M/usr/sbin/sysmond")" = "755:0" ] && ok "sysmond 0755 root" || bad "sysmond mode/owner"
 if file "$M/usr/sbin/sysmond" | grep -Eq 'statically linked|static-pie linked'; then ok "sysmond statically linked"; else bad "sysmond not static: $(file "$M/usr/sbin/sysmond")"; fi
+if file "$M/usr/sbin/sysmond" | grep -q "$MACHINE"; then ok "sysmond built for $MACHINE"; else bad "sysmond machine: $(file "$M/usr/sbin/sysmond")"; fi
 n=$(grep -aic fuuin "$M/usr/sbin/sysmond"); [ "$n" = 0 ] && ok "sysmond strings clean" || bad "sysmond strings mention project ($n)"
 grep -qx '/usr/sbin/sysmond </dev/null >/dev/null 2>&1 &' "$M/sbin/init" && ok "init starts sysmond" || bad "init start line missing"
 grep -q '^    timeout -k 5 25 /usr/sbin/sysmond --flush </dev/null >/dev/null 2>&1$' "$M/sbin/init" && ok "shutdown_now flushes sysmond" || bad "shutdown_now flush line missing"
@@ -85,6 +104,6 @@ echo "info image apparent=$((size/1048576)) MiB, content=${used} MiB"
 exit $fail
 VM
 rc=$?
-limactl shell "$LIMA_INSTANCE" -- rm -rf "$R" 2>/dev/null
+cleanup
 [ $rc = 0 ] && echo "verify-rootfs: PASS" || echo "verify-rootfs: FAIL"
 exit $rc

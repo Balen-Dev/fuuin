@@ -11,7 +11,16 @@ object was downloaded (2026-11-21); there is no upstream signature check.
 - URL: `https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155`
 - sha256: `e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591`
 - Size: 17111552 bytes. Date pinned: 2026-11-21
-- x86_64: not pinned yet.
+
+## Kernel (x86_64)
+
+- Source: Firecracker CI bucket, the same 6.1.155 build series as the aarch64 kernel (listed in the bucket on 2025-12-18)
+- Key: `firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`
+- URL: `https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`
+- sha256: `e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2`
+- Size: 44279576 bytes. Date pinned: 2026-11-28
+- Audit support, confirmed offline: the Firecracker repository config `resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config` and the built kernel's own config next to it in the bucket (`vmlinux-6.1.155.config`, sha256 `024b2aae62fe7131f9a9ab80f27619c882c0a37265dd105adae01d2867bef7c3`) both carry `CONFIG_AUDIT=y` and `CONFIG_AUDITSYSCALL=y`. Both also carry `CONFIG_KALLSYMS=y` without `CONFIG_KALLSYMS_ALL`, `CONFIG_VIRTIO_VSOCKETS=y`, `CONFIG_FANOTIFY=y`, `CONFIG_CONNECTOR=y` and `CONFIG_PROC_EVENTS=y`, the same set the aarch64 guest relies on. The live confirmation (the helper connects and `syscalls.jsonl` fills) is stage `check` of `scripts/verify-x86.sh`.
+- `CONFIG_RANDOMIZE_BASE=y` is set. Firecracker loads the uncompressed vmlinux at its link address, so the kernel text is not randomised: the decompressor that would relocate it never runs. `CONFIG_RANDOMIZE_MEMORY` only moves the direct map and vmalloc bases, which the kernel map does not record. The live check that the map is stable across boots (two generations compare equal) is stage `symbols` of `scripts/verify-x86.sh`.
 
 ## Rootfs base
 
@@ -35,6 +44,15 @@ Published in the `guest-v2` release (`GUEST_RELEASE_TAG = "guest-v2"`, 2026-11-2
 - `vmlinux-aarch64`: as above
 - `persona-aarch64.tar` sha256 `7b81c35177f4ffd32675537ca85cad0691cf9479e5922fa62b3e46d891f12984`, 552960 bytes, uncompressed GNU tar (numeric owners, all 0:0, mtimes backdated 2 to 330 days). The opt-in `--lived-in` pack, built by `guest/persona/build-persona.sh` (GNU tar + python3; on macOS it runs inside the Lima VM). Non-reproducible like the rootfs: file mtimes follow the build date (content is seeded). Benign filler only. Home contents sit under `home/__user__/`; `__user__` and `__host__` in `/var/log` text and `__user__` in wtmp are filled in by the runner. The `fallocate` disk filler is not in the tar; the runner adds it.
 
+## Built artifacts (x86_64, not committed)
+
+To be published in the `guest-x86_64-v1` release (`GUEST_RELEASE_TAG_X86_64 = "guest-x86_64-v1"`). The x86_64 artifacts have their own release series so that neither architecture's pins move when the other is rebuilt. Built 2026-11-28 on an Apple Silicon Mac: the Docker stages ran under linux/amd64 emulation, the ext4 step ran inside the Lima VM (it does not depend on the architecture). Verified with `guest/verify-rootfs.sh x86_64` (PASS, `sysmond` is a static-pie x86-64 ELF, no `/etc/sysmond.key`).
+
+- `vmlinux-x86_64`: as above
+- `rootfs-x86_64.ext4` sha256 `8473fdf5cc380e565d3bfbd2c579538a8f9c5503c8f1c733892d602bc0fda953` (2026-11-28), 268435456 bytes apparent (256 MiB, sparse), no journal. Same Dockerfile, init script and hidden tool set as the aarch64 image. Every pinned Alpine package exists for x86_64 at the pinned version, `ltrace` included.
+- `persona-x86_64.tar` sha256 `93bcca3624e54812bd823d67bd7b87ab43b392b47e180cc9b9c5cac00ca59b97`, 552960 bytes, built by `guest/persona/build-persona.sh x86_64` (same content as the aarch64 pack, the architecture only reaches the wtmp kernel release string and the file name).
+- Alpine package pins moved on 2026-11-28 for both architectures (`python3` 3.14.10-r1 to r2, `shadow` 4.18.0-r1 to 4.20.4-r0) because the 3.24 repository had dropped the older builds. The published aarch64 files are unchanged by this: they are files, not rebuilt.
+
 ## Init contract (for the runner)
 
 - Boot line: `console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/init`, plus optional parameters below.
@@ -47,10 +65,13 @@ Published in the `guest-v2` release (`GUEST_RELEASE_TAG = "guest-v2"`, 2026-11-2
 
 ## Kernel symbol map
 
+One map per guest architecture, both compiled into every build (`MAP_AARCH64` and `MAP_X86_64` in `src/sandbox/runner/evidence/memory/symbols.rs`). The host architecture selects which one the memory check uses.
+
+- `kernel-symbols-x86_64.txt`: a placeholder until `bash guest/make-kernel-symbols-x86.sh` has run on an x86_64 Linux host with KVM (the Dell laptop, a WSL2 distro, or the `x86 guest` workflow, which uploads the map it generates as a workflow artifact). Its first line starts with `# placeholder`. A build on x86_64 refuses it: `fuuin --doctor` fails the kernel map check, the memory check runs without symbols and says why, and the e2e tests fail. The pin `PIN_X86_64` is `None` while the file is the placeholder, and a unit test enforces that the file and the pin agree. Once the real map exists: paste its sha256 into `PIN_X86_64` and record sha256, size and date here. Expected shape (from the kernel itself): `Kernel code` from `01000000`, `_text` and `_stext` both at `ffffffff81000000`, four iomem lines (`code`, `rodata`, `data`, `bss`).
 - `kernel-symbols-aarch64.txt`: text artifact with the guest kernel's `/proc/iomem` ranges (`# iomem` section) and `/proc/kallsyms` symbols (`# kallsyms` section), used by the memory check to name regions and symbols.
 - Source: produced by `fuuin __kernel-symbols <out>` from the pinned kernel and rootfs above. It boots the guest once (no network, no evidence), becomes root on the console, writes both files into a 64 MiB scratch drive (`/dev/vdc`) ended by a NUL, powers off, and validates the dump with the runner's own kernel-map parser before writing it.
 - How produced: `bash guest/make-kernel-symbols.sh` on the Mac (runs the command inside the Lima VM `fuuin` and copies the result to `guest/kernel-symbols-aarch64.txt`, which is committed). Then rebuild: the map is compiled into the binary.
-- sha256: `3957ab1c9ada5a37550407f861de3319f27e11eda91b44b091523cf8daa8079f` (`EMBEDDED_SHA256` in `src/sandbox/runner/evidence/memory/symbols.rs`; a unit test checks the committed file against it)
+- sha256: `3957ab1c9ada5a37550407f861de3319f27e11eda91b44b091523cf8daa8079f` (`PIN_AARCH64` in `src/sandbox/runner/evidence/memory/symbols.rs`; a unit test checks the committed file against it)
 - Size: 1677348 bytes
 - Release: none. The map is embedded in every build (`include_str!`), never downloaded. The kernel, rootfs and persona pack above are downloaded from `guest-v2`.
 - Format note: only the `Kernel code` and `Kernel data` iomem lines are required. The arm64 guest kernel registers no `Kernel rodata` or `Kernel bss` lines (its `Kernel code` runs from `_stext` through `.rodata`, its `Kernel data` from `_sdata` through `.bss`), so the parser locates `.rodata` from the `__start_rodata`/`__end_rodata` symbols (else `_etext`), and anchors virtual addresses on `_stext`.

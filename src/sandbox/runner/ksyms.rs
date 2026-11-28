@@ -368,7 +368,11 @@ pub fn run_cli(args: &[String]) -> ExitCode {
     if !cfg!(target_os = "linux") || unsafe { libc::geteuid() } != 0 {
         return fail(
             "__kernel-symbols boots the guest and must run as root on Linux",
-            "Run it inside the Lima VM with sudo (guest/make-kernel-symbols.sh).",
+            if cfg!(target_os = "macos") {
+                "Run it inside the Lima VM with sudo (guest/make-kernel-symbols.sh)."
+            } else {
+                "Run it with sudo (guest/make-kernel-symbols-x86.sh on x86_64)."
+            },
         );
     }
     let sample =

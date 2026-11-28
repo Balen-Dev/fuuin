@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Build rootfs-<arch>.ext4: Docker builds + exports the Alpine filesystem on the
-# host, then the ext4 image is created with `mkfs.ext4 -d` inside the Lima VM
-# (native Linux path: not implemented yet).
+# host, then the ext4 image is created with `mkfs.ext4 -d`: inside the Lima VM
+# on macOS, or directly on a Linux host (needs sudo, tar and mkfs.ext4).
 # Root (sudo) is used for tar extraction and mkfs so file ownership and modes
 # (root-owned files, setuid bits) are preserved in the image.
+# Either architecture builds on either host: Docker emulates the other
+# platform (slowly) and the ext4 step does not depend on the architecture.
 set -euo pipefail
 
 ARCH="${1:-$(uname -m)}"
@@ -28,12 +30,9 @@ CID="$(docker create --platform "$PLATFORM" fuuin-guest-rootfs:"$ARCH" /bin/true
 trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
 docker export "$CID" > "$OUT/$TAR"
 
-if command -v limactl >/dev/null 2>&1; then
-  vm() { limactl shell "$LIMA_INSTANCE" -- "$@"; }
-  REMOTE="/tmp/fuuin-build-$$"
-  vm mkdir -p "$REMOTE"
-  limactl copy "$OUT/$TAR" "$LIMA_INSTANCE:$REMOTE/in.tar"
-  vm env SIZE_MIB="$SIZE_MIB" W0="$REMOTE" bash -c '
+# The ext4 step, run with SIZE_MIB and W0 (a scratch directory holding in.tar).
+# shellcheck disable=SC2016
+MKFS_STEP='
 set -eu
 W=$W0
 sudo mkdir -p "$W/tree"
@@ -49,10 +48,24 @@ rm -f "$W/out.ext4"; truncate -s "${SIZE_MIB}M" "$W/out.ext4"
 sudo mkfs.ext4 -q -F -O ^has_journal -L rootfs -d "$W/tree" "$W/out.ext4"
 sudo chown "$(id -u):$(id -g)" "$W/out.ext4"
 sudo rm -rf "$W/tree" "$W/in.tar"'
+
+if command -v limactl >/dev/null 2>&1; then
+  vm() { limactl shell "$LIMA_INSTANCE" -- "$@"; }
+  REMOTE="/tmp/fuuin-build-$$"
+  vm mkdir -p "$REMOTE"
+  limactl copy "$OUT/$TAR" "$LIMA_INSTANCE:$REMOTE/in.tar"
+  vm env SIZE_MIB="$SIZE_MIB" W0="$REMOTE" bash -c "$MKFS_STEP"
   limactl copy "$LIMA_INSTANCE:$REMOTE/out.ext4" "$OUT/$IMG"
   vm rm -rf "$REMOTE"
+elif [ "$(uname -s)" = Linux ]; then
+  command -v mkfs.ext4 >/dev/null || { echo 'build-rootfs: mkfs.ext4 not found (install e2fsprogs)' >&2; exit 3; }
+  WORK="$(mktemp -d /tmp/fuuin-build-XXXXXX)"
+  mv "$OUT/$TAR" "$WORK/in.tar"
+  env SIZE_MIB="$SIZE_MIB" W0="$WORK" bash -c "$MKFS_STEP"
+  mv "$WORK/out.ext4" "$OUT/$IMG"
+  rm -rf "$WORK"
 else
-  echo 'build-rootfs: limactl not found; native Linux path is not implemented yet' >&2
+  echo 'build-rootfs: need Lima (macOS) or a Linux host for the ext4 step' >&2
   exit 3
 fi
 rm -f "$OUT/$TAR"

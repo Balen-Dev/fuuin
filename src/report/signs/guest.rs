@@ -1008,6 +1008,10 @@ mod tests {
 
     #[test]
     fn guest_fixture_fires_every_guest_sign() {
+        if crate::sandbox::runner::evidence::memory::symbols::embedded_is_placeholder() {
+            eprintln!("skipped: this host's kernel map is a placeholder");
+            return;
+        }
         let dir = fixture("guest");
         let s = signs_of(&dir);
         let after: Vec<&str> = s
@@ -1080,6 +1084,10 @@ mod tests {
 
     #[test]
     fn guest_clean_fixture_is_clear() {
+        if crate::sandbox::runner::evidence::memory::symbols::embedded_is_placeholder() {
+            eprintln!("skipped: this host's kernel map is a placeholder");
+            return;
+        }
         let dir = fixture("guest-clean");
         let s = signs_of(&dir);
         for id in IDS {
@@ -1473,6 +1481,10 @@ mod tests {
 
     #[test]
     fn kallsyms_mismatch_rules() {
+        if crate::sandbox::runner::evidence::memory::symbols::embedded_is_placeholder() {
+            eprintln!("skipped: this host's kernel map is a placeholder");
+            return;
+        }
         let dir = fixture("guest");
         let k = sign_of(&dir, "kallsyms_mismatch");
         assert_eq!((k.status, k.points), (Status::Fired, 40));

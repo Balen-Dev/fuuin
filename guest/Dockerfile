@@ -1,4 +1,6 @@
-# Guest helper (sysmond): static musl binary, built natively under --platform linux/arm64.
+# Guest helper (sysmond): static musl binary, built for the image platform.
+# build-rootfs.sh passes --platform linux/arm64 or linux/amd64; on an arm64 Mac the
+# amd64 build runs under Docker emulation and takes much longer.
 # The image already ships musl-dev (checked), so no apk step.
 FROM rust:1.100-alpine3.22@sha256:f8ddfd4b265d9a9e7fd7c36821af4a55771aee2ac3894294687a66c709319be9 AS helper
 COPY helper /helper
@@ -25,8 +27,8 @@ RUN apk add --no-cache \
       lsof=4.99.6-r0 \
       ltrace=0.7.3-r6 \
       procps-ng=4.0.6-r0 \
-      python3=3.14.10-r1 \
-      shadow=4.18.0-r1 \
+      python3=3.14.10-r2 \
+      shadow=4.20.4-r0 \
       strace=6.19-r1 \
       tcpdump=4.99.6-r1 \
       tzdata=2026f-r0 \

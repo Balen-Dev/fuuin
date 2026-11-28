@@ -60,6 +60,11 @@ pub struct FileMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
     pub fuuin_version: String,
+    /// The guest's architecture (the host's: `aarch64` or `x86_64`), which
+    /// names the syscall table `syscalls.jsonl` uses. Empty in sessions
+    /// written before it was recorded.
+    #[serde(default)]
+    pub arch: String,
     pub session_id: String,
     pub name: String,
     pub sample: SampleMeta,
@@ -168,6 +173,7 @@ mod tests {
     pub(crate) fn sample_meta(end: Option<EndMeta>) -> Meta {
         Meta {
             fuuin_version: "0.0.0".into(),
+            arch: "aarch64".into(),
             session_id: "abc123".into(),
             name: "fuuin_x_2026-11-21_10-00-00".into(),
             sample: SampleMeta {
@@ -211,6 +217,18 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(read_end(&empty), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_records_the_architecture_and_reads_older_files_without_it() {
+        let m = sample_meta(None);
+        assert_eq!(m.arch, "aarch64");
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["arch"], "aarch64");
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("arch");
+        let back: Meta = serde_json::from_value(old).unwrap();
+        assert_eq!(back.arch, "", "a session written before arch existed");
     }
 
     #[test]

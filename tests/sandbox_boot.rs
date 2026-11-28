@@ -1,7 +1,11 @@
-//! Boots a real MicroVM. Linux only, root only, `#[ignore]`d.
+//! Boots a real MicroVM. Linux only, root only, `#[ignore]`d. Runs on
+//! either guest architecture: the sample binary and the expected values
+//! follow the host (`tests/common/mod.rs`).
 //!
-//! Run inside the Lima VM as root with the guest assets available:
-//!   FUUIN_ASSET_DIR=<dir with vmlinux-aarch64, rootfs-aarch64.ext4>
+//! Run as root on a Linux host with KVM (inside the Lima VM on the Mac, or
+//! natively, see `scripts/run-sandbox-tests.sh`) with the guest assets
+//! available:
+//!   FUUIN_ASSET_DIR=<dir with vmlinux-<arch>, rootfs-<arch>.ext4>
 //!   FUUIN_ROOT_PASSWORD=<anything>
 //!   <test binary> --ignored boots_and_runs_sample --nocapture
 //!
@@ -27,51 +31,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A 166-byte static aarch64 ELF: write(1, "sample-ran-ok\n", 14); exit(0).
-fn tiny_elf() -> Vec<u8> {
-    const MSG: &[u8] = b"sample-ran-ok\n";
-    let code: [u32; 8] = [
-        0xd280_0020,                             // movz x0, #1
-        0x1000_00e1,                             // adr  x1, msg (+28)
-        0xd280_0002 | ((MSG.len() as u32) << 5), // movz x2, #len
-        0xd280_0808,                             // movz x8, #64 (write)
-        0xd400_0001,                             // svc  #0
-        0xd280_0000,                             // movz x0, #0
-        0xd280_0ba8,                             // movz x8, #93 (exit)
-        0xd400_0001,                             // svc  #0
-    ];
-    let base: u64 = 0x40_0000;
-    let entry_off: u64 = 64 + 56;
-    let total = entry_off + 32 + MSG.len() as u64;
-    let mut e = Vec::new();
-    e.extend_from_slice(b"\x7fELF\x02\x01\x01\0");
-    e.extend_from_slice(&[0; 8]);
-    e.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    e.extend_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
-    e.extend_from_slice(&1u32.to_le_bytes());
-    e.extend_from_slice(&(base + entry_off).to_le_bytes()); // e_entry
-    e.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
-    e.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
-    e.extend_from_slice(&0u32.to_le_bytes()); // e_flags
-    e.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
-    e.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    e.extend_from_slice(&1u16.to_le_bytes()); // e_phnum
-    e.extend_from_slice(&[0; 6]); // shentsize, shnum, shstrndx
-    // PT_LOAD, R+X, whole file
-    e.extend_from_slice(&1u32.to_le_bytes());
-    e.extend_from_slice(&5u32.to_le_bytes());
-    e.extend_from_slice(&0u64.to_le_bytes());
-    e.extend_from_slice(&base.to_le_bytes());
-    e.extend_from_slice(&base.to_le_bytes());
-    e.extend_from_slice(&total.to_le_bytes());
-    e.extend_from_slice(&total.to_le_bytes());
-    e.extend_from_slice(&0x1000u64.to_le_bytes());
-    for w in code {
-        e.extend_from_slice(&w.to_le_bytes());
-    }
-    e.extend_from_slice(MSG);
-    assert_eq!(e.len() as u64, total);
-    e
+mod common;
+use common::tiny_elf;
+
+#[test]
+fn tiny_elf_is_a_static_elf_of_this_architecture() {
+    common::assert_tiny_elf_is_native();
 }
 
 fn session_mounts() -> String {
@@ -100,7 +65,7 @@ fn wait_for<T>(
 }
 
 #[test]
-#[ignore = "boots a MicroVM; run as root inside the Lima VM"]
+#[ignore = "boots a MicroVM; run as root on a Linux host with KVM; see module docs"]
 fn boots_and_runs_sample() {
     assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
     assert!(std::env::var_os("FUUIN_ROOT_PASSWORD").is_some());
@@ -367,7 +332,7 @@ fn excerpt(log: &str, from: &str) -> String {
 }
 
 #[test]
-#[ignore = "boots two MicroVMs; run as root inside the Lima VM"]
+#[ignore = "boots two MicroVMs; run as root on a Linux host with KVM; see module docs"]
 fn detach_and_sigint_teardown() {
     assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
     assert!(std::env::var_os("FUUIN_ROOT_PASSWORD").is_some());
@@ -473,7 +438,7 @@ fn detach_and_sigint_teardown() {
 }
 
 #[test]
-#[ignore = "prepares a guest image; run as root inside the Lima VM"]
+#[ignore = "prepares a guest image; run as root on a Linux host with KVM; see module docs"]
 fn rejects_system_account_user() {
     assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
     assert!(session_mounts().is_empty(), "stale session mounts present");
@@ -806,7 +771,7 @@ fn print_mid(what: &str, mid: &Midrun) {
 }
 
 #[test]
-#[ignore = "boots a MicroVM with --no-net; run as root inside the Lima VM"]
+#[ignore = "boots a MicroVM with --no-net; run as root on a Linux host with KVM; see module docs"]
 fn no_net_blocks_egress() {
     // Run with forwarding already on (as on a host with Docker or another
     // --net session), so the DROP rules, not the sysctl, must stop egress.
@@ -899,7 +864,7 @@ fn drop_count(counters: &str, chain: &str, col: usize) -> u64 {
 }
 
 #[test]
-#[ignore = "boots a MicroVM with --net; run as root inside the Lima VM"]
+#[ignore = "boots a MicroVM with --net; run as root on a Linux host with KVM; see module docs"]
 fn net_allows_egress() {
     let forward_before = ip_forward();
     let host = host_ip();
@@ -989,7 +954,7 @@ fn wait_until(what: &str, limit: Duration, cond: impl Fn() -> bool) {
 }
 
 #[test]
-#[ignore = "boots two overlapping MicroVMs; run as root inside the Lima VM"]
+#[ignore = "boots two overlapping MicroVMs; run as root on a Linux host with KVM; see module docs"]
 fn overlapping_sessions_restore_ip_forward() {
     assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
     assert!(session_mounts().is_empty(), "stale session mounts present");
@@ -1151,7 +1116,7 @@ fn num(out: &str, key: &str) -> u64 {
 }
 
 #[test]
-#[ignore = "boots two MicroVMs; run as root inside the Lima VM"]
+#[ignore = "boots two MicroVMs; run as root on a Linux host with KVM; see module docs"]
 fn lived_in_persona() {
     assert!(session_mounts().is_empty(), "stale session mounts present");
     // Normal run: a near-empty disk, no persona files, persona never fetched
@@ -1195,7 +1160,7 @@ fn lived_in_persona() {
 }
 
 #[test]
-#[ignore = "boots a MicroVM on a 1 GiB disk; run as root inside the Lima VM"]
+#[ignore = "boots a MicroVM on a 1 GiB disk; run as root on a Linux host with KVM; see module docs"]
 fn lived_in_on_a_small_disk_still_boots() {
     assert!(session_mounts().is_empty(), "stale session mounts present");
     let out = lived_session(true, 1, LIVED_SCRIPT);

@@ -513,6 +513,10 @@ mod tests {
 
     #[test]
     fn guest_page_is_safe_and_has_the_guest_keys() {
+        if crate::sandbox::runner::evidence::memory::symbols::embedded_is_placeholder() {
+            eprintln!("skipped: this host's kernel map is a placeholder");
+            return;
+        }
         let dir = fixture("guest");
         let f = read_folder(&dir).unwrap();
         let r = build(&f, 0);

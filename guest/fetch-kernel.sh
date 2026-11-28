@@ -7,13 +7,17 @@ set -euo pipefail
 ARCH="${1:-$(uname -m)}"
 case "$ARCH" in arm64) ARCH=aarch64 ;; amd64) ARCH=x86_64 ;; esac
 
-# Pinned objects. x86_64 is not pinned yet (this task builds aarch64 only).
+# Pinned objects, one per guest architecture (see PINNED.md).
 case "$ARCH" in
   aarch64)
     KEY="firecracker-ci/v1.15/aarch64/vmlinux-6.1.155"
     SHA256="e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591"
     ;;
-  *) echo "fetch-kernel: no pinned kernel for $ARCH yet" >&2; exit 2 ;;
+  x86_64)
+    KEY="firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
+    SHA256="e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
+    ;;
+  *) echo "fetch-kernel: no pinned kernel for $ARCH" >&2; exit 2 ;;
 esac
 
 HERE="$(cd "$(dirname "$0")" && pwd)"

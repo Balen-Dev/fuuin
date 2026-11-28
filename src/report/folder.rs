@@ -1059,6 +1059,10 @@ mod tests {
 
     #[test]
     fn guest_fixture_reads_the_guest_files() {
+        if crate::sandbox::runner::evidence::memory::symbols::embedded_is_placeholder() {
+            eprintln!("skipped: this host's kernel map is a placeholder");
+            return;
+        }
         let dir = fixture("guest");
         let f = read_folder(&dir).unwrap();
         let files: Vec<&str> = f.coverage.iter().map(|c| c.file.as_str()).collect();
@@ -1131,6 +1135,10 @@ mod tests {
 
     #[test]
     fn guest_clean_fixture_is_quiet() {
+        if crate::sandbox::runner::evidence::memory::symbols::embedded_is_placeholder() {
+            eprintln!("skipped: this host's kernel map is a placeholder");
+            return;
+        }
         let dir = fixture("guest-clean");
         let f = read_folder(&dir).unwrap();
         assert_eq!(f.helper, HelperState::Connected);
@@ -1275,6 +1283,10 @@ mod tests {
 
     #[test]
     fn present_note_parts_for_syscalls_and_kallsyms() {
+        if crate::sandbox::runner::evidence::memory::symbols::embedded_is_placeholder() {
+            eprintln!("skipped: this host's kernel map is a placeholder");
+            return;
+        }
         let dir = fixture("guest");
         let mut g = guest_json(&dir);
         g["capped"] = serde_json::json!(["sys", "ksym"]);
@@ -1449,6 +1461,10 @@ mod tests {
 
     #[test]
     fn kallsyms_check_rules() {
+        if crate::sandbox::runner::evidence::memory::symbols::embedded_is_placeholder() {
+            eprintln!("skipped: this host's kernel map is a placeholder");
+            return;
+        }
         let map = symbols::embedded().unwrap();
         let whole = serde_json::json!({"kallsyms": {"status": "match"}});
         let incomplete = serde_json::json!({"kallsyms": {"status": "incomplete"}});

@@ -1,0 +1,3 @@
+# placeholder: no x86_64 kernel map has been generated yet
+# run guest/make-kernel-symbols-x86.sh on an x86_64 Linux host with KVM and replace this file
+# a build on x86_64 refuses this file as a kernel map

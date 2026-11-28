@@ -739,7 +739,8 @@
       { k: 'How it ended', v: how, cls: end && !end.unexpected ? '' : 'red', wide: true },
       { k: 'Session', v: META.name, mono: true },
       { k: 'Session id', v: META.session_id, mono: true },
-      { k: 'fuuin version', v: META.fuuin_version }
+      { k: 'fuuin version', v: META.fuuin_version },
+      { k: 'Guest architecture', v: typeof META.arch === 'string' && META.arch ? META.arch : 'not recorded' }
     ]));
     body.append(el('h3', 'sub', 'Settings'));
     var mc = str(SETTINGS.memory_check);
@@ -1251,6 +1252,7 @@
     if (!Array.isArray(D.syscalls)) { missing(body, 'syscalls.jsonl'); return 'not read'; }
     var acc = isObj(META.files) && isObj(META.files['syscalls.jsonl']) ? META.files['syscalls.jsonl'].accuracy : null;
     if (acc) body.append(el('div', 'callout info', 'Accuracy: ' + acc + '.'));
+    if (typeof META.arch === 'string' && META.arch) body.append(el('div', 'callout info', 'Names and numbers are those of the ' + META.arch + ' syscall table.'));
     guestCoverageNote(body, 'syscalls.jsonl');
     guestCutNote(body, D.syscalls.length, 'syscalls', 'syscalls.jsonl', false);
     var calls = D.syscalls.filter(isObj), head = plural(traceTotal('syscalls'), 'call');

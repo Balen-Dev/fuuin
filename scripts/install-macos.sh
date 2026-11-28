@@ -56,11 +56,11 @@ esac
 VM_SRC="$VM_HOME/fuuin-src"
 limactl shell "$INSTANCE" -- rm -rf "$VM_SRC"
 limactl shell "$INSTANCE" -- mkdir -p "$VM_SRC"
-(cd "$ROOT" && limactl copy -r Cargo.toml Cargo.lock src guest/kernel-symbols-aarch64.txt "$INSTANCE:$VM_SRC/")
+(cd "$ROOT" && limactl copy -r Cargo.toml Cargo.lock src guest/kernel-symbols-aarch64.txt guest/kernel-symbols-x86_64.txt "$INSTANCE:$VM_SRC/")
 limactl shell "$INSTANCE" -- test -f "$VM_SRC/Cargo.toml" \
   || die "copying the source into the VM failed: $VM_SRC/Cargo.toml is missing."
-# include_str! wants it under guest/; limactl copy lands it in fuuin-src/
-limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && mkdir -p guest && mv kernel-symbols-aarch64.txt guest/'
+# include_str! wants both maps under guest/; limactl copy lands them in fuuin-src/
+limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && mkdir -p guest && mv kernel-symbols-aarch64.txt kernel-symbols-x86_64.txt guest/'
 echo "Building the runner inside the VM..."
 limactl shell "$INSTANCE" -- bash -lc 'cd ~/fuuin-src && CARGO_TARGET_DIR=$HOME/fuuin-target cargo build --release'
 limactl shell "$INSTANCE" -- sudo install -m 0755 fuuin-target/release/fuuin /usr/local/bin/fuuin

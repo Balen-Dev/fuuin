@@ -31,8 +31,14 @@ pub trait SnapshotApi {
     fn snapshot_diff(&self, mem: &str, state: &str) -> io::Result<()>;
 }
 
-/// Guest physical address the kernel Image is loaded at (`text_offset` 0).
-pub const IMAGE_LOAD_GPA: u64 = 0x8020_0000;
+/// Guest physical address the kernel image is loaded at. Per architecture:
+/// the arm64 Image goes to `DRAM_MEM_START` plus 2 MiB (`text_offset` 0),
+/// the x86_64 vmlinux to the `p_paddr` of its first `PT_LOAD` (16 MiB).
+pub const IMAGE_LOAD_GPA: u64 = if cfg!(target_arch = "x86_64") {
+    0x100_0000
+} else {
+    0x8020_0000
+};
 /// Snapshot files as Firecracker sees them inside its chroot.
 pub const SNAP_MEM: &str = "/snap/mem";
 pub const SNAP_STATE: &str = "/snap/state";
@@ -157,6 +163,8 @@ pub struct Checkpointer<'a> {
     /// Guest RAM size: the exact length of a snapshot memory file.
     ram_bytes: u64,
     /// The Image until the login checkpoint turns it into the baseline.
+    /// Guest physical address of `image[0]` (see `image::flatten`).
+    image_load_gpa: u64,
     image: Vec<u8>,
     map: Option<KernelMap>,
     baseline: Option<Baseline>,
@@ -199,22 +207,25 @@ struct Taken {
 
 impl<'a> Checkpointer<'a> {
     /// `snap_dir` is the host path of `<chroot>/snap`; `cap_bytes` its size;
-    /// `ram_bytes` the guest RAM size.
+    /// `ram_bytes` the guest RAM size; `image` the kernel image as guest
+    /// RAM holds it and the guest physical address of its first byte.
     pub fn new(
         api: &'a dyn SnapshotApi,
         snap_dir: PathBuf,
         cap_bytes: u64,
         ram_bytes: u64,
-        image: Vec<u8>,
+        image: (u64, Vec<u8>),
         map: Option<KernelMap>,
         mode: MemoryCheck,
     ) -> Checkpointer<'a> {
+        let (image_load_gpa, image) = image;
         Checkpointer {
             api,
             finder: sparse_pages,
             snap_dir,
             cap_bytes,
             ram_bytes,
+            image_load_gpa,
             image,
             map,
             baseline: None,
@@ -275,8 +286,8 @@ impl<'a> Checkpointer<'a> {
         match &self.map {
             Some(m) => m.kernel_bounds(),
             None => (
-                IMAGE_LOAD_GPA,
-                IMAGE_LOAD_GPA + image_len.max(1).div_ceil(PAGE) * PAGE - 1,
+                self.image_load_gpa,
+                self.image_load_gpa + image_len.max(1).div_ceil(PAGE) * PAGE - 1,
             ),
         }
     }
@@ -353,7 +364,10 @@ impl<'a> Checkpointer<'a> {
         let gpas: Vec<u64> = offsets.into_iter().map(sparse::gpa_of).collect();
         let mut pages = BTreeMap::new();
         for &g in gpas.iter().filter(|g| keep(**g)) {
-            let p = sparse::read_page(&f, g - sparse::GPA_BASE)
+            let off = sparse::offset_of(g).ok_or_else(|| {
+                format!("could not read the snapshot: page {g:#x} is outside guest RAM")
+            })?;
+            let p = sparse::read_page(&f, off)
                 .map_err(|e| format!("could not read the snapshot: {e}"))?;
             pages.insert(g, p);
         }
@@ -411,7 +425,7 @@ impl<'a> Checkpointer<'a> {
                 let image = std::mem::take(&mut self.image);
                 self.baseline = Some(Baseline::from_image_and_login(
                     &image,
-                    IMAGE_LOAD_GPA,
+                    self.image_load_gpa,
                     &login_pages,
                     self.map.as_ref(),
                 ));
@@ -910,25 +924,53 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    // Code 0x80200000-0x80203fff, rodata 0x80204000-0x80205fff,
-    // data 0x80206000-0x80206fff, bss 0x80207000-0x80207fff.
-    const MAP: &str = "# iomem\n\
-80000000-801fffff : System RAM\n\
-  80200000-80203fff : Kernel code\n\
-  80204000-80205fff : Kernel rodata\n\
-  80206000-80206fff : Kernel data\n\
-  80207000-80207fff : Kernel bss\n\
+    /// The kernel image is at this host's load address (`LOAD`): code
+    /// `LOAD..+0x4000`, rodata `+0x4000..+0x6000`, data `+0x6000..+0x7000`,
+    /// bss `+0x7000..+0x8000`, so the fixtures hold on either architecture.
+    fn map_text() -> String {
+        format!(
+            "# iomem\n\
+{ram:08x}-{ram_end:08x} : System RAM\n\
+  {c0:08x}-{c1:08x} : Kernel code\n\
+  {r0:08x}-{r1:08x} : Kernel rodata\n\
+  {d0:08x}-{d1:08x} : Kernel data\n\
+  {b0:08x}-{b1:08x} : Kernel bss\n\
 # kallsyms\n\
-ffff800008010000 T _text\n\
-ffff800008010000 T _stext\n\
-ffff800008010030 t foo\n\
-ffff800008011000 T bar\n";
+{va:016x} T _text\n\
+{va:016x} T _stext\n\
+{foo:016x} t foo\n\
+{bar:016x} T bar\n",
+            ram = sparse::GPA_BASE,
+            ram_end = LOAD - 1,
+            c0 = LOAD,
+            c1 = LOAD + 0x3fff,
+            r0 = LOAD + 0x4000,
+            r1 = LOAD + 0x5fff,
+            d0 = LOAD + 0x6000,
+            d1 = LOAD + 0x6fff,
+            b0 = LOAD + 0x7000,
+            b1 = LOAD + 0x7fff,
+            va = VA,
+            foo = VA + 0x30,
+            bar = VA + 0x1000,
+        )
+    }
 
-    const LOAD: u64 = 0x8020_0000;
+    const LOAD: u64 = IMAGE_LOAD_GPA;
     const VA: u64 = 0xffff_8000_0801_0000;
     const MIB: u64 = 1 << 20;
-    /// Guest RAM of the fake: 4 MiB from 0x8000_0000.
-    const RAM: u64 = 4 * MIB;
+    /// Guest RAM of the fake: through 4 MiB past 0x8000_0000, the addresses
+    /// the fixtures use, whatever the host's layout puts before it (the
+    /// snapshot file is sparse, so the size costs nothing).
+    const RAM: u64 = file_offset(0x8000_0000) + 4 * MIB;
+
+    /// Memory file offset of a fixture address on this host.
+    const fn file_offset(gpa: u64) -> u64 {
+        match sparse::HOST {
+            sparse::Arch::Aarch64 => gpa - 0x8000_0000,
+            sparse::Arch::X86_64 => gpa,
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Stage {
@@ -1003,7 +1045,7 @@ ffff800008011000 T bar\n";
                 if self.space.get().is_some_and(|cap| used > cap) {
                     return Err(io::Error::from_raw_os_error(libc::ENOSPC));
                 }
-                f.write_all_at(&bytes, gpa - 0x8000_0000)?;
+                f.write_all_at(&bytes, file_offset(gpa))?;
             }
             f.sync_all()?;
             drop(f);
@@ -1058,7 +1100,7 @@ ffff800008011000 T bar\n";
     }
 
     fn map() -> Option<KernelMap> {
-        Some(KernelMap::parse(MAP).unwrap())
+        Some(KernelMap::parse(&map_text()).unwrap())
     }
 
     /// Linux keeps the fake's file sparse, so the real walk is tested
@@ -1087,8 +1129,16 @@ ffff800008011000 T bar\n";
     }
 
     fn with(api: &FakeApi, cap: u64, img: Vec<u8>, map: Option<KernelMap>) -> Checkpointer<'_> {
-        Checkpointer::new(api, api.dir.clone(), cap, RAM, img, map, MemoryCheck::End)
-            .with_page_finder(FINDER)
+        Checkpointer::new(
+            api,
+            api.dir.clone(),
+            cap,
+            RAM,
+            (LOAD, img),
+            map,
+            MemoryCheck::End,
+        )
+        .with_page_finder(FINDER)
     }
 
     fn cp(api: &FakeApi, cap: u64) -> Checkpointer<'_> {
@@ -1482,14 +1532,20 @@ ffff800008011000 T bar\n";
 
     #[test]
     fn self_patch_is_yellow() {
-        // An Image whose code page 1 starts with a NOP at 0x30 (`foo`).
+        // An image whose code page 1 has a NOP at 0x30 (`bar+0x30`) that the
+        // kernel flips to a branch: arm64 NOP/B, or x86 5-byte NOP/jmp, as
+        // the host's classifier expects.
+        let (nop, branch): (&[u8], &[u8]) = match sparse::HOST {
+            sparse::Arch::Aarch64 => (&[0x1f, 0x20, 0x03, 0xd5], &[0x10, 0, 0, 0x14]),
+            sparse::Arch::X86_64 => (&[0x0f, 0x1f, 0x44, 0, 0], &[0xe9, 0x00, 0x01, 0, 0]),
+        };
         let api = fake();
         let mut img = image();
-        img[0x1030..0x1034].copy_from_slice(&[0x1f, 0x20, 0x03, 0xd5]);
+        img[0x1030..0x1030 + nop.len()].copy_from_slice(nop);
         let mut c = with(&api, 64 * MIB, img.clone(), map());
         c.login(0);
         let mut page = img[0x1000..0x2000].to_vec();
-        page[0x30..0x34].copy_from_slice(&[0x10, 0, 0, 0x14]);
+        page[0x30..0x30 + branch.len()].copy_from_slice(branch);
         api.queue(LOAD + 0x1000, page);
         let e = c.checkpoint("interval", 1, true);
         assert!(!e.kernel_modified);

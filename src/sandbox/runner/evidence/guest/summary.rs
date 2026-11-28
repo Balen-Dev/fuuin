@@ -441,6 +441,9 @@ impl GuestSummary {
         };
         json!({
             "helper": helper,
+            // The guest runs on the host's architecture; this names the
+            // syscall table behind `syscalls.jsonl`.
+            "arch": std::env::consts::ARCH,
             "connected": self.connections.first().map(|c| rfc3339_utc(c.connected)),
             "disconnected": self.last_disconnect().map(rfc3339_utc),
             "reconnects": self.reconnects,
@@ -696,6 +699,11 @@ mod tests {
         assert_eq!(j["helper"]["version"], "0.1.0");
         assert_eq!(j["helper"]["protocol"], 1);
         assert_eq!(j["helper"]["boot"], "2026-11-23T10:00:00Z");
+        assert_eq!(
+            j["arch"],
+            std::env::consts::ARCH,
+            "the guest's architecture is the host's"
+        );
         assert_eq!(j["connected"], crate::clock::rfc3339_utc(T0));
         assert!(j["disconnected"].is_null(), "ended connected");
         assert_eq!(j["reconnects"], 1);
@@ -754,6 +762,10 @@ mod tests {
 
     #[test]
     fn absent_when_never_connected() {
+        if crate::sandbox::runner::evidence::memory::symbols::embedded_is_placeholder() {
+            eprintln!("skipped: this host's kernel map is a placeholder (it adds a kallsyms note)");
+            return;
+        }
         let base = std::env::temp_dir().join(format!("fg-abs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let ev = Evidence::create(&EvidenceSpec {

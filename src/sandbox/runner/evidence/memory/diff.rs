@@ -5,7 +5,7 @@
 //! pristine Image file. Findings are cumulative: every code/rodata page
 //! written since login is compared with its baseline page.
 
-use super::sparse::PAGE;
+use super::sparse::{Arch, HOST, PAGE};
 use super::symbols::{KernelMap, Region};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -164,6 +164,60 @@ pub fn is_self_patch(old: &[u8], new: &[u8], at: Option<(&KernelMap, u64)>) -> b
         .is_some_and(|t| map.region(t) == Region::Code)
 }
 
+/// One x86 instruction the kernel rewrites at run time (jump labels,
+/// static calls, static call returns), and where a branch goes relative
+/// to the next instruction.
+enum X86Patch {
+    Nop,
+    Ret,
+    Branch(i64),
+}
+
+/// 5-byte NOP, 2-byte NOP, `ret` padded with `int3`, `jmp rel32`,
+/// `call rel32`, `jmp rel8`.
+fn x86_patch(bytes: &[u8]) -> Option<X86Patch> {
+    match *bytes {
+        [0x0f, 0x1f, 0x44, 0x00, 0x00] | [0x66, 0x90] => Some(X86Patch::Nop),
+        [0xc3, 0xcc, 0xcc, 0xcc, 0xcc] => Some(X86Patch::Ret),
+        [0xe9 | 0xe8, a, b, c, d] => Some(X86Patch::Branch(i64::from(i32::from_le_bytes([
+            a, b, c, d,
+        ])))),
+        [0xeb, r] => Some(X86Patch::Branch(i64::from(r as i8))),
+        _ => None,
+    }
+}
+
+/// The x86_64 kernel's own patching: one 5-byte or 2-byte instruction
+/// (`old` and `new` are the whole instruction) that flips between a NOP,
+/// a `jmp`, a `call` or a padded `ret`. With a map (`at`: the map and the
+/// instruction's physical address) the instruction must lie in kernel
+/// code and every branch among the two must land in kernel code.
+pub fn is_self_patch_x86(old: &[u8], new: &[u8], at: Option<(&KernelMap, u64)>) -> bool {
+    if old.len() != new.len() || !matches!(old.len(), 2 | 5) {
+        return false;
+    }
+    let (Some(o), Some(n)) = (x86_patch(old), x86_patch(new)) else {
+        return false;
+    };
+    let Some((map, gpa)) = at else {
+        return true;
+    };
+    if map.region(gpa) != Region::Code {
+        return false;
+    }
+    let Some(pc) = map.phys_to_virt(gpa) else {
+        return false;
+    };
+    let next = pc.wrapping_add(old.len() as u64);
+    [o, n].iter().all(|p| match p {
+        X86Patch::Branch(rel) => next
+            .checked_add_signed(*rel)
+            .and_then(|t| map.virt_to_phys(t))
+            .is_some_and(|t| map.region(t) == Region::Code),
+        X86Patch::Nop | X86Patch::Ret => true,
+    })
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes.iter().take(HEX_BYTES) {
@@ -224,17 +278,24 @@ fn runs(old: &[u8; 4096], new: &[u8; 4096]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Findings for one page. A run in code (or anywhere without a map) whose
-/// aligned instruction words are all self-patches yields one self-patch per
-/// word (so a NOP/B pair sharing a byte is still one instruction); any other
-/// run is one `Modified` finding.
-fn page_findings(
+/// Findings for one page. On aarch64 a run in code (or anywhere without a
+/// map) whose aligned instruction words are all self-patches yields one
+/// self-patch per word (so a NOP/B pair sharing a byte is still one
+/// instruction). On x86_64, whose instructions are not aligned, a run that
+/// fits inside one 5-byte or 2-byte instruction the kernel patches (see
+/// [`is_self_patch_x86`]) is one self-patch of that length. Any other run
+/// is one `Modified` finding.
+pub fn page_findings_for(
+    arch: Arch,
     gpa: u64,
     old: &[u8; 4096],
     new: &[u8; 4096],
     map: Option<&KernelMap>,
     out: &mut Vec<(u64, Finding)>,
 ) {
+    if arch == Arch::X86_64 {
+        return page_findings_x86(gpa, old, new, map, out);
+    }
     // End of the last word already reported as a self-patch: a flip whose
     // middle byte is unchanged splits into two runs in the same word.
     let mut patched_end = 0;
@@ -267,6 +328,49 @@ fn page_findings(
     }
 }
 
+fn page_findings_x86(
+    gpa: u64,
+    old: &[u8; 4096],
+    new: &[u8; 4096],
+    map: Option<&KernelMap>,
+    out: &mut Vec<(u64, Finding)>,
+) {
+    // End of the last instruction reported as a self-patch: a flip whose
+    // middle bytes are unchanged splits into runs inside one instruction.
+    let mut patched_end = 0;
+    for (s, e) in runs(old, new) {
+        if s < patched_end {
+            continue;
+        }
+        let start = gpa + s as u64;
+        let patchable = map.is_none_or(|m| m.region(start) == Region::Code);
+        if patchable {
+            // The instruction may start up to len - 1 bytes before the run
+            // (a retargeted call keeps its opcode byte).
+            let window = [5usize, 2].into_iter().find_map(|len| {
+                (s.saturating_sub(len - 1)..=s)
+                    .filter(|&w| w >= patched_end && e <= w + len && w + len <= old.len())
+                    .find(|&w| {
+                        let at = map.map(|m| (m, gpa + w as u64));
+                        is_self_patch_x86(&old[w..w + len], &new[w..w + len], at)
+                    })
+                    .map(|w| (w, len))
+            });
+            if let Some((w, len)) = window {
+                let g = gpa + w as u64;
+                let f = finding(g, Class::SelfPatch, &old[w..w + len], &new[w..w + len], map);
+                out.push((g, f));
+                patched_end = w + len;
+                continue;
+            }
+        }
+        out.push((
+            start,
+            finding(start, Class::Modified, &old[s..e], &new[s..e], map),
+        ));
+    }
+}
+
 /// The outcome of a comparison. The verdict fields cover every finding,
 /// including those cut by the cap.
 #[derive(Debug)]
@@ -281,8 +385,18 @@ pub struct CompareResult {
     pub total: usize,
 }
 
-/// Compare every written page with its baseline.
+/// Compare every written page with its baseline, for this host's guest.
 pub fn compare(baseline: &Baseline, state: &State, map: Option<&KernelMap>) -> CompareResult {
+    compare_for(HOST, baseline, state, map)
+}
+
+/// [`compare`] with the self patch classifier of `arch`.
+pub fn compare_for(
+    arch: Arch,
+    baseline: &Baseline,
+    state: &State,
+    map: Option<&KernelMap>,
+) -> CompareResult {
     let mut found: Vec<(u64, Finding)> = Vec::new();
     let mut restored = Vec::new();
     for (&gpa, cur) in &state.pages {
@@ -293,7 +407,7 @@ pub fn compare(baseline: &Baseline, state: &State, map: Option<&KernelMap>) -> C
             restored.push(address(gpa, map));
             continue;
         }
-        page_findings(gpa, base, cur, map, &mut found);
+        page_findings_for(arch, gpa, base, cur, map, &mut found);
     }
     found.sort_by_key(|(gpa, _)| *gpa);
     let total = found.len();
@@ -395,6 +509,25 @@ ffff800008011000 T bar\n";
         v
     }
 
+    /// `compare` follows the host; the arm64 fixtures below ask for the
+    /// aarch64 classifier explicitly so they hold on an x86_64 host too.
+    #[test]
+    fn compare_uses_the_host_classifier() {
+        let m = map();
+        let mut old = [0u8; 4096];
+        let mut new = [0u8; 4096];
+        old[0x30..0x34].copy_from_slice(&NOP);
+        new[0x30..0x34].copy_from_slice(&B);
+        let mut out = Vec::new();
+        page_findings_for(HOST, LOAD, &old, &new, Some(&m), &mut out);
+        let expect = if HOST == Arch::Aarch64 {
+            Class::SelfPatch
+        } else {
+            Class::Modified
+        };
+        assert_eq!(out[0].1.class, expect);
+    }
+
     #[test]
     fn baseline_prefers_login_page_over_image() {
         let m = map();
@@ -450,6 +583,96 @@ ffff800008011000 T bar\n";
         assert_eq!(b_target(u32::from_le_bytes(B), 0x1000), Some(0x1040));
     }
 
+    const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00];
+    const NOP2: [u8; 2] = [0x66, 0x90];
+    const RET5: [u8; 5] = [0xc3, 0xcc, 0xcc, 0xcc, 0xcc];
+
+    fn jmp(rel: i32) -> [u8; 5] {
+        let r = rel.to_le_bytes();
+        [0xe9, r[0], r[1], r[2], r[3]]
+    }
+
+    fn call(rel: i32) -> [u8; 5] {
+        let r = rel.to_le_bytes();
+        [0xe8, r[0], r[1], r[2], r[3]]
+    }
+
+    #[test]
+    fn x86_self_patch_rule_without_a_map() {
+        assert!(is_self_patch_x86(&NOP5, &jmp(0x100), None));
+        assert!(is_self_patch_x86(&jmp(-0x100), &NOP5, None));
+        assert!(is_self_patch_x86(&call(0x40), &jmp(0x40), None));
+        assert!(is_self_patch_x86(&NOP5, &RET5, None));
+        assert!(is_self_patch_x86(&NOP2, &[0xeb, 0x10], None));
+        assert!(is_self_patch_x86(&[0xeb, 0xf0], &NOP2, None));
+        assert!(!is_self_patch_x86(
+            &NOP5,
+            &[0x90, 0x90, 0x90, 0x90, 0x90],
+            None
+        ));
+        assert!(!is_self_patch_x86(&NOP5, &[0xcc; 5], None));
+        assert!(!is_self_patch_x86(&NOP2, &[0xcd, 0x80], None));
+        assert!(!is_self_patch_x86(&NOP5[..4], &jmp(1)[..4], None));
+        assert!(!is_self_patch_x86(&[0u8; 3], &[1u8; 3], None));
+    }
+
+    #[test]
+    fn x86_self_patch_rule_with_a_map() {
+        let m = map();
+        let at = LOAD + 0x100;
+        // jmp from code into code: pc + 5 + rel lands in Kernel code.
+        assert!(is_self_patch_x86(&NOP5, &jmp(0x100), Some((&m, at))));
+        assert!(is_self_patch_x86(&call(0x100), &NOP5, Some((&m, at))));
+        assert!(is_self_patch_x86(&NOP2, &[0xeb, 0x10], Some((&m, at))));
+        // jmp into data (code is LOAD..+0x4000, data from +0x6000).
+        assert!(!is_self_patch_x86(&NOP5, &jmp(0x6000), Some((&m, at))));
+        // A short jump landing outside kernel code.
+        assert!(!is_self_patch_x86(
+            &NOP2,
+            &[0xeb, 0x10],
+            Some((&m, LOAD + 0x3ff0))
+        ));
+        // A ret needs no target.
+        assert!(is_self_patch_x86(&call(0x100), &RET5, Some((&m, at))));
+        // Outside kernel code it is never self patching.
+        assert!(!is_self_patch_x86(
+            &NOP5,
+            &jmp(0x10),
+            Some((&m, LOAD + 0x6100))
+        ));
+    }
+
+    #[test]
+    fn x86_page_findings_classify_runs() {
+        let m = map();
+        let mut old = [0u8; 4096];
+        let mut new = [0u8; 4096];
+        old[0x10..0x15].copy_from_slice(&NOP5);
+        new[0x10..0x15].copy_from_slice(&jmp(0x100));
+        old[0x40..0x42].copy_from_slice(&NOP2);
+        new[0x40..0x42].copy_from_slice(&[0xeb, 0x08]);
+        old[0x80..0x83].copy_from_slice(&[1, 2, 3]);
+        new[0x80..0x83].copy_from_slice(&[4, 5, 6]);
+        let mut out = Vec::new();
+        page_findings_for(Arch::X86_64, LOAD, &old, &new, Some(&m), &mut out);
+        let classes: Vec<(u64, Class, u64)> =
+            out.iter().map(|(g, f)| (*g, f.class, f.length)).collect();
+        assert_eq!(
+            classes,
+            vec![
+                (LOAD + 0x10, Class::SelfPatch, 5),
+                (LOAD + 0x40, Class::SelfPatch, 2),
+                (LOAD + 0x80, Class::Modified, 3),
+            ]
+        );
+        assert_eq!(out[0].1.before, "0f1f440000");
+        assert_eq!(out[0].1.after, "e900010000");
+        // The aarch64 classifier sees none of these as self patching.
+        let mut out = Vec::new();
+        page_findings_for(Arch::Aarch64, LOAD, &old, &new, Some(&m), &mut out);
+        assert!(out.iter().all(|(_, f)| f.class == Class::Modified));
+    }
+
     #[test]
     fn hook_shaped_flips_are_modified() {
         let m = map();
@@ -465,7 +688,7 @@ ffff800008011000 T bar\n";
         cur[8..12].copy_from_slice(&[0x00, 0x08, 0x00, 0x14]); // NOP → B +0x2000: rodata
         let mut state = State::default();
         state.pages.insert(LOAD + 0x3000, cur);
-        let r = compare(&b, &state, Some(&m));
+        let r = compare_for(Arch::Aarch64, &b, &state, Some(&m));
         assert!(r.any_modified);
         assert_eq!(r.self_patch_sites, 0);
         assert!(
@@ -501,7 +724,7 @@ ffff800008011000 T bar\n";
             findings: f,
             restored,
             ..
-        } = compare(&b, &state, Some(&m));
+        } = compare_for(Arch::Aarch64, &b, &state, Some(&m));
         assert!(restored.is_empty(), "{restored:?}");
         assert_eq!(f.len(), 3, "{f:#?}");
         assert_eq!(
@@ -546,7 +769,7 @@ ffff800008011000 T bar\n";
         cur[8..12].copy_from_slice(&[0x1f, 0x00, 0x00, 0x14]); // B, first byte equal
         let mut state = State::default();
         state.pages.insert(LOAD, cur);
-        let f = compare(&b, &state, Some(&m)).findings;
+        let f = compare_for(Arch::Aarch64, &b, &state, Some(&m)).findings;
         assert_eq!(f.len(), 1, "{f:#?}");
         assert_eq!(f[0].class, Class::SelfPatch);
         assert_eq!(f[0].address, format!("{:#x}", VA + 8));
@@ -564,7 +787,7 @@ ffff800008011000 T bar\n";
             findings: f,
             restored,
             ..
-        } = compare(&b, &state, Some(&m));
+        } = compare_for(Arch::Aarch64, &b, &state, Some(&m));
         assert!(f.is_empty(), "{f:#?}");
         assert_eq!(restored, vec![format!("{:#x}", VA + 0x2000)]);
     }
@@ -583,7 +806,7 @@ ffff800008011000 T bar\n";
             }
             state.pages.insert(LOAD + i * 0x1000, p);
         }
-        let f = compare(&b, &state, Some(&m)).findings;
+        let f = compare_for(Arch::Aarch64, &b, &state, Some(&m)).findings;
         assert_eq!(f.len(), 501);
         assert_eq!(f[500].symbol, "… and 3596 more");
         assert_eq!(f[500].length, 0);
@@ -604,7 +827,7 @@ ffff800008011000 T bar\n";
         p[3996..].fill(0);
         p[4000] = 1;
         state.pages.insert(LOAD + 0x1000, p);
-        let f = compare(&b, &state, None).findings;
+        let f = compare_for(Arch::Aarch64, &b, &state, None).findings;
         assert_eq!(f.len(), 1, "{f:#?}");
         assert_eq!(f[0].region, Region::Other);
         assert_eq!(f[0].class, Class::Modified);
@@ -627,7 +850,7 @@ ffff800008011000 T bar\n";
         cur[8..12].copy_from_slice(&[0x00, 0x20, 0x00, 0x14]);
         let mut state = State::default();
         state.pages.insert(LOAD, cur);
-        let r = compare(&b, &state, None);
+        let r = compare_for(Arch::Aarch64, &b, &state, None);
         assert_eq!(r.findings.len(), 1, "{:#?}", r.findings);
         assert_eq!(r.findings[0].class, Class::SelfPatch);
         assert_eq!(r.findings[0].before, "1f2003d5");
@@ -656,7 +879,7 @@ ffff800008011000 T bar\n";
     fn many_self_patches_stay_self_patch_past_the_cap() {
         let m = map();
         let (b, state) = nops_flipped(600);
-        let r = compare(&b, &state, Some(&m));
+        let r = compare_for(Arch::Aarch64, &b, &state, Some(&m));
         assert!(!r.any_modified);
         assert_eq!(r.self_patch_sites, 600);
         assert_eq!(r.total, 600);
@@ -672,7 +895,7 @@ ffff800008011000 T bar\n";
         let mut p = [2u8; 4096];
         p[10] = 9;
         state.pages.insert(LOAD + 0x1000, p);
-        let r = compare(&b, &state, Some(&m));
+        let r = compare_for(Arch::Aarch64, &b, &state, Some(&m));
         assert!(r.any_modified);
         assert_eq!(r.self_patch_sites, 500);
         assert_eq!(r.total, 501);
