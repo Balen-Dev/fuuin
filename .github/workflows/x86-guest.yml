@@ -63,16 +63,20 @@ jobs:
       - name: Guest artifacts
         env:
           GUEST_SOURCE: ${{ inputs.guest_source || 'download' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           bash guest/fetch-kernel.sh x86_64
-          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GUEST_TAG}"
           build=0
           if [ "$GUEST_SOURCE" = build ]; then
             build=1
           else
+            # gh with the job's token: a plain download of a release asset
+            # answers 404 while the repository is private. A persona pack
+            # built here would not match its pin (its file times follow the
+            # build date), so the published files are preferred.
             for f in rootfs-x86_64.ext4 persona-x86_64.tar SHA256SUMS; do
-              if ! curl -fsSL --proto '=https' --tlsv1.2 -o "guest/out/dl-$f" "$base/$f"; then
+              if ! gh release download "$GUEST_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$f" --output "guest/out/dl-$f" --clobber; then
                 echo "::notice::${GUEST_TAG} has no $f yet; building the guest on the runner instead"
                 rm -f guest/out/dl-*
                 build=1
