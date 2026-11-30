@@ -147,6 +147,13 @@ impl GuestHandle {
         st.generation != 0 && st.hello_sent
     }
 
+    /// Whether the detach sync should be tried: the helper is connected, or
+    /// a memory snapshot cut the channel and it is expected back
+    /// ([`GuestHandle::sync_at_detach`] waits for it).
+    pub fn worth_syncing(&self) -> bool {
+        self.connected() || self.state().checkpoint_since
+    }
+
     /// The last `n` taken per stream.
     pub fn seen(&self) -> Counts {
         self.state().seen
@@ -565,6 +572,16 @@ mod tests {
         let r = h.sync_at_detach(Duration::from_secs(5));
         assert_eq!(r, SyncOutcome::NotConnected);
         assert_eq!(r.as_str(), "not connected");
+    }
+
+    #[test]
+    fn worth_syncing_when_connected_or_after_a_snapshot() {
+        let h = GuestHandle::default();
+        assert!(!h.worth_syncing(), "never connected");
+        h.note_snapshot();
+        assert!(h.worth_syncing(), "a snapshot cut the channel");
+        let (h, _peer) = pair();
+        assert!(h.worth_syncing(), "connected");
     }
 
     /// A memory snapshot cut the channel: the sync waits for the helper to

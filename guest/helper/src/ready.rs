@@ -52,6 +52,18 @@ pub fn wait(rx: &Receiver<()>, n: usize, timeout: Duration) -> usize {
     got
 }
 
+/// How long the marker stays before the daemon removes it: longer than the
+/// guest init waits for it (6 s).
+pub const MARK_TTL: Duration = Duration::from_secs(10);
+
+/// Sleeps `delay`, then removes the marker (a missing one is fine). The
+/// daemon removes it, not init: a command that names a file created after
+/// boot is taken for the sample by the sample rule.
+pub fn clear_after(path: &Path, delay: Duration) {
+    std::thread::sleep(delay);
+    let _ = std::fs::remove_file(path);
+}
+
 /// Creates the marker file (an existing one is replaced).
 pub fn mark(path: &Path) -> io::Result<()> {
     std::fs::write(path, b"")
@@ -106,6 +118,15 @@ mod tests {
         });
         assert_eq!(wait(&rx, 1, Duration::from_secs(5)), 1);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn clear_after_removes_the_marker() {
+        let p = std::env::temp_dir().join(format!("sysmond-clear-{}", std::process::id()));
+        mark(&p).unwrap();
+        clear_after(&p, Duration::from_millis(20));
+        assert!(!p.exists());
+        clear_after(&p, Duration::ZERO);
     }
 
     #[test]

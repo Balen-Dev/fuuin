@@ -143,6 +143,7 @@ pub fn run() -> i32 {
     // READY_WAIT, whichever comes first.
     ready::wait(&ready_rx, 3, ready::READY_WAIT);
     let _ = ready::mark(Path::new(ready::READY_PATH));
+    ready::clear_after(Path::new(ready::READY_PATH), ready::MARK_TTL);
 
     loop {
         thread::park();
