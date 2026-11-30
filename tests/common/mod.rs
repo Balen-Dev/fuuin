@@ -32,6 +32,66 @@ pub const SAMPLE_SHA256: &str = if cfg!(target_arch = "x86_64") {
     "595b4df9e9f24861683a4577749d391828895d5a46f068688db2ee526d0da3b2"
 };
 
+/// A tiny static 32-bit (i386) ELF, for an x86_64 guest: through `int 0x80`
+/// it calls mkdir("/tmp/i386-was-here", 0755), write(1, "i386-sample-ran\n", 16)
+/// and exit(0). `mkdir` is a traced call, number 39 in the i386 table.
+pub fn tiny_elf_i386() -> Vec<u8> {
+    const BASE: u32 = 0x0804_8000;
+    const HEADERS: u32 = 52 + 32;
+    const PATH: &[u8] = b"/tmp/i386-was-here\0";
+    const MSG: &[u8] = b"i386-sample-ran\n";
+    const CODE_LEN: u32 = 48;
+    let path_at = BASE + HEADERS + CODE_LEN;
+    let msg_at = path_at + PATH.len() as u32;
+    let mut code: Vec<u8> = Vec::new();
+    code.extend([0xb8, 39, 0, 0, 0]); // mov eax, 39 (mkdir)
+    code.push(0xbb); // mov ebx, path
+    code.extend(path_at.to_le_bytes());
+    code.extend([0xb9, 0xed, 0x01, 0, 0]); // mov ecx, 0755
+    code.extend([0xcd, 0x80]); // int 0x80
+    code.extend([0xb8, 4, 0, 0, 0]); // mov eax, 4 (write)
+    code.extend([0xbb, 1, 0, 0, 0]); // mov ebx, 1
+    code.push(0xb9); // mov ecx, msg
+    code.extend(msg_at.to_le_bytes());
+    code.push(0xba); // mov edx, len
+    code.extend((MSG.len() as u32).to_le_bytes());
+    code.extend([0xcd, 0x80]); // int 0x80
+    code.extend([0xb8, 1, 0, 0, 0]); // mov eax, 1 (exit)
+    code.extend([0x31, 0xdb]); // xor ebx, ebx
+    code.extend([0xcd, 0x80]); // int 0x80
+    assert_eq!(code.len() as u32, CODE_LEN);
+    let size = HEADERS + CODE_LEN + (PATH.len() + MSG.len()) as u32;
+    let mut elf: Vec<u8> = Vec::new();
+    // ELF32 header: little endian, executable, EM_386.
+    elf.extend([0x7f, b'E', b'L', b'F', 1, 1, 1, 0]);
+    elf.extend([0u8; 8]);
+    elf.extend(2u16.to_le_bytes()); // e_type: ET_EXEC
+    elf.extend(3u16.to_le_bytes()); // e_machine: EM_386
+    elf.extend(1u32.to_le_bytes()); // e_version
+    elf.extend((BASE + HEADERS).to_le_bytes()); // e_entry
+    elf.extend(52u32.to_le_bytes()); // e_phoff
+    elf.extend(0u32.to_le_bytes()); // e_shoff
+    elf.extend(0u32.to_le_bytes()); // e_flags
+    elf.extend(52u16.to_le_bytes()); // e_ehsize
+    elf.extend(32u16.to_le_bytes()); // e_phentsize
+    elf.extend(1u16.to_le_bytes()); // e_phnum
+    elf.extend([0u8; 6]); // e_shentsize, e_shnum, e_shstrndx
+    // One PT_LOAD segment covering the whole file, read and execute.
+    elf.extend(1u32.to_le_bytes()); // p_type
+    elf.extend(0u32.to_le_bytes()); // p_offset
+    elf.extend(BASE.to_le_bytes()); // p_vaddr
+    elf.extend(BASE.to_le_bytes()); // p_paddr
+    elf.extend(size.to_le_bytes()); // p_filesz
+    elf.extend(size.to_le_bytes()); // p_memsz
+    elf.extend(5u32.to_le_bytes()); // p_flags: R + X
+    elf.extend(0x1000u32.to_le_bytes()); // p_align
+    assert_eq!(elf.len() as u32, HEADERS);
+    elf.extend(code);
+    elf.extend(PATH);
+    elf.extend(MSG);
+    elf
+}
+
 /// A tiny static ELF for the guest's architecture: write(1, "sample-ran-ok\n", 14); exit(0).
 /// 166 bytes on aarch64, 167 on x86_64.
 pub fn tiny_elf() -> Vec<u8> {
@@ -91,6 +151,29 @@ pub fn tiny_elf() -> Vec<u8> {
     e.extend_from_slice(MSG);
     assert_eq!(e.len() as u64, total);
     e
+}
+
+/// SHA-256 of [`tiny_elf_i386`] (checked to print its line and make its
+/// directory in a linux/386 container).
+pub const SAMPLE_I386_SHA256: &str =
+    "e1dbbb567af70be151f332ae8e02d46b51294b87cf23eac1022941edebc263a9";
+
+/// Checks the 32-bit sample is a static i386 ELF with the pinned length and
+/// hash.
+pub fn assert_tiny_elf_i386() {
+    use sha2::{Digest, Sha256};
+    let e = tiny_elf_i386();
+    assert_eq!(&e[..4], b"\x7fELF");
+    assert_eq!(e[4], 1, "ELFCLASS32");
+    assert_eq!(e[5], 1, "little endian");
+    assert_eq!(u16::from_le_bytes([e[16], e[17]]), 2, "ET_EXEC");
+    assert_eq!(u16::from_le_bytes([e[18], e[19]]), 3, "EM_386");
+    assert_eq!(e.len(), 167);
+    let hex: String = Sha256::digest(&e)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(hex, SAMPLE_I386_SHA256);
 }
 
 /// Checks the sample is a 64-bit static ELF of this architecture with the

@@ -46,12 +46,14 @@ Published in the `guest-v2` release (`GUEST_RELEASE_TAG = "guest-v2"`, 2026-11-2
 
 ## Built artifacts (x86_64, not committed)
 
-Published in the `guest-x86_64-v2` release (`GUEST_RELEASE_TAG_X86_64 = "guest-x86_64-v2"`). The x86_64 artifacts have their own release series so that neither architecture's pins move when the other is rebuilt. The rootfs was built 2026-11-30 natively on an x86_64 Arch Linux laptop with `guest/build-rootfs.sh x86_64`. The kernel and the persona pack are the files of `guest-x86_64-v1`, unchanged.
+Published in the `guest-x86_64-v3` release (`GUEST_RELEASE_TAG_X86_64 = "guest-x86_64-v3"`). The x86_64 artifacts have their own release series so that neither architecture's pins move when the other is rebuilt. The rootfs was built 2026-11-30 natively on an x86_64 Arch Linux laptop with `guest/build-rootfs.sh x86_64`. The kernel and the persona pack are the files of `guest-x86_64-v1`, unchanged.
 
-`guest-x86_64-v1` is superseded and must not be used. Its rootfs was built before the helper had the x86_64 syscall table, so its helper asked audit for aarch64 calls and `syscalls.jsonl` stayed empty. The `v2` rootfs also carries the init that holds the console login until the helper's watchers are set up.
+`guest-x86_64-v3` replaces `guest-x86_64-v2` (rootfs sha256 `1c23b9dc046f55e05a4f80435920892c8b2d3acfdf09d428379b7f1d1b73221c`): its helper also traces the 32-bit ABI (`int 0x80` and 32-bit ELFs) with a second pair of audit rules, and an end to end test with a 32-bit sample passed on it on 2026-11-30.
+
+`guest-x86_64-v1` is superseded and must not be used. Its rootfs was built before the helper had the x86_64 syscall table, so its helper asked audit for aarch64 calls and `syscalls.jsonl` stayed empty. From `v2` on the rootfs also carries the init that holds the console login until the helper's watchers are set up.
 
 - `vmlinux-x86_64`: as above
-- `rootfs-x86_64.ext4` sha256 `1c23b9dc046f55e05a4f80435920892c8b2d3acfdf09d428379b7f1d1b73221c` (2026-11-30), 268435456 bytes apparent (256 MiB, sparse), no journal. Same Dockerfile, init script and hidden tool set as the aarch64 image. Every pinned Alpine package exists for x86_64 at the pinned version, `ltrace` included.
+- `rootfs-x86_64.ext4` sha256 `4aa29a482893d8dae4926511e760d1720e32fc24bc8eb3c97633448ddf2ec062` (2026-11-30), 268435456 bytes apparent (256 MiB, sparse), no journal. Same Dockerfile, init script and hidden tool set as the aarch64 image. Every pinned Alpine package exists for x86_64 at the pinned version, `ltrace` included.
 - `persona-x86_64.tar` sha256 `93bcca3624e54812bd823d67bd7b87ab43b392b47e180cc9b9c5cac00ca59b97`, 552960 bytes, built by `guest/persona/build-persona.sh x86_64` (same content as the aarch64 pack, the architecture only reaches the wtmp kernel release string and the file name).
 - Alpine package pins moved on 2026-11-28 for both architectures (`python3` 3.14.10-r1 to r2, `shadow` 4.18.0-r1 to 4.20.4-r0) because the 3.24 repository had dropped the older builds. The published aarch64 files are unchanged by this: they are files, not rebuilt.
 

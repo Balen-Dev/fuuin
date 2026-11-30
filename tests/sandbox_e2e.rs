@@ -83,6 +83,12 @@ fn tiny_elf_is_a_static_elf_of_this_architecture() {
     common::assert_tiny_elf_is_native();
 }
 
+/// The 32-bit sample of the i386 test is what its comment says.
+#[test]
+fn i386_sample_is_a_32_bit_elf() {
+    common::assert_tiny_elf_i386();
+}
+
 /// A child process attached to the slave side of a fresh pty.
 struct PtyChild {
     pid: libc::pid_t,
@@ -947,6 +953,24 @@ fn sandbox_end_to_end_guest_helper() {
         raw.starts_with("{\"t\":") && at.windows(2).all(|w| w[0] < w[1]),
         "syscalls.jsonl field order: {raw}"
     );
+    // `abi` sits between `nr` and `args` and names the native ABI (the
+    // sample is a native ELF). A guest built before the helper wrote it
+    // has no `abi`; that is noted, not failed, until every guest release
+    // carries the new helper.
+    match raw.find("\"abi\":") {
+        Some(abi) => {
+            assert!(
+                at[9] < abi && abi < at[10],
+                "abi after nr, before args: {raw}"
+            );
+            assert_eq!(
+                exec["abi"],
+                std::env::consts::ARCH,
+                "abi of a native sample"
+            );
+        }
+        None => println!("note: this guest's helper writes no abi field (older helper)"),
+    }
     assert_eq!(exec["nr"], EXECVE_NR, "execve nr of this architecture");
     assert_eq!(exec["ret"], 0, "execve ret");
     assert_eq!(exec["success"], true, "execve success");
@@ -1331,4 +1355,54 @@ fn assert_no_leftovers() {
         ["mounts:", "sessions:", "procs:", "shm:", "evidence:", "end"],
         "leftovers on the Linux host"
     );
+}
+
+/// A 32-bit program on an x86_64 guest calls the kernel through `int 0x80`,
+/// under the i386 ABI with its own syscall numbers. The helper traces it
+/// with a second pair of audit rules and names the calls from the i386
+/// table.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "needs KVM, Firecracker and the guest assets on an x86_64 host; see module docs"]
+fn sandbox_end_to_end_i386_sample() {
+    let _vm = vm_lock();
+    let scratch = Scratch::new("i386");
+    // The session folder is named after the sample file.
+    let sample = scratch.0.join("hello-elf");
+    std::fs::write(&sample, common::tiny_elf_i386()).unwrap();
+    let home = scratch.home("i386");
+
+    let mut front = spawn_plain(&sample, &home);
+    let at = front.wait_for("web-07:~$ ", 0, Duration::from_secs(360));
+    front.send(b"/sample/hello-elf\r");
+    front.wait_for("i386-sample-ran", at, Duration::from_secs(30));
+    // Time for the audit events to be judged and sent (see the guest
+    // helper test).
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        front.pump(deadline.saturating_duration_since(Instant::now()));
+    }
+    front.send(b"\x1d\x1d\x1d");
+    let code = front.wait_exit(Duration::from_secs(120));
+    let transcript = strip_ansi(&front.text());
+    println!("----- i386 transcript -----\n{transcript}\n----- end -----");
+    assert_eq!(code, 0, "front exit code");
+    assert_no_leftovers();
+
+    let (session, _meta) = the_session(&home);
+    let guest = read_json(&session.join("guest.json"));
+    assert_eq!(
+        guest["compat_unavailable"], false,
+        "the kernel took the 32-bit rules: {guest:#}"
+    );
+    let sys = jsonl(&session.join("syscalls.jsonl"));
+    let mkdir = sys
+        .iter()
+        .find(|l| l["abi"] == "i386" && l["syscall"] == "mkdir")
+        .unwrap_or_else(|| panic!("no i386 mkdir line: {sys:#?}"));
+    println!("syscalls.jsonl: {mkdir}");
+    assert_eq!(mkdir["nr"], 39, "mkdir's i386 number");
+    assert_eq!(mkdir["exe"], "/sample/hello-elf");
+    assert_eq!(mkdir["success"], true);
+    assert_eq!(mkdir["paths"][0], "/tmp/i386-was-here");
 }

@@ -5,3 +5,7 @@ guest/out/
 vmlinux-*
 persona-*.tar
 .superpowers/
+
+# Left by scripts/run-sandbox-tests.sh and scripts/verify-x86.sh
+/run-sandbox-tests.log
+/verify-x86-sample.sh

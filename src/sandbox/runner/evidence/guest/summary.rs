@@ -213,6 +213,10 @@ pub struct CtlCounts {
     pub incomplete: BTreeMap<String, u64>,
     /// Streams whose capture could not start (`unavailable`), once each.
     pub unavailable: Vec<String>,
+    /// The guest kernel refused the audit rules for its 32-bit compat ABI
+    /// (`compat_unavailable`, x86_64 only): `syscalls.jsonl` has the 64-bit
+    /// calls but none made through `int 0x80` or by a 32-bit ELF.
+    pub compat_unavailable: bool,
     /// What a `degraded` line named (a mount), once each.
     pub degraded: Vec<String>,
     /// Events this host does not know, once each.
@@ -469,6 +473,7 @@ impl GuestSummary {
             "overflow": self.ctl.overflow.values().fold(0u64, |a, b| a.saturating_add(*b)),
             "overflow_streams": self.ctl.overflow.keys().collect::<Vec<_>>(),
             "unavailable": self.ctl.unavailable,
+            "compat_unavailable": self.ctl.compat_unavailable,
             "degraded": self.ctl.degraded,
             "kallsyms": self.kallsyms,
             "shutdown": self.shutdown.as_ref().map(|s| json!({
@@ -619,6 +624,9 @@ impl GuestSummary {
         for s in &self.ctl.unavailable {
             add(format!("guest {s} capture unavailable"));
         }
+        if self.ctl.compat_unavailable {
+            add("guest sys capture of the 32-bit ABI unavailable: the kernel refused its audit rules, so syscalls made through int 0x80 or by a 32-bit ELF are not in syscalls.jsonl".to_string());
+        }
         for d in &self.ctl.degraded {
             add(match d.strip_suffix(":unwatched") {
                 Some(m) => format!("guest file capture is not watching {m}"),
@@ -747,6 +755,7 @@ mod tests {
         assert_eq!(j["overflow"], 3);
         assert_eq!(j["overflow_streams"], serde_json::json!(["file", "proc"]));
         assert_eq!(j["unavailable"], serde_json::json!(["sys"]));
+        assert_eq!(j["compat_unavailable"], false);
         assert_eq!(j["degraded"], serde_json::json!(["/run"]));
         for k in ["kallsyms", "shutdown", "sync_at_detach", "absent"] {
             assert!(j.get(k).is_some_and(|v| v.is_null()), "{k} is null");
@@ -838,6 +847,13 @@ mod tests {
         assert!(
             s.notes()
                 .contains(&"guest file capture is not watching /dev/shm".to_string())
+        );
+        s.ctl.compat_unavailable = true;
+        assert!(s.to_json()["compat_unavailable"] == true);
+        assert!(
+            s.notes()
+                .iter()
+                .any(|n| n.starts_with("guest sys capture of the 32-bit ABI unavailable"))
         );
         // The last close counts even when `connections` is full.
         s.connections.clear();

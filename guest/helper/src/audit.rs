@@ -2,7 +2,8 @@
 //! turned into one `sys` line per syscall of the sample's process tree.
 //!
 //! The thread registers as the audit daemon (`AUDIT_SET` with its own pid),
-//! installs syscall-exit rules for [`SYSCALLS`], and receives each event as
+//! installs syscall-exit rules for [`SYSCALLS`] (and, on x86_64, for
+//! [`SYSCALLS_I386`], the kernel's 32-bit compat ABI), and receives each event as
 //! a series of text records sharing a serial: `SYSCALL`, then any of
 //! `EXECVE`, `CWD`, `PATH`, `SOCKADDR`, `PROCTITLE`, and `EOE` last. The
 //! record type is the `nlmsg_type`; the payload is
@@ -99,10 +100,10 @@ pub const SYSCALLS_AARCH64: &[(&str, u32)] = &[
 /// The traced syscalls and their x86_64 numbers (arch/x86/entry/syscalls/
 /// syscall_64.tbl, kernel 6.1): the aarch64 set plus the legacy calls x86_64
 /// still has (`open`, `unlink`, `fork` and the like, which an old libc or a
-/// hand-written sample uses next to the `at` forms) and `accept`. Only the
-/// 64-bit ABI is traced: the guest kernel's 32-bit compat ABI (`int 0x80`,
-/// 32-bit ELFs, `AUDIT_ARCH_I386`) has its own numbers and is not covered
-/// by these rules yet.
+/// hand-written sample uses next to the `at` forms) and `accept`. These are
+/// the numbers of the 64-bit ABI (`AUDIT_ARCH_X86_64`). The same kernel's
+/// 32-bit compat ABI has its own in [`SYSCALLS_I386`], and an x86_64 helper
+/// loads one rule pair for each ABI.
 pub const SYSCALLS_X86_64: &[(&str, u32)] = &[
     // Process.
     ("execve", 59),
@@ -166,6 +167,92 @@ pub const SYSCALLS_X86_64: &[(&str, u32)] = &[
     ("process_vm_writev", 311),
 ];
 
+/// The traced syscalls under the x86_64 kernel's 32-bit compat ABI
+/// (`AUDIT_ARCH_I386`: `int 0x80` from any process, or a 32-bit ELF), with
+/// their i386 numbers (arch/x86/entry/syscalls/syscall_32.tbl, kernel 6.1).
+/// The names of [`SYSCALLS_X86_64`] where i386 has them, plus what i386
+/// does differently. The uid and gid calls exist in a 16-bit form (`setuid`
+/// 23, what a hand-written sample uses) and a 32-bit form (`setuid32` 213,
+/// what a libc uses), likewise `setgid`, `setresuid`, `setresgid`, `chown`
+/// and `lchown`. `truncate64` and `ftruncate64` take a 64-bit length next
+/// to `truncate` and `ftruncate`. `socketcall` (102) multiplexes every
+/// socket call (the sub-call is `a0`, `SYS_CONNECT` is 3) and was the only
+/// way to make one before kernel 4.3 gave i386 the direct `socket`,
+/// `connect`, `bind`, `listen`, `accept4`, `sendto` and `sendmsg`, so a
+/// libc may use either. i386 has no `accept`: it goes through `socketcall`
+/// or `accept4`. Loaded on x86_64 only, unused on aarch64.
+pub const SYSCALLS_I386: &[(&str, u32)] = &[
+    // Process.
+    ("execve", 11),
+    ("execveat", 358),
+    ("ptrace", 26),
+    ("kill", 37),
+    ("tkill", 238),
+    ("prctl", 172),
+    ("setuid", 23),
+    ("setuid32", 213),
+    ("setgid", 46),
+    ("setgid32", 214),
+    ("setresuid", 164),
+    ("setresuid32", 208),
+    ("setresgid", 170),
+    ("setresgid32", 210),
+    ("setsid", 66),
+    ("fork", 2),
+    ("vfork", 190),
+    // Files.
+    ("open", 5),
+    ("openat", 295),
+    ("openat2", 437),
+    ("creat", 8),
+    ("unlink", 10),
+    ("unlinkat", 301),
+    ("rename", 38),
+    ("renameat", 302),
+    ("renameat2", 353),
+    ("link", 9),
+    ("linkat", 303),
+    ("symlink", 83),
+    ("symlinkat", 304),
+    ("chmod", 15),
+    ("fchmodat", 306),
+    ("chown", 182),
+    ("chown32", 212),
+    ("lchown", 16),
+    ("lchown32", 198),
+    ("fchownat", 298),
+    ("mkdir", 39),
+    ("rmdir", 40),
+    ("access", 33),
+    ("readlink", 85),
+    ("mknod", 14),
+    ("mount", 21),
+    ("umount2", 52),
+    ("memfd_create", 356),
+    ("truncate", 92),
+    ("truncate64", 193),
+    ("ftruncate", 93),
+    ("ftruncate64", 194),
+    // Network.
+    ("socket", 359),
+    ("socketcall", 102),
+    ("connect", 362),
+    ("bind", 361),
+    ("listen", 363),
+    ("accept4", 364),
+    ("sendto", 369),
+    ("sendmsg", 370),
+    // Kernel-facing.
+    ("init_module", 128),
+    ("finit_module", 350),
+    ("bpf", 357),
+    ("perf_event_open", 336),
+    ("kexec_load", 283),
+    ("reboot", 88),
+    ("mprotect", 125),
+    ("process_vm_writev", 348),
+];
+
 /// The table of the architecture this helper is built for: the guest runs
 /// on the host's architecture, so the helper traces its own.
 pub const SYSCALLS: &[(&str, u32)] = if cfg!(target_arch = "x86_64") {
@@ -182,21 +269,13 @@ pub const ARCH: &str = if cfg!(target_arch = "x86_64") {
     "aarch64"
 };
 
-const NR_EXECVE: u32 = if cfg!(target_arch = "x86_64") {
-    59
-} else {
-    221
-};
-const NR_EXECVEAT: u32 = if cfg!(target_arch = "x86_64") {
-    322
-} else {
-    281
-};
 const NR_MPROTECT: u32 = if cfg!(target_arch = "x86_64") {
     10
 } else {
     226
 };
+/// `mprotect` under the 32-bit compat ABI ([`SYSCALLS_I386`]).
+const NR_MPROTECT_I386: u32 = 125;
 /// `PROT_EXEC` (asm-generic/mman-common.h).
 const PROT_EXEC: u32 = 0x4;
 
@@ -247,13 +326,19 @@ const AUDIT_ARCH: u32 = 11;
 const AUDIT_ARG2: u32 = 202;
 const AUDIT_EQUAL: u32 = 0x4000_0000;
 const AUDIT_BIT_MASK: u32 = 0x0800_0000;
-/// The audit arch value of this helper's architecture:
-/// `EM_AARCH64 (183) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE` or
-/// `EM_X86_64 (62) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`.
+/// The audit arch values a `SYSCALL` record carries in `arch=` and a rule
+/// matches with `AUDIT_ARCH`: `EM_AARCH64 (183) | __AUDIT_ARCH_64BIT |
+/// __AUDIT_ARCH_LE`, `EM_X86_64 (62) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`
+/// and, for the x86_64 kernel's 32-bit compat ABI, `EM_386 (3) |
+/// __AUDIT_ARCH_LE` (no 64-bit bit).
+const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+/// The audit arch value of this helper's own architecture.
 const AUDIT_ARCH_NATIVE: u32 = if cfg!(target_arch = "x86_64") {
-    0xC000_003E
+    AUDIT_ARCH_X86_64
 } else {
-    0xC000_00B7
+    AUDIT_ARCH_AARCH64
 };
 const AUDIT_BITMASK_SIZE: usize = 64;
 const AUDIT_MAX_FIELDS: usize = 64;
@@ -286,9 +371,27 @@ const MAX_ARGV_JSON: usize = 24 * 1024;
 /// dropped `EXECVE` records of the event.
 const MARK_ARGV_TRUNCATED: u16 = u16::MAX;
 
-/// The name of a syscall number of this architecture in [`SYSCALLS`].
-fn name_of(nr: u32) -> Option<&'static str> {
-    SYSCALLS.iter().find(|&&(_, n)| n == nr).map(|&(s, _)| s)
+/// The ABI an audit arch value names, with its table: `x86_64`, `i386`
+/// (the x86_64 kernel's 32-bit compat ABI) or `aarch64`. Any other value
+/// is an ABI this helper does not trace.
+fn abi_of(arch: u32) -> Option<(&'static str, &'static [(&'static str, u32)])> {
+    match arch {
+        AUDIT_ARCH_X86_64 => Some(("x86_64", SYSCALLS_X86_64)),
+        AUDIT_ARCH_I386 => Some(("i386", SYSCALLS_I386)),
+        AUDIT_ARCH_AARCH64 => Some(("aarch64", SYSCALLS_AARCH64)),
+        _ => None,
+    }
+}
+
+/// The name of syscall number `nr` under the ABI `arch` (a `SYSCALL`
+/// record's `arch=`), from that ABI's table only: a 64-bit number is never
+/// named with the 32-bit table, nor the reverse.
+fn name_of(arch: u32, nr: u32) -> Option<&'static str> {
+    abi_of(arch)?
+        .1
+        .iter()
+        .find(|&&(_, n)| n == nr)
+        .map(|&(s, _)| s)
 }
 
 /// One audit record: its type, serial and raw `key=value` fields.
@@ -474,6 +577,12 @@ impl Event {
     pub fn assemble(records: &[Record]) -> Option<SysLine> {
         let sys = records.iter().find(|r| r.ty == AUDIT_SYSCALL)?;
         let nr = sys.num("syscall").unwrap_or(0);
+        // `arch=` is the audit arch value in hex (`c00000b7`, `40000003`).
+        let arch = sys
+            .get("arch")
+            .and_then(|a| u32::from_str_radix(a, 16).ok())
+            .unwrap_or(0);
+        let name = name_of(arch, nr);
         let of = |ty: u16, key: &str| records.iter().find(|r| r.ty == ty)?.get(key);
         let mut line = SysLine {
             guest_t: String::new(),
@@ -483,8 +592,13 @@ impl Event {
             uid: sys.num("uid").unwrap_or(0),
             comm: sys.get("comm").map(unhex).unwrap_or_default(),
             exe: sys.get("exe").map(unhex).unwrap_or_default(),
-            syscall: name_of(nr).map_or_else(|| nr.to_string(), String::from),
+            syscall: name.map_or_else(|| nr.to_string(), String::from),
             nr,
+            // An ABI this helper does not trace keeps the kernel's hex.
+            abi: abi_of(arch).map_or_else(
+                || sys.get("arch").unwrap_or("").to_string(),
+                |(abi, _)| abi.to_string(),
+            ),
             args: (0..4)
                 .map(|i| format!("0x{}", sys.get(&format!("a{i}")).unwrap_or("0")))
                 .collect(),
@@ -496,7 +610,7 @@ impl Event {
             argv: None,
             truncated: false,
         };
-        if nr == NR_EXECVE || nr == NR_EXECVEAT {
+        if matches!(name, Some("execve" | "execveat")) {
             if let Some((a, cut)) = argv(records) {
                 line.argv = Some(a);
                 line.truncated = cut;
@@ -686,7 +800,7 @@ fn argv(records: &[Record]) -> Option<(Vec<String>, bool)> {
 /// `mprotect` is wanted only with `PROT_EXEC` (also filtered by the rule;
 /// this covers the fallback rule without the argument field).
 pub fn wanted(line: &SysLine) -> bool {
-    line.nr != NR_MPROTECT
+    line.syscall != "mprotect"
         || line
             .args
             .get(2)
@@ -840,7 +954,7 @@ pub fn verdict(pids: &Pids, line: &SysLine, self_pid: u32, now: Instant) -> Verd
     if line.pid == self_pid || line.ppid == self_pid || is_ours(pids, line.pid, self_pid) {
         return Verdict::Drop;
     }
-    let exec = line.nr == NR_EXECVE || line.nr == NR_EXECVEAT;
+    let exec = matches!(line.syscall.as_str(), "execve" | "execveat");
     // The event's own exit record vouches for it only with the same parent,
     // or after the re-parenting to init that follows a parent's exit.
     // Accepted limit: a pid reused within the TTL, before its fork is seen,
@@ -1106,28 +1220,53 @@ fn rule(nrs: &[u32], fields: &[(u32, u32, u32)]) -> Vec<u8> {
     w.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
+/// The arch field of a rule: every rule matches exactly one ABI, this
+/// helper's own or (on x86_64) the 32-bit compat ABI.
 const ARCH_FIELD: (u32, u32, u32) = (AUDIT_ARCH, AUDIT_EQUAL, AUDIT_ARCH_NATIVE);
+const ARCH_FIELD_I386: (u32, u32, u32) = (AUDIT_ARCH, AUDIT_EQUAL, AUDIT_ARCH_I386);
 
-/// Every traced syscall but `mprotect`, this architecture only.
-fn main_rule() -> Vec<u8> {
-    let nrs: Vec<u32> = SYSCALLS
+/// Every traced syscall of `table` but its `mprotect` (`nr_mprotect`), for
+/// the one ABI `arch` names.
+fn main_rule_for(table: &[(&str, u32)], arch: (u32, u32, u32), nr_mprotect: u32) -> Vec<u8> {
+    let nrs: Vec<u32> = table
         .iter()
         .map(|&(_, n)| n)
-        .filter(|&n| n != NR_MPROTECT)
+        .filter(|&n| n != nr_mprotect)
         .collect();
-    rule(&nrs, &[ARCH_FIELD])
+    rule(&nrs, &[arch])
 }
 
-/// `mprotect`, with `a2 & PROT_EXEC` when `exec_only`.
-fn mprotect_rule(exec_only: bool) -> Vec<u8> {
+/// `mprotect` (`nr_mprotect`) under the ABI `arch` names, with `a2 &
+/// PROT_EXEC` when `exec_only`.
+fn mprotect_rule_for(arch: (u32, u32, u32), nr_mprotect: u32, exec_only: bool) -> Vec<u8> {
     if exec_only {
         rule(
-            &[NR_MPROTECT],
-            &[ARCH_FIELD, (AUDIT_ARG2, AUDIT_BIT_MASK, PROT_EXEC)],
+            &[nr_mprotect],
+            &[arch, (AUDIT_ARG2, AUDIT_BIT_MASK, PROT_EXEC)],
         )
     } else {
-        rule(&[NR_MPROTECT], &[ARCH_FIELD])
+        rule(&[nr_mprotect], &[arch])
     }
+}
+
+/// Every traced syscall but `mprotect`, this helper's own ABI.
+fn main_rule() -> Vec<u8> {
+    main_rule_for(SYSCALLS, ARCH_FIELD, NR_MPROTECT)
+}
+
+/// `mprotect` of this helper's own ABI.
+fn mprotect_rule(exec_only: bool) -> Vec<u8> {
+    mprotect_rule_for(ARCH_FIELD, NR_MPROTECT, exec_only)
+}
+
+/// The same pair for the 32-bit compat ABI, loaded on x86_64 only: the
+/// 64-bit rules are unchanged by it.
+fn main_rule_i386() -> Vec<u8> {
+    main_rule_for(SYSCALLS_I386, ARCH_FIELD_I386, NR_MPROTECT_I386)
+}
+
+fn mprotect_rule_i386(exec_only: bool) -> Vec<u8> {
+    mprotect_rule_for(ARCH_FIELD_I386, NR_MPROTECT_I386, exec_only)
 }
 
 /// `(error, seq)` of an `NLMSG_ERROR` payload.
@@ -1204,6 +1343,9 @@ mod sys {
         restore: Vec<Change>,
         /// `remove_rule` records since the last check.
         rules_removed: u64,
+        /// The kernel refused the 32-bit compat rule pair (reported once,
+        /// not retried).
+        compat_refused: bool,
         notices: Vec<Out>,
     }
 
@@ -1371,6 +1513,7 @@ mod sys {
                 last_lost: None,
                 restore: Vec::new(),
                 rules_removed: 0,
+                compat_refused: false,
                 notices: Vec::new(),
             };
             lp.request(
@@ -1408,22 +1551,41 @@ mod sys {
         }
 
         /// Installs the rules; one already there (EEXIST) counts as added.
-        /// Returns how many were newly installed (not already there).
+        /// Returns how many were newly installed (not already there). The
+        /// native pair must load. On x86_64 the 32-bit compat pair is
+        /// loaded after it. A kernel that refuses that pair is reported
+        /// once (`ctl{event:"compat_unavailable"}`) and the native trace
+        /// goes on without it.
         fn add_rules(&mut self) -> io::Result<u64> {
+            let mut added = self.add_pair(&main_rule(), mprotect_rule)?;
+            if cfg!(target_arch = "x86_64") && !self.compat_refused {
+                match self.add_pair(&main_rule_i386(), mprotect_rule_i386) {
+                    Ok(n) => added += n,
+                    Err(_) => {
+                        self.compat_refused = true;
+                        self.notice(ctl("compat_unavailable", None));
+                    }
+                }
+            }
+            Ok(added)
+        }
+
+        /// One ABI's pair: `main`, then `mprotect` with the argument filter
+        /// when the kernel takes it. Otherwise all mprotects of that ABI are
+        /// audited and `wanted` filters them.
+        fn add_pair(&mut self, main: &[u8], mprotect: fn(bool) -> Vec<u8>) -> io::Result<u64> {
             let exists = |e: &io::Error| e.raw_os_error() == Some(libc::EEXIST);
             let mut added = 0;
-            match self.request(AUDIT_ADD_RULE, &main_rule()) {
+            match self.request(AUDIT_ADD_RULE, main) {
                 Ok(()) => added += 1,
                 Err(e) if !exists(&e) => return Err(e),
                 Err(_) => {}
             }
-            // The argument filter is in the rule when the kernel takes it;
-            // otherwise all mprotects are audited and `wanted` filters them.
-            match self.request(AUDIT_ADD_RULE, &mprotect_rule(true)) {
+            match self.request(AUDIT_ADD_RULE, &mprotect(true)) {
                 Ok(()) => added += 1,
                 Err(e) if exists(&e) => {}
                 Err(_) => {
-                    if self.request(AUDIT_ADD_RULE, &mprotect_rule(false)).is_ok() {
+                    if self.request(AUDIT_ADD_RULE, &mprotect(false)).is_ok() {
                         added += 1;
                     }
                 }
@@ -1601,6 +1763,7 @@ mod tests {
         let l = line(OPENAT);
         assert_eq!(l.syscall, "openat");
         assert_eq!(l.nr, nr_of("openat"));
+        assert_eq!(l.abi, ARCH, "the native ABI, from the record's arch");
         assert_eq!(l.args, ["0xffffff9c", "0xaaaae2f0", "0x241", "0x1b6"]);
         assert_eq!(l.ret, 3);
         assert!(l.success);
@@ -1876,25 +2039,165 @@ mod tests {
     }
 
     #[test]
-    fn name_of_uses_the_host_table() {
-        assert_eq!(name_of(NR_EXECVE), Some("execve"));
-        assert_eq!(name_of(NR_EXECVEAT), Some("execveat"));
-        assert_eq!(name_of(NR_MPROTECT), Some("mprotect"));
-        assert_eq!(name_of(u32::MAX), None);
+    fn name_of_is_keyed_by_the_records_arch() {
+        const X86_64: u32 = 0xC000_003E;
+        const I386: u32 = 0x4000_0003;
+        const AARCH64: u32 = 0xC000_00B7;
+        // execve is 59, 11 and 221; each number names it under its own ABI
+        // only (59 is oldolduname on i386 and pipe2 on aarch64, 11 is
+        // munmap on x86_64, 221 is fadvise64 on i386 and x86_64).
+        assert_eq!(name_of(X86_64, 59), Some("execve"));
+        assert_eq!(name_of(I386, 11), Some("execve"));
+        assert_eq!(name_of(AARCH64, 221), Some("execve"));
+        assert_eq!(name_of(X86_64, 11), None);
+        assert_eq!(name_of(X86_64, 221), None);
+        assert_eq!(name_of(I386, 59), None);
+        assert_eq!(name_of(I386, 221), None);
+        assert_eq!(name_of(AARCH64, 59), None);
+        assert_eq!(name_of(AARCH64, 11), None);
+        // mprotect: 10, 125, 226.
+        assert_eq!(name_of(X86_64, 10), Some("mprotect"));
+        assert_eq!(name_of(I386, 125), Some("mprotect"));
+        assert_eq!(name_of(AARCH64, 226), Some("mprotect"));
+        assert_eq!(name_of(I386, 10), Some("unlink"), "10 is unlink there");
+        assert_eq!(name_of(AARCH64, 10), None);
+        // open exists on x86_64 (2) and i386 (5), never on aarch64.
+        assert_eq!(name_of(X86_64, 2), Some("open"));
+        assert_eq!(name_of(I386, 5), Some("open"));
+        assert_eq!(name_of(AARCH64, 2), None, "no io_setup in the table");
+        assert_eq!(name_of(I386, 102), Some("socketcall"));
+        // An ABI this helper does not trace (here arm, EM_ARM 40) names
+        // nothing, whatever the number.
+        assert_eq!(name_of(0x4000_0028, 11), None);
+        assert_eq!(name_of(0, 11), None);
+        assert_eq!(name_of(X86_64, u32::MAX), None);
+        assert_eq!(abi_of(X86_64).map(|a| a.0), Some("x86_64"));
+        assert_eq!(abi_of(I386).map(|a| a.0), Some("i386"));
+        assert_eq!(abi_of(AARCH64).map(|a| a.0), Some("aarch64"));
+        assert_eq!(abi_of(0x4000_0028), None);
+        // The native values follow the build.
+        assert_eq!(ARCH, std::env::consts::ARCH);
+        assert_eq!(abi_of(AUDIT_ARCH_NATIVE).map(|a| a.0), Some(ARCH));
+        assert_eq!(name_of(AUDIT_ARCH_NATIVE, NR_MPROTECT), Some("mprotect"));
         if cfg!(target_arch = "x86_64") {
             assert_eq!(SYSCALLS.len(), SYSCALLS_X86_64.len());
-            assert_eq!((NR_EXECVE, NR_EXECVEAT, NR_MPROTECT), (59, 322, 10));
-            assert_eq!(AUDIT_ARCH_NATIVE, 0xC000_003E);
-            assert_eq!(ARCH, "x86_64");
-            assert_eq!(name_of(2), Some("open"));
+            assert_eq!((AUDIT_ARCH_NATIVE, NR_MPROTECT), (X86_64, 10));
         } else {
             assert_eq!(SYSCALLS.len(), SYSCALLS_AARCH64.len());
-            assert_eq!((NR_EXECVE, NR_EXECVEAT, NR_MPROTECT), (221, 281, 226));
-            assert_eq!(AUDIT_ARCH_NATIVE, 0xC000_00B7);
-            assert_eq!(ARCH, "aarch64");
-            assert_eq!(name_of(2), None, "no io_setup in the table, no open either");
+            assert_eq!((AUDIT_ARCH_NATIVE, NR_MPROTECT), (AARCH64, 226));
         }
-        assert_eq!(ARCH, std::env::consts::ARCH);
+        assert_eq!((AUDIT_ARCH_I386, NR_MPROTECT_I386), (I386, 125));
+    }
+
+    #[test]
+    fn i386_table_follows_syscall_32_tbl() {
+        let nr = |n: &str| {
+            SYSCALLS_I386
+                .iter()
+                .find(|(s, _)| *s == n)
+                .map(|&(_, nr)| nr)
+        };
+        // Spot checks against arch/x86/entry/syscalls/syscall_32.tbl (v6.1).
+        assert_eq!(nr("execve"), Some(11));
+        assert_eq!(nr("open"), Some(5));
+        assert_eq!(nr("openat"), Some(295));
+        assert_eq!(nr("unlink"), Some(10));
+        assert_eq!(nr("fork"), Some(2));
+        assert_eq!(nr("mprotect"), Some(125));
+        assert_eq!(nr("socketcall"), Some(102));
+        assert_eq!(nr("connect"), Some(362));
+        assert_eq!(nr("execveat"), Some(358));
+        assert_eq!(nr("openat2"), Some(437));
+        // Both uid forms, and the 64-bit length forms.
+        assert_eq!((nr("setuid"), nr("setuid32")), (Some(23), Some(213)));
+        assert_eq!((nr("setgid"), nr("setgid32")), (Some(46), Some(214)));
+        assert_eq!((nr("setresuid"), nr("setresuid32")), (Some(164), Some(208)));
+        assert_eq!((nr("setresgid"), nr("setresgid32")), (Some(170), Some(210)));
+        assert_eq!((nr("chown"), nr("chown32")), (Some(182), Some(212)));
+        assert_eq!((nr("lchown"), nr("lchown32")), (Some(16), Some(198)));
+        assert_eq!((nr("truncate"), nr("truncate64")), (Some(92), Some(193)));
+        assert_eq!((nr("ftruncate"), nr("ftruncate64")), (Some(93), Some(194)));
+        // i386 has no accept; every other x86_64 name is there.
+        assert_eq!(nr("accept"), None);
+        for &(name, _) in SYSCALLS_X86_64 {
+            assert!(
+                name == "accept" || nr(name).is_some(),
+                "{name} is traced on i386"
+            );
+        }
+        let extra: Vec<&str> = SYSCALLS_I386
+            .iter()
+            .map(|&(s, _)| s)
+            .filter(|s| !SYSCALLS_X86_64.iter().any(|(x, _)| x == s))
+            .collect();
+        assert_eq!(
+            extra,
+            [
+                "setuid32",
+                "setgid32",
+                "setresuid32",
+                "setresgid32",
+                "chown32",
+                "lchown",
+                "lchown32",
+                "truncate64",
+                "ftruncate64",
+                "socketcall",
+            ]
+        );
+        assert_eq!(SYSCALLS_I386.len(), SYSCALLS_X86_64.len() - 1 + 10);
+        assert_eq!(SYSCALLS_I386.len(), 65);
+        let mut seen = std::collections::HashSet::new();
+        for &(name, n) in SYSCALLS_I386 {
+            assert!(seen.insert(n), "duplicate number for {name}");
+            assert!(n < 64 * 32, "{name} fits the rule bitmap");
+        }
+    }
+
+    /// `execve("/bin/sh")` made through `int 0x80` on the x86_64 guest: the
+    /// kernel reports it with the compat arch and the i386 number.
+    const COMPAT_EXECVE: &[&str] = &[
+        "type=SYSCALL msg=audit(1795269733.010:2070): arch=40000003 syscall=11 success=yes exit=0 a0=80490a0 a1=80490b0 a2=0 a3=0 items=2 ppid=412 pid=414 auid=4294967295 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=ttyS0 ses=4294967295 comm=\"sh\" exe=\"/bin/busybox\" key=(null)",
+        "type=EXECVE msg=audit(1795269733.010:2070): argc=1 a0=\"/bin/sh\"",
+        "type=CWD msg=audit(1795269733.010:2070): cwd=\"/home/alice\"",
+        "type=PATH msg=audit(1795269733.010:2070): item=0 name=\"/bin/sh\" inode=301 dev=fe:00 mode=0120777 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0",
+        "type=PATH msg=audit(1795269733.010:2070): item=1 name=\"/lib/ld-musl-x86_64.so.1\" inode=120 dev=fe:00 mode=0100755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0",
+        "type=EOE msg=audit(1795269733.010:2070): ",
+    ];
+
+    #[test]
+    fn a_compat_record_is_named_from_the_i386_table() {
+        // Parsed as written: no rewrite to the native ABI.
+        let recs: Vec<Record> = COMPAT_EXECVE.iter().map(|l| parse_record(l)).collect();
+        let l = Event::assemble(&recs).unwrap();
+        assert_eq!(l.abi, "i386");
+        assert_eq!((l.syscall.as_str(), l.nr), ("execve", 11));
+        assert_eq!(l.argv.as_deref(), Some(&["/bin/sh".to_string()][..]));
+        assert_eq!(l.paths, ["/bin/sh", "/lib/ld-musl-x86_64.so.1"]);
+        assert!(!wanted(&SysLine {
+            syscall: "mprotect".into(),
+            nr: 125,
+            abi: "i386".into(),
+            args: ["0x8048000", "0x1000", "0x3", "0x0"]
+                .map(String::from)
+                .to_vec(),
+            ..l.clone()
+        }));
+        let encoded = proto::encode(&Out::Sys(l));
+        assert!(encoded.contains("\"syscall\":\"execve\",\"nr\":11,\"abi\":\"i386\",\"args\""));
+        // The same number under the native ABI is not execve (munmap on
+        // x86_64, nothing traced on aarch64), so it is left as a number.
+        let native = COMPAT_EXECVE[0].replace("arch=40000003", &format!("arch={}", native_arch()));
+        let mut recs = recs;
+        recs[0] = parse_record(&native);
+        let l = Event::assemble(&recs).unwrap();
+        assert_eq!((l.syscall.as_str(), l.nr, l.abi.as_str()), ("11", 11, ARCH));
+        assert_eq!(l.argv, None, "not an execve, so no argv");
+        // An ABI this helper does not trace (arm): number and raw arch kept.
+        let other = COMPAT_EXECVE[0].replace("arch=40000003", "arch=40000028");
+        recs[0] = parse_record(&other);
+        let l = Event::assemble(&recs).unwrap();
+        assert_eq!((l.syscall.as_str(), l.abi.as_str()), ("11", "40000028"));
     }
 
     #[test]
@@ -2358,6 +2661,38 @@ mod tests {
             "a2 & PROT_EXEC"
         );
         assert_eq!(word(&mprotect_rule(false), 2), 1);
+
+        // The 32-bit compat pair: same layout, AUDIT_ARCH_I386, the i386
+        // bitmap. execve 11 is word 0 bit 11, socketcall 102 is word 3 bit
+        // 6, mprotect 125 is word 3 bit 29 and has its own rule.
+        let c = main_rule_i386();
+        assert_eq!(c.len(), 1040);
+        assert_eq!((word(&c, 0), word(&c, 1), word(&c, 2)), (0x04, 2, 1));
+        let set = |nr: u32| word(&c, 3 + (nr / 32) as usize) & (1 << (nr % 32)) != 0;
+        assert!(set(11) && set(102) && set(5) && set(295) && set(437));
+        assert!(!set(125));
+        let bits: u32 = (0..64).map(|i| word(&c, 3 + i).count_ones()).sum();
+        assert_eq!(bits as usize, SYSCALLS_I386.len() - 1);
+        assert_eq!(word(&c, 67), 11, "fields[0] = AUDIT_ARCH");
+        assert_eq!(word(&c, 131), 0x4000_0003, "values[0] = AUDIT_ARCH_I386");
+        assert_eq!(word(&c, 195), 0x4000_0000, "fieldflags[0] = AUDIT_EQUAL");
+        assert_eq!(word(&c, 259), 0, "buflen");
+        let m = mprotect_rule_i386(true);
+        assert_eq!(word(&m, 2), 2);
+        assert_eq!(word(&m, 3 + 3), 1 << 29);
+        assert_eq!(word(&m, 131), 0x4000_0003);
+        assert_eq!(
+            (word(&m, 68), word(&m, 132), word(&m, 196)),
+            (202, 4, 0x0800_0000),
+            "a2 & PROT_EXEC"
+        );
+        assert_eq!(word(&mprotect_rule_i386(false), 2), 1);
+        // The native rules do not change with it.
+        assert_eq!(
+            main_rule(),
+            main_rule_for(SYSCALLS, ARCH_FIELD, NR_MPROTECT)
+        );
+        assert_ne!(main_rule(), c);
 
         let s = Status {
             mask: 0x17,

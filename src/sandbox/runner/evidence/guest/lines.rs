@@ -247,6 +247,11 @@ pub struct SysRec {
     pub exe: Str,
     pub syscall: Str,
     pub nr: u32,
+    /// The ABI `nr` and `syscall` belong to (`x86_64`, `i386` for the
+    /// x86_64 kernel's 32-bit compat ABI, or `aarch64`); absent on lines
+    /// from older helpers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<Str>,
     pub args: StrList,
     pub ret: i64,
     pub success: bool,
@@ -404,6 +409,25 @@ mod tests {
             panic!("not a proc line");
         };
         assert!(p.exe.as_str().len() <= MAX_STR);
+    }
+
+    #[test]
+    fn sys_abi_is_kept_and_optional() {
+        const SYS: &str = r#"{"s":"sys","guest_t":"T","n":3,"pid":414,"ppid":412,"uid":1000,"comm":"sh","exe":"/bin/busybox","syscall":"execve","nr":11,"abi":"i386","args":["0x80490a0","0x80490b0","0x0","0x0"],"ret":0,"success":true,"cwd":"/home/alice","paths":["/bin/sh"],"sockaddr":null,"argv":["/bin/sh"]}"#;
+        let Ok(Parsed::Sys(r)) = parse_line(SYS) else {
+            panic!("not a sys line");
+        };
+        assert_eq!(r.abi.as_ref().map(|a| a.as_str()), Some("i386"));
+        assert_eq!((r.nr, r.syscall.as_str()), (11, "execve"));
+        let out = serde_json::to_string(&r).unwrap();
+        assert!(out.contains(r#""nr":11,"abi":"i386","args""#), "{out}");
+        // An older helper's line has no abi and gets none written.
+        let old = SYS.replace(r#""abi":"i386","#, "");
+        let Ok(Parsed::Sys(r)) = parse_line(&old) else {
+            panic!("not a sys line");
+        };
+        assert!(r.abi.is_none());
+        assert!(!serde_json::to_string(&r).unwrap().contains("abi"));
     }
 
     #[test]
