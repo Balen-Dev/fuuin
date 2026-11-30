@@ -935,6 +935,9 @@ fn trace_gaps(f: &Folder, _: &Facts) -> Sign {
             stream.as_str().unwrap_or("?")
         ));
     }
+    if g["compat_unavailable"] == true {
+        parts.push("sys capture of the 32-bit ABI unavailable".to_string());
+    }
     if parts.is_empty() {
         return s(Status::Clear).detail("every line arrived");
     }
@@ -1690,6 +1693,16 @@ mod tests {
                 Status::Noted,
                 "sys capture unavailable, file capture unavailable"
             )
+        );
+        // The x86_64 guest kernel refusing the 32-bit compat rules is one.
+        edit(&dir2, "guest.json", |v| {
+            v["unavailable"] = json!([]);
+            v["compat_unavailable"] = json!(true);
+        });
+        let t = sign_of(&dir2, "trace_gaps");
+        assert_eq!(
+            (t.status, t.detail.as_str()),
+            (Status::Noted, "sys capture of the 32-bit ABI unavailable")
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);

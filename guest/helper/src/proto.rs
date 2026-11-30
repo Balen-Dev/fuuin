@@ -147,6 +147,10 @@ pub struct SysLine {
     pub exe: String,
     pub syscall: String,
     pub nr: u32,
+    /// The ABI the call was made through, which `nr` and `syscall` belong
+    /// to: `x86_64`, `i386` (the x86_64 kernel's 32-bit compat ABI) or
+    /// `aarch64`.
+    pub abi: String,
     pub args: Vec<String>,
     pub ret: i64,
     pub success: bool,
@@ -515,6 +519,7 @@ mod tests {
             exe: "/sample/hello-elf".into(),
             syscall: "openat".into(),
             nr: 56,
+            abi: "aarch64".into(),
             args: ["0xffffff9c", "0xaaaae2f0", "0x241", "0x1b6"]
                 .map(String::from)
                 .to_vec(),
@@ -528,7 +533,7 @@ mod tests {
         }));
         assert_eq!(
             s,
-            "{\"s\":\"sys\",\"guest_t\":\"T\",\"n\":1,\"pid\":412,\"ppid\":388,\"uid\":1000,\"comm\":\"hello-elf\",\"exe\":\"/sample/hello-elf\",\"syscall\":\"openat\",\"nr\":56,\"args\":[\"0xffffff9c\",\"0xaaaae2f0\",\"0x241\",\"0x1b6\"],\"ret\":3,\"success\":true,\"cwd\":\"/home/alice\",\"paths\":[\"/tmp/x\"],\"sockaddr\":null,\"argv\":null}\n"
+            "{\"s\":\"sys\",\"guest_t\":\"T\",\"n\":1,\"pid\":412,\"ppid\":388,\"uid\":1000,\"comm\":\"hello-elf\",\"exe\":\"/sample/hello-elf\",\"syscall\":\"openat\",\"nr\":56,\"abi\":\"aarch64\",\"args\":[\"0xffffff9c\",\"0xaaaae2f0\",\"0x241\",\"0x1b6\"],\"ret\":3,\"success\":true,\"cwd\":\"/home/alice\",\"paths\":[\"/tmp/x\"],\"sockaddr\":null,\"argv\":null}\n"
         );
         let sa = serde_json::to_string(&Sockaddr {
             family: "inet".into(),

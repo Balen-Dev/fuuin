@@ -710,6 +710,8 @@ impl Reader {
                     ctl.unavailable.push(stream);
                 }
             }
+            // The x86_64 helper's: its 32-bit compat rule pair was refused.
+            "compat_unavailable" => ctl.compat_unavailable = true,
             // `degraded:<mount>` (the helper has no field for the mount).
             e if e == "degraded" || e.starts_with("degraded:") => {
                 let what = e.strip_prefix("degraded:").unwrap_or(&stream);
@@ -1089,6 +1091,7 @@ mod tests {
         b.say(r#"{"s":"ctl","event":"incomplete","stream":"sys","count":3,"at":"T"}"#);
         b.say(r#"{"s":"ctl","event":"audit_taken","stream":"sys","at":"T"}"#);
         b.say(r#"{"s":"ctl","event":"audit_tampered:enabled=x","stream":"sys","at":"T"}"#);
+        b.say(r#"{"s":"ctl","event":"compat_unavailable","stream":"sys","at":"T"}"#);
         b.say(r#"{"s":"hb","uptime_s":9,"queued":1}"#);
         b.proc(1);
         wait_proc(&ch, 1);
@@ -1097,6 +1100,7 @@ mod tests {
         assert_eq!(sum.ctl.overflow.get("proc"), Some(&1));
         assert_eq!(sum.ctl.gap.get("file"), Some(&7));
         assert_eq!(sum.ctl.unknown, ["brand-new", "audit_tampered:enabled=x"]);
+        assert!(sum.ctl.compat_unavailable);
         assert_eq!(sum.ctl.audit_lost, 40);
         assert_eq!(
             sum.ctl.overflow.get("sys"),
