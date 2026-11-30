@@ -42,6 +42,10 @@ fi
 ENV_ARGS=()
 if [ -n "${FUUIN_ASSET_DIR:-}" ]; then
   ENV_ARGS=("FUUIN_ASSET_DIR=$FUUIN_ASSET_DIR")
+  # A locally built rootfs is accepted by its own hash (see assets.rs).
+  if [ -n "${FUUIN_DEV_ROOTFS_SHA256:-}" ]; then
+    ENV_ARGS+=("FUUIN_DEV_ROOTFS_SHA256=$FUUIN_DEV_ROOTFS_SHA256")
+  fi
 fi
 
 trap 'sudo rm -f "$DEST.part" 2>/dev/null || true' EXIT
