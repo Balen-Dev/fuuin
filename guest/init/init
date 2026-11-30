@@ -60,6 +60,19 @@ fi
 # Its stdio is never the console.
 /usr/sbin/sysmond </dev/null >/dev/null 2>&1 &
 
+# Hold the console login until the helper's process, file and audit
+# watchers are set up, so the first command typed is seen by them. The
+# helper writes the marker within 5 s even if a watcher fails; this wait is
+# bounded too, so a helper that never starts cannot block the login.
+# The helper removes the marker itself a few seconds later. It is not
+# removed here: a command naming a file created after boot would be taken
+# for the sample.
+i=0
+while [ ! -e /run/sysmond.ready ] && [ "$i" -lt 60 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+
 # Console user (USER=<name> in /etc/default/console, written by the runner)
 U=ubuntu
 if [ -r /etc/default/console ]; then

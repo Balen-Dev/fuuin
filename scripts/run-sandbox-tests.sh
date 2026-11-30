@@ -55,6 +55,15 @@ E2E_BIN="$(printf '%s\n' "$BINS" | awk '$1 == "sandbox_e2e" { print $2 }')"
 
 echo "run-sandbox-tests: sudo must not prompt during the runs"
 sudo -v
+# The end to end front runs the runner under sudo on a terminal of its own.
+# Where sudo keeps its ticket per terminal (Arch's default), that sudo
+# prompts there with nobody to answer, and every test times out. `script`
+# opens a fresh terminal the same way, so this is the same check.
+if ! script -qec 'sudo -n true' /dev/null >/dev/null 2>&1; then
+  die "sudo still prompts on a fresh terminal. For this run, allow it without a password: \
+echo \"$(id -un) ALL=(ALL) NOPASSWD: ALL\" | sudo tee /etc/sudoers.d/90-fuuin-tests, \
+and remove that file afterwards"
+fi
 
 SUMMARY=()
 run_suite() {

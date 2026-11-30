@@ -1157,7 +1157,7 @@ fn boot_and_attach(
     // before is written. A guest that is gone, or a helper that never
     // connected, is not asked.
     let synced = guest_handle.as_ref().map(|h| {
-        if fc_status.is_some() || !h.connected() {
+        if fc_status.is_some() || !h.worth_syncing() {
             return evidence::guest::hooks::SyncOutcome::NotConnected;
         }
         let spinner = Phase::start("Syncing guest disk");

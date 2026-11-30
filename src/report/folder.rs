@@ -1176,7 +1176,8 @@ mod tests {
         assert_eq!(k.status, KallsymsStatus::Match);
         assert_eq!((k.moved, k.mismatched), (0, 0));
         // The map's kallsyms section; its iomem header lines are not symbols.
-        assert_eq!(k.symbols, 42683);
+        // The count is the host architecture's own (42683 on aarch64).
+        assert_eq!(k.symbols as usize, embedded_kallsyms().lines().count());
         assert_eq!(k.completeness, Completeness::Whole);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1499,10 +1500,17 @@ mod tests {
         assert_eq!(k.mismatched, lost.len() as u64);
         assert_eq!(k.moved, 0);
 
-        // commit_creds 0x1000 further on.
+        // commit_creds 0x1000 further on, wherever this architecture's
+        // kernel has it.
+        let at = text
+            .lines()
+            .filter_map(parse_kallsyms_line)
+            .find(|(_, t, n)| *t == "T" && *n == "commit_creds")
+            .map(|(a, _, _)| a)
+            .expect("commit_creds in the embedded map");
         let moved = text.replace(
-            "ffff80000806fd60 T commit_creds",
-            "ffff800008070d60 T commit_creds",
+            &format!("{at:016x} T commit_creds"),
+            &format!("{:016x} T commit_creds", at + 0x1000),
         );
         assert_ne!(moved, text);
         let k = kallsyms_check(&moved, &map, Some(&whole));

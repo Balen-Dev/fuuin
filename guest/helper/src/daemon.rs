@@ -14,7 +14,7 @@ use crate::proto::Out;
 use crate::sample::Rule;
 use crate::sender::{self, Outbox};
 use crate::tree::Pids;
-use crate::{audit, clock, control, files, key, ksyms, procs};
+use crate::{audit, clock, control, files, key, ksyms, procs, ready};
 
 /// The host side listens on this vsock port.
 const HOST_PORT: u32 = 5100;
@@ -113,14 +113,37 @@ pub fn run() -> i32 {
     let (o, s) = (Arc::clone(&outbox), Arc::clone(&stop));
     let _ = spawn("ksyms", move || ksyms::run(o, s));
 
-    let (o, p, s) = (Arc::clone(&outbox), Arc::clone(&pids), Arc::clone(&stop));
-    let _ = spawn("procs", move || procs::run(o, p, rule, self_pid, s));
+    // The watchers each signal once set up; a watcher that fails to start
+    // drops its signal, which counts as one.
+    let (signals, ready_rx) = ready::signals(3);
+    let mut signals = signals.into_iter();
+    let mut next = || signals.next().expect("three signals");
 
-    let (o, p, s) = (Arc::clone(&outbox), Arc::clone(&pids), Arc::clone(&stop));
-    let _ = spawn("files", move || files::run(o, p, self_pid, s));
+    let (o, p, s, r) = (
+        Arc::clone(&outbox),
+        Arc::clone(&pids),
+        Arc::clone(&stop),
+        next(),
+    );
+    let _ = spawn("procs", move || procs::run(o, p, rule, self_pid, s, r));
 
-    let o = Arc::clone(&outbox);
-    let _ = spawn("audit", move || audit::run(o, pids, self_pid, stop));
+    let (o, p, s, r) = (
+        Arc::clone(&outbox),
+        Arc::clone(&pids),
+        Arc::clone(&stop),
+        next(),
+    );
+    let _ = spawn("files", move || files::run(o, p, self_pid, s, r));
+
+    let (o, r) = (Arc::clone(&outbox), next());
+    let _ = spawn("audit", move || audit::run(o, pids, self_pid, stop, r));
+
+    // The guest init holds the console login until the marker exists, or
+    // its own wait is over: written after the watchers, or after
+    // READY_WAIT, whichever comes first.
+    ready::wait(&ready_rx, 3, ready::READY_WAIT);
+    let _ = ready::mark(Path::new(ready::READY_PATH));
+    ready::clear_after(Path::new(ready::READY_PATH), ready::MARK_TTL);
 
     loop {
         thread::park();

@@ -1459,8 +1459,17 @@ mod sys {
     /// the rules refused, it reports `ctl{event:"unavailable",stream:"sys"}`
     /// and returns. Also returns once `stop` is set (only tests set it; at
     /// guest shutdown the thread runs until poweroff).
-    pub fn run(outbox: Arc<Outbox>, pids: Arc<Mutex<Pids>>, self_pid: u32, stop: Arc<AtomicBool>) {
-        let Ok(mut lp) = Loop::start(&outbox, &pids, self_pid) else {
+    pub fn run(
+        outbox: Arc<Outbox>,
+        pids: Arc<Mutex<Pids>>,
+        self_pid: u32,
+        stop: Arc<AtomicBool>,
+        mut ready: crate::ready::Ready,
+    ) {
+        let started = Loop::start(&outbox, &pids, self_pid);
+        // The rules are in (or refused): syscalls from here on are seen.
+        ready.done();
+        let Ok(mut lp) = started else {
             report_unavailable(&outbox, &stop, UNAVAILABLE_REPORT_WINDOW, Stream::Sys);
             return;
         };

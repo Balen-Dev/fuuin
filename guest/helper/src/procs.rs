@@ -265,6 +265,10 @@ pub fn read_proc(pid: u32) -> Snapshot {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
+    // The exe link first: a process that exits right after its exec loses
+    // it (and its command line) with its memory, and the sample rule needs
+    // it most.
+    let exe = link("exe");
     let cmd = std::fs::read(format!("{base}/cmdline"))
         .map(|b| split_cmdline(&b))
         .unwrap_or_default();
@@ -272,7 +276,7 @@ pub fn read_proc(pid: u32) -> Snapshot {
         .map(|s| parse_status(&s))
         .unwrap_or_default();
     Snapshot {
-        exe: link("exe"),
+        exe,
         cmd,
         cwd: link("cwd"),
         ppid,
@@ -369,9 +373,18 @@ pub fn emit_proc(
                 return None;
             }
             let cwd = (!snap.cwd.is_empty()).then(|| Path::new(&snap.cwd));
+            // The exe link of a process that already exited is gone: its
+            // absolute argv[0] stands in for the rule. argv[0] is the
+            // process's own claim, so this can only add a sample, and the
+            // `exe` field stays empty.
+            let argv0 = snap
+                .cmd
+                .first()
+                .filter(|w| snap.exe.is_empty() && w.starts_with('/'));
             let sample = pids.inherits(ppid)
                 || pids.is_sample(pid)
                 || rule.exec_is_sample(&snap.exe, &snap.cmd, cwd)
+                || argv0.is_some_and(|w| rule.is_new_file(w))
                 || snap
                     .exe_link
                     .as_deref()
@@ -608,11 +621,15 @@ pub fn run(
     rule: Arc<Rule>,
     self_pid: u32,
     stop: Arc<AtomicBool>,
+    mut ready: crate::ready::Ready,
 ) {
     let Ok(sock) = subscribe() else {
+        ready.done();
         report_unavailable(&outbox, &stop, UNAVAILABLE_REPORT_WINDOW, Stream::Proc);
         return;
     };
+    // Subscribed: every exec from here on is seen.
+    ready.done();
     let mut creds = Creds::new();
     let mut buf = vec![0u8; 16 * 1024];
     while !stop.load(Ordering::SeqCst) {
@@ -915,6 +932,25 @@ mod tests {
             parent_tgid: 1,
         };
         assert!(emit_proc(thread_exit, &mut pids, &mut creds, &rule, 1000, &reader).is_none());
+    }
+
+    /// A process that exits right after its exec leaves no `exe` link to
+    /// read: its absolute `argv[0]` is judged instead.
+    #[test]
+    fn exec_without_an_exe_is_judged_by_its_argv0() {
+        let rule = Rule::new(0);
+        let mut pids = Pids::new();
+        let mut creds = Creds::new();
+        let reader = |pid: u32| match pid {
+            10 => snap("", &["/sample/hello-elf"], 1, 0),
+            _ => snap("", &["sleep", "0.1"], 1, 0),
+        };
+        let exec = |p| ProcEvent::Exec { pid: p, tgid: p };
+        let mut emit = |ev| emit_proc(ev, &mut pids, &mut creds, &rule, 1000, &reader);
+        let l = emit(exec(10)).unwrap();
+        assert!(l.sample, "argv[0] under /sample");
+        assert_eq!(l.exe, "", "the exe stays unknown");
+        assert!(!emit(exec(11)).unwrap().sample, "a relative argv[0]");
     }
 
     #[test]

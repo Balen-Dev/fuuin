@@ -21,7 +21,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/guest/out"
-TAG="guest-x86_64-v1"
+TAG="guest-x86_64-v2"
 REPO="Balen-Dev/fuuin"
 MAP="$ROOT/guest/kernel-symbols-x86_64.txt"
 STAGE="${1:-all}"
@@ -71,7 +71,28 @@ stage_prereqs() {
 
 stage_install() {
   say "install"
-  bash "$ROOT/scripts/install-linux.sh"
+  # The health check is skipped here: the x86_64 kernel map is still the
+  # placeholder at this point, so it would fail and stop the script. The
+  # symbols stage runs the health check after the map is generated and pinned.
+  bash "$ROOT/scripts/install-linux.sh" --no-doctor
+}
+
+# Fetches one file of the release into $OUT/dl-<name>. Plain curl works when
+# the repository is public. While it is private the download answers 404,
+# and gh (logged in) fetches it instead.
+download_release_file() {
+  local f="$1" base="$2"
+  if curl -fL --proto '=https' --tlsv1.2 -o "$OUT/dl-$f" "$base/$f" 2>/dev/null; then
+    return
+  fi
+  rm -f "$OUT/dl-$f"
+  if command -v gh >/dev/null; then
+    echo "$base/$f answered an error (a private repository answers 404): fetching it with gh"
+    gh release download "$TAG" --repo "$REPO" --pattern "$f" --output "$OUT/dl-$f" --clobber \
+      || die "gh could not fetch $f from the $TAG release: run gh auth login, or set FUUIN_COPY_FROM to a directory holding the files"
+    return
+  fi
+  die "$base/$f is not there: the $TAG release is not published, or the repository is private (install and log in to gh, or set FUUIN_COPY_FROM to a directory holding the files)"
 }
 
 stage_assets() {
@@ -90,8 +111,7 @@ stage_assets() {
     local base="https://github.com/$REPO/releases/download/$TAG"
     echo "downloading rootfs and persona pack from $base"
     for f in rootfs-x86_64.ext4 persona-x86_64.tar SHA256SUMS; do
-      curl -fL --proto '=https' --tlsv1.2 -o "$OUT/dl-$f" "$base/$f" \
-        || die "$base/$f is not there: the $TAG release is not published yet (set FUUIN_COPY_FROM to a directory holding the files)"
+      download_release_file "$f" "$base"
     done
     mv "$OUT/dl-rootfs-x86_64.ext4" "$OUT/rootfs-x86_64.ext4"
     mv "$OUT/dl-persona-x86_64.tar" "$OUT/persona-x86_64.tar"
