@@ -510,8 +510,11 @@ fn session_rules() -> Vec<String> {
         &["iptables", "-w", "-t", "nat", "-S"],
         &["ip6tables", "-w", "-S"],
     ] {
+        // A session rule names its tap or its /30 subnet. Docker and ufw-docker
+        // on the host have rules for the whole 172.16.0.0/12 range, which are
+        // not ours.
         for l in host_cmd(argv).lines() {
-            if l.contains("fc-") || l.contains("172.16.") {
+            if l.contains("fc-") || (l.contains("172.16.") && l.contains("/30")) {
                 v.push(format!("{}: {l}", argv.join(" ")));
             }
         }

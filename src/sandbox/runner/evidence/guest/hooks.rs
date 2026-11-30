@@ -251,12 +251,24 @@ impl GuestHandle {
     /// `synced` answers left from before do not count. A `shutdown` request
     /// seen meanwhile is acked at once (no checkpoint: the detach one
     /// follows) and kept for [`GuestHandle::take_shutdown_seen`].
+    ///
+    /// A memory snapshot resets the channel, and the helper reconnects after
+    /// a short backoff. When one did and the helper has not come back yet,
+    /// the same `timeout` covers waiting for it, so a detach right after the
+    /// login snapshot is not taken for a helper that died.
     pub fn sync_at_detach(&self, timeout: Duration) -> SyncOutcome {
-        self.drain_for_sync();
-        if !self.request_sync() {
-            return SyncOutcome::NotConnected;
-        }
         let deadline = Instant::now() + timeout;
+        self.drain_for_sync();
+        let reconnect_expected = self.state().checkpoint_since;
+        while !self.request_sync() {
+            if !reconnect_expected {
+                return SyncOutcome::NotConnected;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return SyncOutcome::NotConnected;
+            };
+            std::thread::sleep(left.min(SYNC_POLL));
+        }
         loop {
             if self.drain_for_sync() {
                 return SyncOutcome::Done;
@@ -553,6 +565,41 @@ mod tests {
         let r = h.sync_at_detach(Duration::from_secs(5));
         assert_eq!(r, SyncOutcome::NotConnected);
         assert_eq!(r.as_str(), "not connected");
+    }
+
+    /// A memory snapshot cut the channel: the sync waits for the helper to
+    /// come back, then asks it.
+    #[test]
+    fn sync_after_a_snapshot_waits_for_the_reconnect() {
+        let h = GuestHandle::default();
+        h.note_snapshot();
+        let (host, guest) = UnixStream::pair().unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let h2 = h.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            h2.install(2, Some(host));
+            h2.state().hello_sent = true;
+            let l = read_line(&mut BufReader::new(guest));
+            h2.state().push_event("synced");
+            l
+        });
+        assert_eq!(h.sync_at_detach(Duration::from_secs(5)), SyncOutcome::Done);
+        assert_eq!(t.join().unwrap(), r#"{"c":"sync"}"#);
+    }
+
+    /// After a snapshot, a helper that never comes back is not connected,
+    /// once the wait is over.
+    #[test]
+    fn sync_after_a_snapshot_without_a_reconnect_is_not_connected() {
+        let h = GuestHandle::default();
+        h.note_snapshot();
+        let start = std::time::Instant::now();
+        let r = h.sync_at_detach(Duration::from_millis(200));
+        assert_eq!(r, SyncOutcome::NotConnected);
+        assert!(start.elapsed() >= Duration::from_millis(200), "it waited");
     }
 
     #[test]

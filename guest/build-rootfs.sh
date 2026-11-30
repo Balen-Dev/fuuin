@@ -76,4 +76,4 @@ touch "$OUT/SHA256SUMS"
 grep -v "  $IMG\$" "$OUT/SHA256SUMS" > "$OUT/SHA256SUMS.tmp" || true
 echo "$SUM  $IMG" >> "$OUT/SHA256SUMS.tmp"
 sort -k2 "$OUT/SHA256SUMS.tmp" > "$OUT/SHA256SUMS"; rm -f "$OUT/SHA256SUMS.tmp"
-echo "build-rootfs: $OUT/$IMG sha256=$SUM apparent=$(( $(stat -f %z "$OUT/$IMG" 2>/dev/null || stat -c %s "$OUT/$IMG") / 1048576 )) MiB"
+echo "build-rootfs: $OUT/$IMG sha256=$SUM apparent=$(( $(stat -c %s "$OUT/$IMG" 2>/dev/null || stat -f %z "$OUT/$IMG") / 1048576 )) MiB"

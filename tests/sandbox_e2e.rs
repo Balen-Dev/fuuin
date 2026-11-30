@@ -293,7 +293,8 @@ fn vm_lock() -> MutexGuard<'static, ()> {
     VM.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A temporary folder for one test, removed when dropped (also on failure).
+/// A temporary folder for one test, removed when dropped. A failing test
+/// keeps it, so its session evidence can be read afterwards.
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -321,6 +322,10 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("kept the failed test's folder: {}", self.0.display());
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

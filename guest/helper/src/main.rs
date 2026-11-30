@@ -21,6 +21,8 @@ mod ksyms;
 mod nl;
 #[cfg(target_os = "linux")]
 mod procs;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod ready;
 // The file, sys and ksym lines arrive in later tasks.
 #[allow(dead_code)]
 mod proto;

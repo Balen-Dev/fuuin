@@ -656,7 +656,13 @@ mod sys {
     /// fanotify, no `CAP_SYS_ADMIN`) or nothing could be marked, it reports
     /// `ctl{event:"unavailable",stream:"file"}` and returns. Also returns
     /// once `stop` is set.
-    pub fn run(outbox: Arc<Outbox>, pids: Arc<Mutex<Pids>>, self_pid: u32, stop: Arc<AtomicBool>) {
+    pub fn run(
+        outbox: Arc<Outbox>,
+        pids: Arc<Mutex<Pids>>,
+        self_pid: u32,
+        stop: Arc<AtomicBool>,
+        mut ready: crate::ready::Ready,
+    ) {
         let fid = init_group(
             libc::FAN_CLASS_NOTIF
                 | libc::FAN_REPORT_DFID_NAME
@@ -664,10 +670,13 @@ mod sys {
                 | libc::FAN_NONBLOCK,
         );
         let Ok(fid) = fid else {
+            ready.done();
             report_unavailable(&outbox, &stop, UNAVAILABLE_REPORT_WINDOW, Stream::File);
             return;
         };
         let w = watch(fid);
+        // The marks are set (or failed): file events from here on are seen.
+        ready.done();
         // `send_raw` drops lines while disconnected, and the marks are set
         // before the host is reached: notices wait for a connection.
         let mut pending = w.notices;

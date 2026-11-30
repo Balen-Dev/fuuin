@@ -608,11 +608,15 @@ pub fn run(
     rule: Arc<Rule>,
     self_pid: u32,
     stop: Arc<AtomicBool>,
+    mut ready: crate::ready::Ready,
 ) {
     let Ok(sock) = subscribe() else {
+        ready.done();
         report_unavailable(&outbox, &stop, UNAVAILABLE_REPORT_WINDOW, Stream::Proc);
         return;
     };
+    // Subscribed: every exec from here on is seen.
+    ready.done();
     let mut creds = Creds::new();
     let mut buf = vec![0u8; 16 * 1024];
     while !stop.load(Ordering::SeqCst) {
