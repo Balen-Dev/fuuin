@@ -6,7 +6,7 @@
 # needs root runs under sudo.
 #
 # The runner fetches the guest artifacts as usual: from its cache, from the
-# guest-x86_64-v2 release, or from FUUIN_ASSET_DIR when set (a directory
+# guest-x86_64-v3 release, or from FUUIN_ASSET_DIR when set (a directory
 # holding the artifacts, guest/out after guest/fetch-kernel.sh and the rootfs
 # and persona builds), which is passed through to the root command.
 #

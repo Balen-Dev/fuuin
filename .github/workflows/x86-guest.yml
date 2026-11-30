@@ -29,7 +29,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  GUEST_TAG: guest-x86_64-v2
+  GUEST_TAG: guest-x86_64-v3
 
 jobs:
   x86-guest:
