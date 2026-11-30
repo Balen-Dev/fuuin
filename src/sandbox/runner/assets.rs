@@ -22,7 +22,7 @@ pub const GUEST_RELEASE_TAG: &str = "guest-v2";
 
 /// GitHub release tag that hosts the x86_64 artifacts. Each architecture has
 /// its own release series, so one can move without touching the other.
-pub const GUEST_RELEASE_TAG_X86_64: &str = "guest-x86_64-v1";
+pub const GUEST_RELEASE_TAG_X86_64: &str = "guest-x86_64-v2";
 
 /// One pinned artifact: file name, expected lowercase hex SHA-256 and size in
 /// bytes. A size of 0 means the size is not checked (test fixtures and the
@@ -69,7 +69,7 @@ static X86_64: Manifest = Manifest {
     },
     rootfs: ArtifactSpec {
         name: "rootfs-x86_64.ext4",
-        sha256: "8473fdf5cc380e565d3bfbd2c579538a8f9c5503c8f1c733892d602bc0fda953",
+        sha256: "1c23b9dc046f55e05a4f80435920892c8b2d3acfdf09d428379b7f1d1b73221c",
         size: 268435456,
     },
     persona: Some(ArtifactSpec {
@@ -1594,7 +1594,7 @@ mod tests {
         let a = manifest_for("aarch64").unwrap();
         let x = manifest_for("x86_64").unwrap();
         assert_eq!(a.tag, "guest-v2");
-        assert_eq!(x.tag, "guest-x86_64-v1");
+        assert_eq!(x.tag, "guest-x86_64-v2");
         assert_eq!(x.kernel.name, "vmlinux-x86_64");
         assert_eq!(x.rootfs.name, "rootfs-x86_64.ext4");
         assert_eq!(x.persona.as_ref().unwrap().name, "persona-x86_64.tar");
@@ -1668,8 +1668,8 @@ mod tests {
             "https://github.com/Balen-Dev/fuuin/releases/download/guest-v2/vmlinux-aarch64"
         );
         assert_eq!(
-            guest_artifact_url("guest-x86_64-v1", "vmlinux-x86_64"),
-            "https://github.com/Balen-Dev/fuuin/releases/download/guest-x86_64-v1/vmlinux-x86_64"
+            guest_artifact_url("guest-x86_64-v2", "vmlinux-x86_64"),
+            "https://github.com/Balen-Dev/fuuin/releases/download/guest-x86_64-v2/vmlinux-x86_64"
         );
         let m = manifest_for("aarch64").unwrap();
         for spec in [&m.kernel, &m.rootfs, m.persona.as_ref().unwrap()] {

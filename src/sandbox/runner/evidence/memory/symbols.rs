@@ -314,7 +314,8 @@ pub const PIN_AARCH64: &str = "3957ab1c9ada5a37550407f861de3319f27e11eda91b44b09
 /// [`is_placeholder`]) and the pin is `None`; a unit test enforces that
 /// the two agree.
 pub const MAP_X86_64: &str = include_str!("../../../../../guest/kernel-symbols-x86_64.txt");
-pub const PIN_X86_64: Option<&str> = None;
+pub const PIN_X86_64: Option<&str> =
+    Some("c041b8872fcf44d5d4441f98b161b885ea3092652f02678731bd4f2f577fe921");
 
 /// First line prefix of a placeholder map file.
 pub const PLACEHOLDER_MARK: &str = "# placeholder";

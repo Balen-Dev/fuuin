@@ -21,7 +21,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/guest/out"
-TAG="guest-x86_64-v1"
+TAG="guest-x86_64-v2"
 REPO="Balen-Dev/fuuin"
 MAP="$ROOT/guest/kernel-symbols-x86_64.txt"
 STAGE="${1:-all}"

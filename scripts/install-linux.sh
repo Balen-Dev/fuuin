@@ -283,7 +283,7 @@ main() {
   fi
 
   case "$arch" in
-    x86_64) echo "note: the x86_64 guest artifacts come from the guest-x86_64-v1 release; the first --sandbox run downloads them." ;;
+    x86_64) echo "note: the x86_64 guest artifacts come from the guest-x86_64-v2 release; the first --sandbox run downloads them." ;;
   esac
 
   if [ "$doctor" -eq 1 ]; then
