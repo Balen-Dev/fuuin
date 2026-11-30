@@ -909,11 +909,15 @@ fn sandbox_end_to_end_guest_helper() {
         .unwrap_or_else(|| panic!("no start of /sample/hello-elf: {procs:#?}"));
     println!("processes.jsonl: {start}");
     assert_eq!(start["sample"], true, "the sample's start is sample:true");
-    // A proc line has no `kind`; a start carries no exit status.
-    assert_eq!(
-        start["cmd"],
-        serde_json::json!(["/sample/hello-elf"]),
-        "start cmd"
+    // A proc line has no `kind`; a start carries no exit status. The helper
+    // reads `cmd` from /proc after the exec event, and this sample exits
+    // within microseconds, so on a fast host it can already be gone: `cmd`
+    // is then empty, never wrong. The execve line of the syscall trace
+    // carries the argv either way (asserted below).
+    let cmd = &start["cmd"];
+    assert!(
+        *cmd == serde_json::json!(["/sample/hello-elf"]) || *cmd == serde_json::json!([]),
+        "start cmd: {cmd}"
     );
     for k in ["kind", "code", "signal"] {
         assert!(start.get(k).is_none(), "start line has {k}: {start}");
