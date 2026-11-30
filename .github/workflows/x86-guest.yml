@@ -51,7 +51,7 @@ jobs:
       - name: Build fuuin
         run: cargo build --release
 
-      - name: Unit tests (the placeholder map and its pin must agree)
+      - name: Unit tests (the kernel map and its pin must agree)
         run: cargo test
 
       - name: Install Firecracker, jailer and the runner's packages
