@@ -22,7 +22,7 @@
 //! the helper's shutdown request: a `guest_shutdown` checkpoint, recorded in
 //! `memory.json` and `guest.json`.
 //!
-//! Every run also checks the derived report: `report.json` has a verdict band
+//! Every run also checks the derived report: `report.json` has a summary
 //! and all twenty-eight signs, and `report.html` names the session folder. The
 //! memory-check runs expect `kernel_modified` and `helper_died` clear (the
 //! detach checkpoint resets the guest channel after the sync, and a guest
@@ -42,7 +42,7 @@
 //!   cargo test --test sandbox_e2e -- --ignored --nocapture
 //!
 //! The kernel symbol map is compiled into the binary, so the memory-check
-//! runs always get a real verdict; `memory.json` names the map in `symbols`.
+//! runs always get a real result; `memory.json` names the map in `symbols`.
 //! For an offline VM, put the three downloaded artifacts (kernel, rootfs,
 //! persona pack) in a directory inside the VM and run with its path in the
 //! environment, which the front passes on to the runner:
@@ -551,15 +551,15 @@ fn the_session(home: &Path) -> (PathBuf, Value) {
     }
 
     let report = read_json(&dir.join("report.json"));
-    let band = report["verdict"]["band"].as_str().unwrap_or("");
     assert!(
-        ["none", "low", "medium", "high", "critical", "inconclusive"].contains(&band),
-        "report.json verdict.band {}",
-        report["verdict"]["band"]
+        report["summary"]["text"].is_string() && report["summary"]["fired"].is_u64(),
+        "report.json summary {}",
+        report["summary"]
     );
+    assert!(report.get("verdict").is_none(), "report.json has no score");
     let signs = report["signs"].as_array().expect("report.json signs");
     assert_eq!(signs.len(), 28, "report.json signs");
-    println!("verdict: {}", report["verdict"]["summary"]);
+    println!("summary: {}", report["summary"]["text"]);
     assert!(
         read_text(&dir.join("report.html")).contains(name.as_str()),
         "report.html names the session folder {name}"
