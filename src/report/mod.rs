@@ -1,9 +1,9 @@
-//! The session report: a scored summary of an evidence folder.
+//! The session report: what a session's evidence folder shows, as signs.
 
 pub mod folder;
 pub mod html;
 pub mod signs;
-pub mod verdict;
+pub mod summary;
 pub mod virustotal;
 
 use std::fs::{self, OpenOptions};
@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use verdict::Verdict;
+use summary::Summary;
 
 /// The report page written into the session folder.
 pub const HTML_NAME: &str = "report.html";
@@ -68,25 +68,25 @@ pub fn write_private(dir: &Path, name: &str, body: &[u8]) -> io::Result<PathBuf>
     Ok(path)
 }
 
-/// What [`generate`] wrote, and the verdict it reached.
+/// What [`generate`] wrote, and its summary.
 #[derive(Debug)]
 pub struct Generated {
     pub html: PathBuf,
     pub json: PathBuf,
-    pub verdict: Verdict,
+    pub summary: Summary,
 }
 
-/// Reads the session folder `dir`, scores it and writes `report.json`
+/// Reads the session folder `dir`, runs the signs and writes `report.json`
 /// then `report.html` into it, both mode 0600.
 pub fn generate(dir: &Path) -> io::Result<Generated> {
     let folder = folder::read_folder(dir)?;
-    let r = verdict::build(&folder, crate::clock::now_secs());
-    let json = write_private(dir, JSON_NAME, verdict::render_json(&r).as_bytes())?;
+    let r = summary::build(&folder, crate::clock::now_secs());
+    let json = write_private(dir, JSON_NAME, summary::render_json(&r).as_bytes())?;
     let html = write_private(dir, HTML_NAME, html::render_html(&folder, &r).as_bytes())?;
     Ok(Generated {
         html,
         json,
-        verdict: r.verdict,
+        summary: r.summary,
     })
 }
 
@@ -182,7 +182,7 @@ mod tests {
             let g = generate(&dir).unwrap();
             assert_eq!(g.html, dir.join(HTML_NAME));
             assert_eq!(g.json, dir.join(JSON_NAME));
-            assert_eq!(g.verdict.band, signs::Band::Critical);
+            assert_eq!(g.summary.fired, 11);
             for p in [&g.html, &g.json] {
                 let md = fs::symlink_metadata(p).unwrap();
                 assert!(md.is_file());

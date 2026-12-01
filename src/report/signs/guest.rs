@@ -7,8 +7,8 @@
 
 use super::disk::persistence_technique;
 use super::{
-    Attack, Distinct, ROOTKIT, SHUTDOWN, Sign, Size, Status, is_local_destination, not_read,
-    plural, some_of,
+    Attack, Distinct, ROOTKIT, SHUTDOWN, Sign, Status, is_local_destination, not_read, plural,
+    some_of,
 };
 use crate::report::folder::{Completeness, Folder, HelperState, KallsymsCheck};
 use crate::sandbox::runner::evidence::guest::summary::KallsymsStatus;
@@ -297,7 +297,6 @@ fn spawned_shell(f: &Folder, facts: &Facts) -> Sign {
             &[PROCESSES],
             status,
         )
-        .size(Size::Medium)
     };
     if f.processes.is_none() {
         return s(Status::NotChecked)
@@ -384,7 +383,6 @@ fn process_tree(f: &Folder, facts: &Facts) -> Sign {
             &[PROCESSES],
             status,
         )
-        .size(Size::Weak)
     };
     if f.processes.is_none() {
         return s(Status::NotChecked).note(Some(not_read(f, PROCESSES)));
@@ -420,7 +418,6 @@ fn gained_root(f: &Folder, facts: &Facts) -> Sign {
             &[PROCESSES],
             status,
         )
-        .size(Size::Strong)
         .attack(vec![ELEVATION])
     };
     if f.processes.is_none() {
@@ -462,7 +459,6 @@ fn guest_persistence(f: &Folder, facts: &Facts) -> Sign {
             &[FILE_EVENTS],
             status,
         )
-        .size(Size::Strong)
     };
     if f.file_events.is_none() {
         return s(Status::NotChecked).note(Some(not_read(f, FILE_EVENTS)));
@@ -493,7 +489,6 @@ fn deleted_itself(f: &Folder, facts: &Facts) -> Sign {
             &[FILE_EVENTS, PROCESSES],
             status,
         )
-        .size(Size::Medium)
         .attack(vec![FILE_DELETION])
     };
     if f.file_events.is_none() {
@@ -517,15 +512,10 @@ fn syscall_sign(
     f: &Folder,
     id: &'static str,
     title: &'static str,
-    size: Size,
     attack: Vec<Attack>,
     rule: impl FnOnce(Sign, Sign) -> Sign,
 ) -> Sign {
-    let s = |status| {
-        sign(id, title, "syscalls", &[SYSCALLS], status)
-            .size(size)
-            .attack(attack.clone())
-    };
+    let s = |status| sign(id, title, "syscalls", &[SYSCALLS], status).attack(attack.clone());
     if f.syscalls.is_none() {
         return s(Status::NotChecked).note(Some(not_read(f, SYSCALLS)));
     }
@@ -546,7 +536,6 @@ fn process_injection(f: &Folder, facts: &Facts) -> Sign {
         f,
         "process_injection",
         "Traced or wrote another process",
-        Size::Medium,
         vec![PTRACE],
         |fired, clear| {
             if calls.is_empty() {
@@ -572,7 +561,6 @@ fn kernel_module(f: &Folder, facts: &Facts) -> Sign {
         f,
         "kernel_module",
         "Tried to load a kernel module",
-        Size::Strong,
         vec![KERNEL_MODULES],
         |fired, clear| {
             if calls.is_empty() {
@@ -593,7 +581,6 @@ fn mounts(f: &Folder, facts: &Facts) -> Sign {
         f,
         "mounts",
         "Mounted or unmounted filesystems",
-        Size::Medium,
         Vec::new(),
         |fired, clear| {
             if calls.is_empty() {
@@ -620,7 +607,6 @@ fn raw_sockets(f: &Folder, facts: &Facts) -> Sign {
         f,
         "raw_sockets",
         "Opened raw or packet sockets",
-        Size::Medium,
         vec![SNIFFING],
         |fired, clear| match facts.raw_sockets {
             0 => clear.detail("no raw or packet socket"),
@@ -640,7 +626,6 @@ fn kernel_interfaces(f: &Folder, facts: &Facts) -> Sign {
         f,
         "kernel_interfaces",
         "Used kernel-facing calls",
-        Size::Medium,
         if rebooted { vec![SHUTDOWN] } else { Vec::new() },
         |fired, clear| {
             if calls.is_empty() {
@@ -662,16 +647,10 @@ fn kernel_interfaces(f: &Folder, facts: &Facts) -> Sign {
 fn fileless_code(f: &Folder, facts: &Facts) -> Sign {
     let memfd = facts.calls(&["memfd_create"]).len();
     let mprotect = facts.calls(&["mprotect"]).len();
-    let size = if memfd == 0 && mprotect > 0 {
-        Size::Weak
-    } else {
-        Size::Medium
-    };
     syscall_sign(
         f,
         "fileless_code",
         "Ran code from memory",
-        size,
         vec![REFLECTIVE],
         |fired, clear| {
             if memfd > 0 {
@@ -693,7 +672,6 @@ fn guest_outbound(f: &Folder, facts: &Facts) -> Sign {
         f,
         "guest_outbound",
         "Tried to connect out (guest-reported)",
-        Size::Weak,
         vec![APP_PROTOCOL],
         |fired, clear| {
             let dests = &facts.outbound.items;
@@ -745,7 +723,6 @@ fn kallsyms_mismatch(f: &Folder, _: &Facts) -> Sign {
             &[KALLSYMS, GUEST_JSON],
             status,
         )
-        .size(Size::Strong)
         .attack(vec![ROOTKIT])
     };
     let Some(k) = &f.kallsyms else {
@@ -794,7 +771,6 @@ fn guest_sign(id: &'static str, title: &'static str, status: Status) -> Sign {
 fn helper_died(f: &Folder, _: &Facts) -> Sign {
     let s = |status| {
         guest_sign("helper_died", "Guest helper stopped reporting", status)
-            .size(Size::Medium)
             .attack(vec![DISABLE_TOOLS])
     };
     match &f.helper {
@@ -838,7 +814,6 @@ fn audit_tampered(f: &Folder, _: &Facts) -> Sign {
             "Guest audit or channel was tampered with",
             status,
         )
-        .size(Size::Strong)
         .attack(vec![INDICATOR_BLOCKING])
     };
     let Some(g) = &f.guest else {
@@ -950,8 +925,8 @@ mod tests {
     use crate::report::fixture;
     use crate::report::folder::{MAX_JSON_BYTES, read_folder};
     use crate::report::signs::tests::{by_id, edit, signs_of};
-    use crate::report::signs::{Attack, GUEST, Sign, Size, Status};
-    use crate::report::verdict;
+    use crate::report::signs::{Attack, GUEST, Sign, Status};
+    use crate::report::summary;
     use crate::sandbox::runner::evidence::memory::symbols::EMBEDDED;
     use serde_json::{Value, json};
     use std::fs;
@@ -1024,10 +999,7 @@ mod tests {
             .map(|s| s.id)
             .collect();
         assert_eq!(after, IDS);
-        let points = [
-            20, 10, 40, 40, 20, 20, 40, 20, 20, 20, 20, 10, 40, 20, 40, 0,
-        ];
-        for (id, want) in IDS.iter().zip(points) {
+        for id in IDS.iter() {
             let sign = by_id(&s, id);
             assert_eq!(sign.source, "guest-reported", "{id}");
             let status = if *id == "trace_gaps" {
@@ -1035,7 +1007,7 @@ mod tests {
             } else {
                 Status::Fired
             };
-            assert_eq!((sign.status, sign.points), (status, want), "{sign:?}");
+            assert_eq!(sign.status, status, "{sign:?}");
         }
         assert_eq!(
             by_id(&s, "spawned_shell").detail,
@@ -1060,7 +1032,6 @@ mod tests {
         let km = &by_id(&s, "kernel_module").detail;
         assert!(km.contains("all failed"), "{km}");
         assert_eq!(by_id(&s, "raw_sockets").detail, "1 socket");
-        assert_eq!(by_id(&s, "fileless_code").size, Some(Size::Medium));
         assert_eq!(
             by_id(&s, "guest_outbound").detail,
             "1 destination: 93.184.216.34, all failed"
@@ -1095,7 +1066,6 @@ mod tests {
         let s = signs_of(&dir);
         for id in IDS {
             let sign = by_id(&s, id);
-            assert_eq!(sign.points, 0, "{sign:?}");
             if id == "kallsyms_mismatch" {
                 assert_eq!(sign.status, Status::NotChecked, "{sign:?}");
             } else {
@@ -1121,7 +1091,7 @@ mod tests {
         );
         fs::write(dir.join("kallsyms.txt"), EMBEDDED).unwrap();
         let k = sign_of(&dir, "kallsyms_mismatch");
-        assert_eq!((k.status, k.points), (Status::Clear, 0), "{k:?}");
+        assert_eq!(k.status, Status::Clear, "{k:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1133,10 +1103,9 @@ mod tests {
             let sign = by_id(&s, id);
             assert_eq!(sign.source, GUEST);
             assert_eq!(
-                (sign.status, sign.points, sign.note.as_deref()),
+                (sign.status, sign.note.as_deref()),
                 (
                     Status::NotChecked,
-                    0,
                     Some("not written: no guest helper evidence in this session")
                 ),
                 "{id}"
@@ -1232,7 +1201,7 @@ mod tests {
             )
         );
         let s = tree(&flat(9));
-        assert_eq!((s.status, s.points), (Status::Fired, 10));
+        assert_eq!(s.status, Status::Fired);
         assert_eq!(
             s.detail,
             "10 processes, depth 2, 10 still running at the end"
@@ -1290,7 +1259,7 @@ mod tests {
             sign_of(&dir, "gained_root")
         };
         let s = root(Some(json!(1000)), 0);
-        assert_eq!((s.status, s.points), (Status::Fired, 40));
+        assert_eq!(s.status, Status::Fired);
         assert_eq!(attack_ids(&s), ["T1548"]);
         assert_eq!(s.detail, "uid 1000 became 0");
         let s = root(None, 0);
@@ -1313,7 +1282,7 @@ mod tests {
         };
         let s = events(&[file_event("close_write", "/etc/ld.so.preload", true)]);
         let p = by_id(&s, "guest_persistence");
-        assert_eq!((p.status, p.points), (Status::Fired, 40));
+        assert_eq!(p.status, Status::Fired);
         assert_eq!(attack_ids(p), ["T1574.006"]);
         assert_eq!(p.detail, "1 path: /etc/ld.so.preload");
         let s = events(&[file_event("close_write", "/etc/ld.so.preload", false)]);
@@ -1330,8 +1299,8 @@ mod tests {
         let s = events(&[file_event("delete", "/tmp/u", true)]);
         let d = by_id(&s, "deleted_itself");
         assert_eq!(
-            (d.status, d.points, d.detail.as_str()),
-            (Status::Fired, 20, "1 path: /tmp/u")
+            (d.status, d.detail.as_str()),
+            (Status::Fired, "1 path: /tmp/u")
         );
         assert_eq!(attack_ids(d), ["T1070.004"]);
         let s = events(&[file_event("delete", "/tmp/other", true)]);
@@ -1366,19 +1335,13 @@ mod tests {
             null.clone(),
         )]);
         let fc = by_id(&s, "fileless_code");
-        assert_eq!(
-            (fc.status, fc.size, fc.points),
-            (Status::Fired, Some(Size::Weak), 10)
-        );
+        assert_eq!(fc.status, Status::Fired);
         let s = calls(&[
             call("mprotect", &[], true, null.clone()),
             call("memfd_create", &[], true, null.clone()),
         ]);
         let fc = by_id(&s, "fileless_code");
-        assert_eq!(
-            (fc.status, fc.size, fc.points),
-            (Status::Fired, Some(Size::Medium), 20)
-        );
+        assert_eq!(fc.status, Status::Fired);
         assert_eq!(
             fc.attack,
             [Attack {
@@ -1429,8 +1392,8 @@ mod tests {
         ]);
         let o = by_id(&s, "guest_outbound");
         assert_eq!(
-            (o.status, o.points, o.detail.as_str()),
-            (Status::Fired, 10, "1 destination: 2606:4700::1111")
+            (o.status, o.detail.as_str()),
+            (Status::Fired, "1 destination: 2606:4700::1111")
         );
         assert_eq!(attack_ids(o), ["T1071"]);
 
@@ -1490,7 +1453,7 @@ mod tests {
         }
         let dir = fixture("guest");
         let k = sign_of(&dir, "kallsyms_mismatch");
-        assert_eq!((k.status, k.points), (Status::Fired, 40));
+        assert_eq!(k.status, Status::Fired);
         assert_eq!(attack_ids(&k), ["T1014"]);
         assert_eq!(k.section, "memory");
         // The fixture's dump, called incomplete: one symbol moved, so fired.
@@ -1557,10 +1520,9 @@ mod tests {
         let dir = fixture("guest");
         let h = sign_of(&dir, "helper_died");
         assert_eq!(
-            (h.status, h.points, h.detail.as_str()),
+            (h.status, h.detail.as_str()),
             (
                 Status::Fired,
-                20,
                 "disconnected at 2026-11-21T20:30:50Z and did not come back"
             )
         );
@@ -1604,7 +1566,7 @@ mod tests {
     fn audit_tampered_rules() {
         let dir = fixture("guest");
         let a = sign_of(&dir, "audit_tampered");
-        assert_eq!((a.status, a.size), (Status::Fired, Some(Size::Strong)));
+        assert_eq!(a.status, Status::Fired);
         assert_eq!(attack_ids(&a), ["T1562.006"]);
         // The detail lists only real tamper entries, never the runner's
         // unauthenticated-connection lines.
@@ -1617,10 +1579,9 @@ mod tests {
         });
         let a = sign_of(&dir, "audit_tampered");
         assert_eq!(
-            (a.status, a.points, a.detail.as_str()),
+            (a.status, a.detail.as_str()),
             (
                 Status::Noted,
-                0,
                 "1 connection did not authenticate: a restarted helper or a forged client"
             )
         );
@@ -1642,8 +1603,8 @@ mod tests {
         });
         let a = sign_of(&dir, "audit_tampered");
         assert_eq!(
-            (a.status, a.points, a.detail.as_str()),
-            (Status::Fired, 40, "audit rules changed")
+            (a.status, a.detail.as_str()),
+            (Status::Fired, "audit rules changed")
         );
         // Audit tamper events alone fire.
         edit(&dir, "guest.json", |v| {
@@ -1652,8 +1613,8 @@ mod tests {
         });
         let a = sign_of(&dir, "audit_tampered");
         assert_eq!(
-            (a.status, a.points, a.detail.as_str()),
-            (Status::Fired, 40, "2 audit tamper events")
+            (a.status, a.detail.as_str()),
+            (Status::Fired, "2 audit tamper events")
         );
         edit(&dir, "guest.json", |v| {
             v["tamper"] = json!([]);
@@ -1668,7 +1629,7 @@ mod tests {
     fn trace_gaps_rules() {
         let dir = fixture("guest");
         let t = sign_of(&dir, "trace_gaps");
-        assert_eq!((t.status, t.points, t.size), (Status::Noted, 0, None));
+        assert_eq!(t.status, Status::Noted);
         assert!(t.detail.contains("proc capped at 50,000"), "{t:?}");
         assert!(t.detail.contains("1 bad line"), "{t:?}");
         let dir2 = fixture("guest-clean");
@@ -1744,13 +1705,13 @@ mod tests {
         }
         // The transcript still shows the sample run, so the too-large
         // traces, not a dormant sample, make it Inconclusive.
-        let v = verdict::build(&read_folder(&dir).unwrap(), 0).verdict;
-        assert_eq!(v.band, crate::report::signs::Band::Inconclusive, "{v:?}");
-        assert!(v.summary.contains("3 evidence file(s)"), "{v:?}");
+        let v = summary::build(&read_folder(&dir).unwrap(), 0).summary;
+        assert!(v.inconclusive, "{v:?}");
+        assert!(v.text.contains("3 evidence file(s)"), "{v:?}");
         // Without the transcript the sample was not seen to run at all.
         fs::remove_file(dir.join("commands.jsonl")).unwrap();
-        let v = verdict::build(&read_folder(&dir).unwrap(), 0).verdict;
-        assert_eq!(v.band, crate::report::signs::Band::Inconclusive, "{v:?}");
+        let v = summary::build(&read_folder(&dir).unwrap(), 0).summary;
+        assert!(v.inconclusive, "{v:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

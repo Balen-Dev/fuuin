@@ -5,7 +5,7 @@ use crate::report::folder::{Folder, Lines};
 use crate::report::signs::{
     HOUSEKEEPING, is_local_destination, last_checkpoint_index, sample_ran_by,
 };
-use crate::report::verdict::ReportJson;
+use crate::report::summary::ReportJson;
 use crate::ui::report::sanitize;
 use serde_json::{Map, Value, json};
 
@@ -294,7 +294,7 @@ mod tests {
     use super::*;
     use crate::report::fixture;
     use crate::report::folder::read_folder;
-    use crate::report::verdict::build;
+    use crate::report::summary::build;
     use std::fs;
 
     const DATA_OPEN: &str = r#"<script id="fuuin-data" type="application/json">"#;
@@ -380,7 +380,7 @@ mod tests {
         let end = start + page[start..].find("</script>").unwrap();
         assert!(!page[start..end].contains('<'));
         let data: Value = serde_json::from_str(&page[start..end]).unwrap();
-        assert_eq!(data["report"]["verdict"]["band"], "critical");
+        assert_eq!(data["report"]["summary"]["fired"], 11);
         let text = data["console"]["text"].as_str().unwrap();
         assert!(
             text.contains("</script><img src=x onerror=alert(1)>\n"),
@@ -750,7 +750,7 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        let report: Value = serde_json::from_str(&crate::report::verdict::render_json(&r)).unwrap();
+        let report: Value = serde_json::from_str(&crate::report::summary::render_json(&r)).unwrap();
         let raw = detail(&report["signs"]);
         assert!(raw.contains(&format!("/sample/{hostile}")), "{raw:?}");
 

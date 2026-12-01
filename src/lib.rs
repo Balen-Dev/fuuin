@@ -14,7 +14,7 @@ pub mod hash;
 pub mod home;
 /// Plausible guest user names and hostnames.
 pub mod persona;
-/// The scored session report built from an evidence folder.
+/// The session report built from an evidence folder.
 pub mod report;
 pub mod sandbox;
 pub mod ui;

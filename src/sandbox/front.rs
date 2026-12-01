@@ -899,7 +899,7 @@ fn report_lines(r: Option<&io::Result<crate::report::Generated>>) -> Vec<String>
     match r {
         Some(Ok(g)) => vec![
             format!("Report: {}", sanitize(&g.html.display().to_string())),
-            sanitize(&g.verdict.summary),
+            sanitize(&g.summary.text),
         ],
         Some(Err(e)) => vec![format!(
             "The report could not be written: {}",
@@ -1538,16 +1538,15 @@ mod tests {
     }
 
     fn sample_generated() -> crate::report::Generated {
-        use crate::report::signs::Band;
-        use crate::report::verdict::Verdict;
+        use crate::report::summary::Summary;
         crate::report::Generated {
             html: PathBuf::from("/s/report.html"),
             json: PathBuf::from("/s/report.json"),
-            verdict: Verdict {
-                band: Band::High,
-                score: 60,
+            summary: Summary {
+                fired: 3,
+                not_run: 2,
                 inconclusive: false,
-                summary: "High: 3 signs fired, 2 checks did not run".into(),
+                text: "3 signs fired, 2 checks did not run".into(),
             },
         }
     }
@@ -1558,7 +1557,7 @@ mod tests {
             report_lines(Some(&Ok(sample_generated()))),
             vec![
                 "Report: /s/report.html".to_string(),
-                "High: 3 signs fired, 2 checks did not run".to_string(),
+                "3 signs fired, 2 checks did not run".to_string(),
             ]
         );
         assert_eq!(
@@ -1592,9 +1591,7 @@ mod tests {
         .to_string();
         assert_eq!(
             with_report,
-            format!(
-                "{ok}\n│  Report: /s/report.html\n│  High: 3 signs fired, 2 checks did not run"
-            )
+            format!("{ok}\n│  Report: /s/report.html\n│  3 signs fired, 2 checks did not run")
         );
         let unsaved = teardown_lines(None);
         assert_eq!(unsaved[1], NOT_SAVED_LINE);

@@ -1,7 +1,7 @@
 //! The disk rules over `filesystem.json`, and the guest housekeeping they
 //! skip.
 
-use super::{Attack, Sign, Size, Status, not_read, plural, some_of};
+use super::{Attack, Sign, Status, not_read, plural, some_of};
 use crate::report::folder::Folder;
 use serde_json::Value;
 
@@ -178,14 +178,12 @@ fn disk_sign(
     f: &Folder,
     id: &'static str,
     title: &'static str,
-    size: Size,
     pick: impl Fn(&Change) -> bool,
     attack: impl Fn(&[&str]) -> Vec<Attack>,
 ) -> Sign {
     let sign = |status| Sign::new(id, title, "disk", status).evidence(&["filesystem.json"]);
     let Some(fs) = &f.filesystem else {
         return sign(Status::NotChecked)
-            .size(size)
             .attack(attack(&[]))
             .note(Some(not_read(f, "filesystem.json")));
     };
@@ -196,18 +194,14 @@ fn disk_sign(
         .collect();
     if paths.is_empty() {
         return sign(Status::Clear)
-            .size(size)
             .attack(attack(&[]))
             .detail("no matching path");
     }
-    sign(Status::Fired)
-        .size(size)
-        .attack(attack(&paths))
-        .detail(format!(
-            "{}: {}",
-            plural(paths.len(), "path"),
-            some_of(&paths)
-        ))
+    sign(Status::Fired).attack(attack(&paths)).detail(format!(
+        "{}: {}",
+        plural(paths.len(), "path"),
+        some_of(&paths)
+    ))
 }
 
 fn fixed(attack: Attack) -> impl Fn(&[&str]) -> Vec<Attack> {
@@ -219,7 +213,6 @@ pub(super) fn persistence(f: &Folder) -> Sign {
         f,
         "persistence",
         "Added a persistence hook",
-        Size::Strong,
         |c| c.change != "deleted" && persistence_technique(c.path).is_some(),
         |paths| {
             let mut out: Vec<Attack> = Vec::new();
@@ -238,7 +231,6 @@ pub(super) fn system_binaries(f: &Folder) -> Sign {
         f,
         "system_binaries",
         "Changed system programs",
-        Size::Medium,
         // A persistence path (a systemd unit under `/lib`) counts there only.
         |c| {
             c.change != "deleted"
@@ -258,7 +250,6 @@ pub(super) fn new_executables(f: &Folder) -> Sign {
         f,
         "new_executables",
         "Dropped new executables",
-        Size::Weak,
         |c| {
             c.change == "added" && c.kind == "file" && c.mode & 0o111 != 0 && !in_system_dir(c.path)
         },
@@ -274,7 +265,6 @@ pub(super) fn hidden_files(f: &Folder) -> Sign {
         f,
         "hidden_files",
         "Created hidden files",
-        Size::Weak,
         |c| {
             c.change == "added"
                 && c.path.split('/').any(|part| part.starts_with('.'))
@@ -292,7 +282,6 @@ pub(super) fn log_deleted(f: &Folder) -> Sign {
         f,
         "log_deleted",
         "Deleted logs",
-        Size::Medium,
         |c| c.change == "deleted" && under(c.path, "/var/log") && c.path != "/var/log",
         fixed(Attack {
             id: "T1070.002",

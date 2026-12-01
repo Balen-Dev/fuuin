@@ -50,7 +50,7 @@ Each sandbox run leaves one folder with these files:
 | `guest.json` | JSON | Guest-reported: the host's summary of the guest helper's channel: the guest's architecture (`arch`), when it connected, line counts, drops and caps, syscall events lost in the guest (`dropped.syscalls`), connections that failed to authenticate, signs of tampering (`tamper`, including the guest's audit settings being changed), and `absent` with the reason when the helper never ran, how `kallsyms.txt` compares with the built-in kernel map (`kallsyms`), the guest's shutdown request (`shutdown`) and the sync at detach (`sync_at_detach`). |
 | `meta.json` | JSON | What ran (sample name, SHA-256, size), on which guest architecture (`arch`), when, with which settings, how the session ended, and a list of the files with their format and source. |
 | `report.html` | HTML | Derived: the report page, written after the session from the files above. See [Report](#report). |
-| `report.json` | JSON | Derived: the verdict, the score and every sign, for scripts. |
+| `report.json` | JSON | Derived: the summary and every sign, for scripts. |
 | `virustotal.json` | JSON | Derived: the VirusTotal result for the sample, only after a guided check of the same file in the same run. |
 
 Apart from the two plain-text logs, the packet capture and `report.html`, every file is JSON (one document, or one JSON object per line for the `.jsonl` files) with lowercase field names and RFC 3339 UTC times, so `jq`, scripts and the HTML report can read it directly.
@@ -181,80 +181,62 @@ The memory check looks for a sample that patched the guest kernel (a rootkit hoo
 At the end of every sandbox run Fuuin reads the session folder and writes two files into it:
 
 - **`report.html`**: one self-contained page. Open it in any browser; it needs no server and loads nothing from the network. It has a dark theme. The evidence files are embedded in it (`console.log` up to its first 4 MiB, the packet captures by name and size only; `kallsyms.txt` is compared with the built-in kernel map, not embedded), so the page alone is enough to read the session. Long tables are cut to their first rows (5,000 connections, 5,000 DNS queries, 20,000 disk changes, 20,000 command lines, 500 findings per memory checkpoint, 20,000 lines of each of `processes.jsonl`, `file_events.jsonl` and `syscalls.jsonl`, the sample's own process and file lines first, and at most 16 MiB of each of those three, since the guest writes them) with a note naming the file that holds the rest; the signs still read every row.
-- **`report.json`**: the same verdict and signs, for scripts.
+- **`report.json`**: the same summary and signs, for scripts.
 
-When the run ends, the rail shows `Report: <folder>/report.html` and the verdict in one sentence, for example `High: 3 signs fired, 2 checks did not run`. A report is also written after an unexpected end. Neither file is evidence: both are derived from the evidence after the session, and `meta.json` does not list them.
+When the run ends, the rail shows `Report: <folder>/report.html` and the summary in one sentence, for example `3 signs fired, 2 checks did not run`. A report is also written after an unexpected end. Neither file is evidence: both are derived from the evidence after the session, and `meta.json` does not list them.
 
-### Signs and the verdict
+### Signs and the summary
 
-A sign is a rule over the evidence. The report lists every sign, fired or not, so you can see what was checked: `fired`, `clear` (checked, nothing found), `noted` (shown, adds nothing) or `not_checked` (the file was missing or unreadable; the note says why).
+A sign is a rule over the evidence. The report lists every sign, fired or not, so you can see what was checked: `fired`, `clear` (checked, nothing found), `noted` (shown for context, not counted as fired) or `not_checked` (the file was missing or unreadable; the note says why).
 
-Each sign has a size:
+The report does not score a session and gives no verdict. A fired sign says what was seen, not that the sample is malicious: a harmless script that pings a host fires the network signs too. The summary only counts the signs that fired and the checks that did not run, and `report.json` carries it as `summary` (`fired`, `not_run`, `inconclusive`, `text`). Read the fired signs and their evidence and judge the sample yourself.
 
-| Size | Points |
-|---|---|
-| strong | 40 |
-| medium | 20 |
-| weak | 10 |
-
-The score is the sum of the fired signs' points, capped at 100. It is a rough sum: **the list of fired signs is the real summary**, and the score only places it in a band.
-
-| Band | Score |
-|---|---|
-| None | 0 |
-| Low | 10 to 19 |
-| Medium | 20 to 39 |
-| High | 40 to 69 |
-| Critical | 70 and above |
-
-A changed kernel is always Critical, whatever the score.
-
-**Inconclusive** means no sign fired and nothing showed the sample running: no command mentioned `/sample` or the sample's name, and `processes.jsonl` shows no process running the sample. A dormant sample is not a clean one: run it, then read the report. Listing `/sample` counts as running it, since the command check only reads the transcript; a sample started some other way counts once the guest helper reports its process. Once any sign fires, the verdict stands whether or not the sample was seen to run.
+**Inconclusive** means no sign fired and nothing showed the sample running: no command mentioned `/sample` or the sample's name, and `processes.jsonl` shows no process running the sample. A dormant sample is not a clean one: run it, then read the report. Listing `/sample` counts as running it, since the command check only reads the transcript; a sample started some other way counts once the guest helper reports its process. Once any sign fires, the summary is no longer Inconclusive, whether or not the sample was seen to run.
 
 The twenty-eight signs, by section. The sixteen marked `guest-reported` come from the guest helper's files; the rest are host-observed, except "Flagged by VirusTotal".
 
-| Sign | Fires when | Size | ATT&CK |
-|---|---|---|---|
-| **Memory** | | | |
-| Kernel code was changed | the last memory checkpoint found kernel code or read-only data changed | strong, always Critical | T1014 |
-| Kernel self-patches only | every memory finding is a kernel self-patch | noted | T1014 |
-| Final memory check was missed | the final memory check was missed and the session ended unexpectedly | medium | T1529 |
-| **Session** | | | |
-| Session ended unexpectedly | `meta.json` records an unexpected end | medium | T1529 when the guest exited |
-| **Network** | | | |
-| Tried to reach the outside | the guest tried a destination outside the sandbox, network on or off | medium | T1071 |
-| Looked up DNS names | the guest made any DNS query | weak | T1071.004 |
-| **Disk** | | | |
-| Added a persistence hook | a cron, systemd, init, `ld.so.preload`, SSH key, shell profile or account file was added or changed | strong | T1053.003, T1543.002, T1037, T1574.006, T1098.004, T1546.004 or T1136.001, by path |
-| Changed system programs | a file under `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin`, `/lib*`, `/usr/lib*` or `/boot` was added or changed | medium | T1554 |
-| Dropped new executables | an executable file was added elsewhere | weak | T1105 |
-| Created hidden files | a path with a component starting with `.` was added (shell dotfiles count as persistence instead) | weak | T1564.001 |
-| Deleted logs | a file under `/var/log` was deleted | medium | T1070.002 |
-| **VirusTotal** | | | |
-| Flagged by VirusTotal | engines flag the sample: 5 or more malicious, 1 to 4 malicious, or suspicious only | strong, medium or weak | none |
-| **Processes** | | | |
-| Spawned a shell or interpreter · `guest-reported` | a process in the sample's tree runs a shell (`sh`, `ash`, `dash`, `bash`, `zsh`, `ksh`, or `busybox` as one) or an interpreter (`python*`, `perl`, `ruby`, `php`, `node`, `lua*`, `tclsh`, `awk`, `gawk`), by the name in `cmd[0]` or `exe`; a sample that is itself a script counts | medium | T1059.004, plus T1059.006 when a Python ran |
-| Started many processes · `guest-reported` | the sample's tree has 10 or more processes or is 4 or more deep; the detail gives the count, the depth and how many were still running at the end | weak | none |
-| Gained root · `guest-reported` | a process in the sample's tree changed its uid to 0 from a known uid that was not 0 (noted when the previous uid is unknown) | strong | T1548 |
-| **File events** | | | |
-| Wrote to a persistence location (guest-reported) | a process in the sample's tree created, changed, renamed onto or changed the attributes of a path that "Added a persistence hook" watches | strong | the same techniques as "Added a persistence hook", by path |
-| Deleted its own file · `guest-reported` | a process in the sample's tree deleted, or renamed away, a file under `/sample/` or a program the tree ran | medium | T1070.004 |
-| **Syscalls** | | | |
-| Traced or wrote another process · `guest-reported` | any `ptrace` or `process_vm_writev`; the detail says when all of them failed | medium | T1055.008 |
-| Tried to load a kernel module · `guest-reported` | any `init_module` or `finit_module` (the pinned kernel has no module support, so they fail) | strong | T1547.006 |
-| Mounted or unmounted filesystems · `guest-reported` | any `mount` or `umount2` | medium | none |
-| Opened raw or packet sockets · `guest-reported` | a `socket` call for `AF_PACKET` or of type `SOCK_RAW` | medium | T1040 |
-| Used kernel-facing calls · `guest-reported` | any `bpf`, `perf_event_open`, `kexec_load` or `reboot`; the detail names which, and how many succeeded | medium | T1529 when a `reboot` succeeded, else none |
-| Ran code from memory · `guest-reported` | any `memfd_create` (medium), or else any `mprotect` that makes memory executable (weak) | medium or weak | T1620 |
-| Tried to connect out (guest-reported) | a `connect` or `sendto` to an IPv4 or IPv6 address outside the sandbox; it also counts attempts that never became a packet, and is weak because "Tried to reach the outside" already scores what reached the wire | weak | T1071 |
-| **Memory** (guest kernel) | | | |
-| Guest kernel symbols differ from the pinned kernel · `guest-reported` | `kallsyms.txt` lists code symbols missing or moved against the built-in kernel map, with the detail `N of 42,682 code symbols missing or moved (M moved)` and an example; from a dump that is not whole, only a moved symbol fires it (noted when none moved, when every address is zero, or when the text is not a kallsyms table) | strong (no Critical floor) | T1014 |
-| **Guest channel** | | | |
-| Guest helper stopped reporting · `guest-reported` | the session was detached (or stopped by a signal, or its end is not recorded, which is judged like a detach), and the helper had disconnected and was gone by the sync at detach (noted when it was still connected but did not answer the sync, or never connected; clear when the guest shut down or Firecracker exited with an error, which close the channel themselves) | medium | T1562.001 |
-| Guest audit or channel was tampered with · `guest-reported` | `guest.json` records a tamper entry other than an unauthenticated connection, or an audit tamper event (the guest's audit settings being changed); noted when connections only failed to authenticate, which is all an `unauthenticated connection at …` entry records: a restarted helper cannot authenticate again | strong | T1562.006 |
-| Guest trace has holes · `guest-reported` | lines were dropped, capped, never arrived or were unreadable, the helper reported an overflow, syscall events were lost in the guest, a stream's capture could not start (`unavailable`), the x86_64 guest kernel refused the 32-bit syscall rules (`compat_unavailable`), or the sync at detach timed out; the detail sums them | noted | none |
+| Sign | Fires when | ATT&CK |
+|---|---|---|
+| **Memory** | | |
+| Kernel code was changed | the last memory checkpoint found kernel code or read-only data changed | T1014 |
+| Kernel self-patches only | every memory finding is a kernel self-patch (only ever noted) | T1014 |
+| Final memory check was missed | the final memory check was missed and the session ended unexpectedly | T1529 |
+| **Session** | | |
+| Session ended unexpectedly | `meta.json` records an unexpected end | T1529 when the guest exited |
+| **Network** | | |
+| Tried to reach the outside | the guest tried a destination outside the sandbox, network on or off | T1071 |
+| Looked up DNS names | the guest made any DNS query | T1071.004 |
+| **Disk** | | |
+| Added a persistence hook | a cron, systemd, init, `ld.so.preload`, SSH key, shell profile or account file was added or changed | T1053.003, T1543.002, T1037, T1574.006, T1098.004, T1546.004 or T1136.001, by path |
+| Changed system programs | a file under `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin`, `/lib*`, `/usr/lib*` or `/boot` was added or changed | T1554 |
+| Dropped new executables | an executable file was added elsewhere | T1105 |
+| Created hidden files | a path with a component starting with `.` was added (shell dotfiles count as persistence instead) | T1564.001 |
+| Deleted logs | a file under `/var/log` was deleted | T1070.002 |
+| **VirusTotal** | | |
+| Flagged by VirusTotal | engines flag the sample: 5 or more malicious, 1 to 4 malicious, or suspicious only | none |
+| **Processes** | | |
+| Spawned a shell or interpreter · `guest-reported` | a process in the sample's tree runs a shell (`sh`, `ash`, `dash`, `bash`, `zsh`, `ksh`, or `busybox` as one) or an interpreter (`python*`, `perl`, `ruby`, `php`, `node`, `lua*`, `tclsh`, `awk`, `gawk`), by the name in `cmd[0]` or `exe`; a sample that is itself a script counts | T1059.004, plus T1059.006 when a Python ran |
+| Started many processes · `guest-reported` | the sample's tree has 10 or more processes or is 4 or more deep; the detail gives the count, the depth and how many were still running at the end | none |
+| Gained root · `guest-reported` | a process in the sample's tree changed its uid to 0 from a known uid that was not 0 (noted when the previous uid is unknown) | T1548 |
+| **File events** | | |
+| Wrote to a persistence location (guest-reported) | a process in the sample's tree created, changed, renamed onto or changed the attributes of a path that "Added a persistence hook" watches | the same techniques as "Added a persistence hook", by path |
+| Deleted its own file · `guest-reported` | a process in the sample's tree deleted, or renamed away, a file under `/sample/` or a program the tree ran | T1070.004 |
+| **Syscalls** | | |
+| Traced or wrote another process · `guest-reported` | any `ptrace` or `process_vm_writev`; the detail says when all of them failed | T1055.008 |
+| Tried to load a kernel module · `guest-reported` | any `init_module` or `finit_module` (the pinned kernel has no module support, so they fail) | T1547.006 |
+| Mounted or unmounted filesystems · `guest-reported` | any `mount` or `umount2` | none |
+| Opened raw or packet sockets · `guest-reported` | a `socket` call for `AF_PACKET` or of type `SOCK_RAW` | T1040 |
+| Used kernel-facing calls · `guest-reported` | any `bpf`, `perf_event_open`, `kexec_load` or `reboot`; the detail names which, and how many succeeded | T1529 when a `reboot` succeeded, else none |
+| Ran code from memory · `guest-reported` | any `memfd_create`, or else any `mprotect` that makes memory executable | T1620 |
+| Tried to connect out (guest-reported) | a `connect` or `sendto` to an IPv4 or IPv6 address outside the sandbox; it also counts attempts that never became a packet, while "Tried to reach the outside" covers what reached the wire | T1071 |
+| **Memory** (guest kernel) | | |
+| Guest kernel symbols differ from the pinned kernel · `guest-reported` | `kallsyms.txt` lists code symbols missing or moved against the built-in kernel map, with the detail `N of 42,682 code symbols missing or moved (M moved)` and an example; from a dump that is not whole, only a moved symbol fires it (noted when none moved, when every address is zero, or when the text is not a kallsyms table) | T1014 |
+| **Guest channel** | | |
+| Guest helper stopped reporting · `guest-reported` | the session was detached (or stopped by a signal, or its end is not recorded, which is judged like a detach), and the helper had disconnected and was gone by the sync at detach (noted when it was still connected but did not answer the sync, or never connected; clear when the guest shut down or Firecracker exited with an error, which close the channel themselves) | T1562.001 |
+| Guest audit or channel was tampered with · `guest-reported` | `guest.json` records a tamper entry other than an unauthenticated connection, or an audit tamper event (the guest's audit settings being changed); noted when connections only failed to authenticate, which is all an `unauthenticated connection at …` entry records: a restarted helper cannot authenticate again | T1562.006 |
+| Guest trace has holes · `guest-reported` | lines were dropped, capped, never arrived or were unreadable, the helper reported an overflow, syscall events were lost in the guest, a stream's capture could not start (`unavailable`), the x86_64 guest kernel refused the 32-bit syscall rules (`compat_unavailable`), or the sync at detach timed out; the detail sums them (only ever noted) | none |
 
-An evidence file over 256 MiB is not read: a too-large `connections.json` or `dns.json` fires its network sign anyway (that much traffic is itself activity), a too-large `filesystem.json` leaves the disk signs not checked, and when nothing fired because of it the verdict is Inconclusive rather than None.
+An evidence file over 256 MiB is not read: a too-large `connections.json` or `dns.json` fires its network sign anyway (that much traffic is itself activity), a too-large `filesystem.json` leaves the disk signs not checked, and when nothing fired because of it the summary is Inconclusive.
 
 If only the login checkpoint was taken (with `--memory-check end`, the guest died before the final check), the kernel signs are not checked: the login checkpoint is the baseline and nothing was compared against it.
 
@@ -266,7 +248,7 @@ A session with the memory check on that dies fires both "Final memory check was 
 
 Deletions under `/var/log` still count ("Deleted logs"). Nothing else is skipped: a persistence hit under `/etc` is still a hit.
 
-**Trust.** Each sign says where its evidence came from, and the tier is on every card: `host-observed`, `virustotal` ("Flagged by VirusTotal") or `guest-reported` (the sixteen signs over the guest helper's files). Guest-reported signs score on the same scale as the others, but the guest wrote their evidence, so weigh them accordingly: a sample running as root can lie to the helper or silence it. The channel signs say when it was silenced: "Guest helper stopped reporting" when the helper disconnected and did not come back, "Guest audit or channel was tampered with" when `guest.json` records tampering, and "Guest trace has holes" when lines are missing. When a guest file is missing, its signs are not checked and the coverage list says why: `not written: no guest helper evidence in this session` (no `guest.json` either, as in a session from before the helper), the helper's absence reason as `guest.json` records it (`the helper never connected`, or the setup failure), `the helper sent no <stream> lines` (it was connected but sent none), or `not written` (lines were sent but the file was lost, which is unexpected). A session from before the helper therefore counts 16 more checks that did not run (the guest checks, each with that first note); its band is unchanged.
+**Trust.** Each sign says where its evidence came from, and the tier is on every card: `host-observed`, `virustotal` ("Flagged by VirusTotal") or `guest-reported` (the sixteen signs over the guest helper's files). Guest-reported signs are listed with the others, but the guest wrote their evidence, so weigh them accordingly: a sample running as root can lie to the helper or silence it. The channel signs say when it was silenced: "Guest helper stopped reporting" when the helper disconnected and did not come back, "Guest audit or channel was tampered with" when `guest.json` records tampering, and "Guest trace has holes" when lines are missing. When a guest file is missing, its signs are not checked and the coverage list says why: `not written: no guest helper evidence in this session` (no `guest.json` either, as in a session from before the helper), the helper's absence reason as `guest.json` records it (`the helper never connected`, or the setup failure), `the helper sent no <stream> lines` (it was connected but sent none), or `not written` (lines were sent but the file was lost, which is unexpected). A session from before the helper therefore counts 16 more checks that did not run (the guest checks, each with that first note); its band is unchanged.
 
 ### `--report` and `virustotal.json`
 

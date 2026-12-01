@@ -13,26 +13,21 @@
     --edge:rgba(255,255,255,.08); --edge2:rgba(255,255,255,.16);
     --ink:#eef0f4; --muted:#8b909c; --faint:#5d626e;
     --red:#ff5a5f; --amber:#ffb547; --blue:#5b9cff; --green:#3ddc97; --grey:#9aa0ab;
-    --band:#ff5a5f; --band2:#ff8a65; --band-rgb:255,90,95;
+    --accent:#5b9cff; --accent2:#8fbcff; --accent-rgb:91,156,255;
     --shadow:0 20px 60px rgba(0,0,0,.55);
     --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
     --ease: cubic-bezier(.2,.8,.2,1);
   }
-  body.b-critical, body.b-high { --band:#ff5a5f; --band2:#ff8a65; --band-rgb:255,90,95; }
-  body.b-medium { --band:#ffb547; --band2:#ffd27a; --band-rgb:255,181,71; }
-  body.b-low { --band:#5b9cff; --band2:#8fbcff; --band-rgb:91,156,255; }
-  body.b-none { --band:#3ddc97; --band2:#8af0c2; --band-rgb:61,220,151; }
-  body.b-inconclusive { --band:#9aa0ab; --band2:#c8ccd4; --band-rgb:154,160,171; }
 
   * { box-sizing:border-box; }
   html { scroll-behavior:smooth; background:var(--bg); }
   body { margin:0; min-height:100vh; color:var(--ink); background-color:var(--bg);
-    background-image: radial-gradient(1200px 600px at 50% -10%, rgba(var(--band-rgb),.10) 0%, rgba(26,20,32,.6) 30%, var(--bg) 62%);
+    background-image: radial-gradient(1200px 600px at 50% -10%, rgba(var(--accent-rgb),.10) 0%, rgba(26,20,32,.6) 30%, var(--bg) 62%);
     background-repeat:no-repeat;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
     font-size:15px; line-height:1.5; -webkit-font-smoothing:antialiased; overflow-x:hidden; }
   button, input { font:inherit; color:inherit; }
-  :focus-visible { outline:2px solid var(--band); outline-offset:2px; border-radius:6px; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:6px; }
   .mono { font-family:var(--mono); font-size:.92em; }
   .muted { color:var(--muted); }
 
@@ -41,7 +36,7 @@
     background:rgba(10,11,15,.62); border-bottom:1px solid var(--edge); }
   .bar .in { max-width:1040px; margin:0 auto; padding:0 22px; height:50px; display:flex; align-items:center; gap:24px; font-size:13px; }
   .brand { font-weight:700; letter-spacing:.02em; display:flex; align-items:center; gap:8px; flex:none; }
-  .brand i { width:8px; height:8px; border-radius:50%; background:var(--band); box-shadow:0 0 12px rgba(var(--band-rgb),.8); }
+  .brand i { width:8px; height:8px; border-radius:50%; background:var(--accent); box-shadow:0 0 12px rgba(var(--accent-rgb),.8); }
   .bar nav { display:flex; gap:4px; overflow-x:auto; scrollbar-width:none; margin-left:auto; min-width:0; }
   .bar nav::-webkit-scrollbar { display:none; }
   .bar nav button { background:none; border:0; color:var(--muted); padding:6px 9px; border-radius:8px; cursor:pointer; white-space:nowrap; transition:color .2s, background .2s; }
@@ -56,7 +51,7 @@
   .eyebrow span { overflow-wrap:anywhere; min-width:0; }
   .eyebrow .bad { color:var(--red); }
   .hero h1 { font-size:clamp(46px, 13vw, 104px); line-height:1.02; font-weight:700; letter-spacing:-.045em; margin:16px 0 14px; padding:0 .04em;
-    background:linear-gradient(90deg, var(--band), var(--band2)); -webkit-background-clip:text; background-clip:text; color:transparent;
+    background:linear-gradient(90deg, var(--accent), var(--accent2)); -webkit-background-clip:text; background-clip:text; color:transparent;
     animation:up 1.2s var(--ease) .15s both; }
   .hero .sum { font-size:clamp(18px, 3.4vw, 24px); color:var(--muted); margin:0 auto; max-width:620px; animation:up 1.2s var(--ease) .3s both; }
   .pill { display:inline-flex; align-items:center; gap:10px; margin-top:30px; background:var(--glass); border:1px solid var(--edge);
@@ -105,12 +100,10 @@
   .sign .tier { font-size:12px; color:var(--muted); white-space:nowrap; }
   .sign .att { font:12px var(--mono); color:var(--muted); text-align:right; }
   .sign .att span { display:block; }
-  .sign.fired { border-left:2px solid rgba(var(--band-rgb),.7); }
+  .sign.fired { border-left:2px solid rgba(var(--accent-rgb),.7); }
   .sign.grey { opacity:.55; }
   .in .sign.grey { opacity:.55; }
-  .chip { font-size:12px; font-weight:600; padding:4px 11px; border-radius:999px; background:rgba(var(--band-rgb),.14); color:var(--band); white-space:nowrap; justify-self:start; }
-  .chip.strong { background:rgba(var(--band-rgb),.24); }
-  .chip.weak { background:transparent; box-shadow:inset 0 0 0 1px rgba(var(--band-rgb),.4); }
+  .chip { font-size:12px; font-weight:600; padding:4px 11px; border-radius:999px; background:rgba(var(--accent-rgb),.14); color:var(--accent); white-space:nowrap; justify-self:start; }
   .chip.plain { background:rgba(255,255,255,.06); color:var(--muted); }
   .chip.noted { background:rgba(91,156,255,.12); color:var(--blue); }
 
@@ -124,7 +117,7 @@
   .tile .big.off { color:var(--faint); }
   .tile p { margin:0; color:var(--muted); font-size:13px; }
   .glow { position:absolute; inset:-1px; border-radius:24px; pointer-events:none;
-    background:radial-gradient(400px 200px at var(--mx,50%) var(--my,50%), rgba(var(--band-rgb),.12), transparent 60%); }
+    background:radial-gradient(400px 200px at var(--mx,50%) var(--my,50%), rgba(var(--accent-rgb),.12), transparent 60%); }
 
   /* key/value grids */
   .kv { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px,1fr)); background:var(--bg2); border:1px solid var(--edge); border-radius:16px; overflow:hidden; }
@@ -139,11 +132,11 @@
   /* stat line */
   .stat { display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; margin:0 0 20px; }
   .stat .big { font-size:54px; font-weight:700; letter-spacing:-.03em; line-height:1; font-variant-numeric:tabular-nums; }
-  .stat .big.hot { background:linear-gradient(90deg, var(--band), var(--band2)); -webkit-background-clip:text; background-clip:text; color:transparent; }
+  .stat .big.hot { background:linear-gradient(90deg, var(--accent), var(--accent2)); -webkit-background-clip:text; background-clip:text; color:transparent; }
   .stat .of { color:var(--muted); font-size:16px; }
 
   /* callouts and empty states */
-  .callout { border:1px solid rgba(var(--band-rgb),.35); background:rgba(var(--band-rgb),.07); border-radius:14px; padding:12px 16px; margin:0 0 16px; font-size:14px; }
+  .callout { border:1px solid rgba(var(--accent-rgb),.35); background:rgba(var(--accent-rgb),.07); border-radius:14px; padding:12px 16px; margin:0 0 16px; font-size:14px; }
   .callout.info { border-color:var(--edge); background:var(--glass); color:var(--muted); }
   .empty { border:1px dashed var(--edge2); border-radius:18px; padding:34px 22px; text-align:center; background:
     repeating-linear-gradient(135deg, rgba(255,255,255,.015) 0 10px, transparent 10px 20px); }
@@ -169,9 +162,9 @@
   tr.dim td { color:var(--faint); }
   .hash { background:none; border:0; padding:0; font-family:var(--mono); font-size:12px; color:var(--ink); cursor:pointer; text-align:left; white-space:nowrap; border-bottom:1px dotted var(--faint); }
   .hash.open { white-space:normal; word-break:break-all; }
-  .hash:hover { color:var(--band2); }
+  .hash:hover { color:var(--accent2); }
   .tag { display:inline-block; font-size:11px; font-weight:600; padding:1px 8px; border-radius:999px; background:rgba(255,255,255,.07); color:var(--muted); white-space:nowrap; }
-  .tag.hot { background:rgba(var(--band-rgb),.16); color:var(--band); }
+  .tag.hot { background:rgba(var(--accent-rgb),.16); color:var(--accent); }
   .tag.add { background:rgba(61,220,151,.12); color:var(--green); }
   .tag.mod { background:rgba(255,181,71,.13); color:var(--amber); }
   .tag.del { background:rgba(255,90,95,.13); color:var(--red); }
@@ -216,7 +209,7 @@
   .seg button.on { background:rgba(255,255,255,.1); color:var(--ink); }
   .search { flex:1 1 220px; min-width:0; background:var(--bg2); border:1px solid var(--edge); border-radius:10px; padding:8px 12px; font-size:13px; }
   .search::placeholder { color:var(--faint); }
-  .search:focus { border-color:rgba(var(--band-rgb),.6); outline:none; }
+  .search:focus { border-color:rgba(var(--accent-rgb),.6); outline:none; }
   .shown { font-size:13px; color:var(--muted); font-variant-numeric:tabular-nums; }
   .chips { display:flex; flex-wrap:wrap; gap:6px; }
   .chips span { font:12px var(--mono); padding:3px 9px; border-radius:8px; background:var(--glass); border:1px solid var(--edge); color:var(--muted); }
@@ -237,8 +230,8 @@
   /* console */
   pre.con { margin:0; padding:16px 18px; max-height:560px; overflow:auto; background:#07080b; border:1px solid var(--edge); border-radius:14px;
     font:12.5px/1.55 var(--mono); color:#cfd3dc; white-space:pre-wrap; word-break:break-all; }
-  pre.con mark { background:rgba(var(--band-rgb),.3); color:var(--ink); border-radius:3px; }
-  pre.con mark.cur { background:var(--band); color:#0a0b0f; }
+  pre.con mark { background:rgba(var(--accent-rgb),.3); color:var(--ink); border-radius:3px; }
+  pre.con mark.cur { background:var(--accent); color:#0a0b0f; }
 
   .foot { text-align:center; color:var(--faint); font-size:12px; padding:30px 22px 60px; }
   .fatal { max-width:640px; margin:120px auto; padding:0 22px; text-align:center; color:var(--muted); }
@@ -271,7 +264,7 @@
   }
 </style>
 </head>
-<body class="b-inconclusive">
+<body>
 <header class="bar"><div class="in"><span class="brand"><i></i>fuuin</span><nav id="nav" aria-label="Sections"></nav></div></header>
 <div class="hero" id="hero"><canvas id="gl" aria-hidden="true"></canvas><div class="c" id="heroc"></div></div>
 <main class="wrap" id="app"></main>
@@ -419,21 +412,11 @@
     document.getElementById('app').append(f);
     return;
   }
-  var R = D.report, V = isObj(R.verdict) ? R.verdict : {}, META = isObj(D.meta) ? D.meta : {};
+  var R = D.report, V = isObj(R.summary) ? R.summary : {}, META = isObj(D.meta) ? D.meta : {};
   var SAMPLE = isObj(META.sample) ? META.sample : {}, SETTINGS = isObj(META.settings) ? META.settings : {};
-  var BANDS = {
-    critical: { word: 'Critical', rgb: [1.0, 0.36, 0.38] },
-    high: { word: 'High', rgb: [1.0, 0.42, 0.40] },
-    medium: { word: 'Medium', rgb: [1.0, 0.72, 0.30] },
-    low: { word: 'Low', rgb: [0.38, 0.62, 1.0] },
-    none: { word: 'None', rgb: [0.26, 0.88, 0.60] },
-    inconclusive: { word: 'Inconclusive', rgb: [0.62, 0.64, 0.70] }
-  };
-  var BAND_KEY = Object.prototype.hasOwnProperty.call(BANDS, V.band) ? V.band : 'inconclusive';
-  var BAND = BANDS[BAND_KEY];
-  document.body.classList.remove('b-inconclusive');
-  document.body.classList.add('b-' + BAND_KEY);
-  document.title = BAND.word + ': ' + str(SAMPLE.name || R.session) + ', fuuin report';
+  var FIRED = num(V.fired) || 0;
+  var HEAD = V.inconclusive ? 'Inconclusive' : FIRED === 0 ? 'No signs fired' : FIRED === 1 ? '1 sign fired' : FIRED + ' signs fired';
+  document.title = str(SAMPLE.name || R.session) + ', fuuin report';
 
   function coverage(file) {
     var c = arr(R.coverage).filter(function (x) { return isObj(x) && x.file === file; })[0];
@@ -582,21 +565,16 @@
     if (end) eb.append(el('span', end.unexpected ? 'bad' : '', end.unexpected ? 'ended unexpectedly' : 'ended: ' + words(end.reason).toLowerCase()));
     else eb.append(el('span', 'bad', 'no end recorded'));
     c.append(eb);
-    c.append(el('h1', '', BAND.word));
-    var sum = str(V.summary), pre = BAND.word + ': ';
-    if (sum.indexOf(pre) === 0) sum = capFirst(sum.slice(pre.length));
-    if (V.inconclusive || BAND_KEY === 'inconclusive') {
-      c.append(el('p', 'sum', sum.replace(/\.?$/, '.')));
+    c.append(el('h1', '', HEAD));
+    if (V.inconclusive) {
+      c.append(el('p', 'sum', capFirst(str(V.text).replace(/^Inconclusive: /, '')).replace(/\.?$/, '.')));
       var p = el('div', 'pill inc', R.sample_ran
         ? 'No sign fired, but some evidence was too large to read, so the checks that needed it did not run.'
         : 'No sign fired. Neither the command transcript (/sample or the sample’s name) nor the guest helper’s process list showed the sample run.');
       c.append(p);
     } else {
-      c.append(el('p', 'sum', sum.replace(/\.?$/, '.')));
-      var pill = el('div', 'pill'), b = el('b', '', '0');
-      add(pill, b, el('span', '', 'score, the sum of the fired signs' + (num(V.score) === 100 ? ', capped at 100' : '')));
-      c.append(pill);
-      countUp(b, num(V.score) || 0);
+      var nr = num(V.not_run) || 0;
+      c.append(el('p', 'sum', (nr === 1 ? '1 check' : nr + ' checks') + ' did not run. A fired sign says what was seen, not that the sample is malicious.'));
       c.append(el('div', 'ran', ranLine()));
     }
   }
@@ -612,21 +590,7 @@
     return 'Neither the transcript nor the guest helper’s process list shows the sample run.';
   }
 
-  function countUp(node, target) {
-    if (REDUCED || target === 0) { node.textContent = String(target); return; }
-    var t0 = null;
-    function f(t) {
-      if (t0 === null) t0 = t;
-      var p = Math.min(1, (t - t0 - 500) / 1100);
-      if (p < 0) { requestAnimationFrame(f); return; }
-      node.textContent = String(Math.round(target * (1 - Math.pow(1 - p, 3))));
-      if (p < 1) requestAnimationFrame(f);
-    }
-    requestAnimationFrame(f);
-  }
-
-  /* ---------- 1. Verdict: the signs and the glance panel ---------- */
-  var SIZE_WORD = { strong: 'Strong', medium: 'Medium', weak: 'Weak' };
+  /* ---------- 1. Signs: the signs and the glance panel ---------- */
   var TIER_WORD = { 'host-observed': 'host-observed', 'virustotal': 'VirusTotal', 'guest-reported': 'guest-reported' };
 
   function signCard(s) {
@@ -639,10 +603,8 @@
     if (detail) left.append(el('div', 'd', sentence(detail)));
     if (s.note) left.append(el('div', 'n', sentence(s.note)));
     var chip;
-    if (st === 'fired') {
-      var sz = Object.prototype.hasOwnProperty.call(SIZE_WORD, s.size) ? s.size : '';
-      chip = el('span', 'chip' + (sz ? ' ' + sz : ''), (SIZE_WORD[sz] || 'Fired') + (num(s.points) ? ' +' + s.points : ''));
-    } else if (st === 'noted') chip = el('span', 'chip noted', 'Noted');
+    if (st === 'fired') chip = el('span', 'chip', 'Fired');
+    else if (st === 'noted') chip = el('span', 'chip noted', 'Noted');
     else if (st === 'clear') chip = el('span', 'chip plain', 'Clear');
     else chip = el('span', 'chip plain', 'Not checked');
     var tier = el('span', 'tier', TIER_WORD[s.source] || str(s.source));
@@ -652,11 +614,11 @@
     return card;
   }
 
-  function renderVerdict(body) {
+  function renderSigns(body) {
     var signs = arr(R.signs).filter(isObj);
     var groups = [
       { k: 'fired', label: 'Fired' },
-      { k: 'noted', label: 'Noted, adds nothing to the score' },
+      { k: 'noted', label: 'Noted: shown for context' },
       { k: 'clear', label: 'Clear: checked, nothing found' },
       { k: 'not_checked', label: 'Not checked: the evidence was missing' }
     ];
@@ -1416,7 +1378,7 @@
 
   /* ---------- sections: add one entry to add a section ---------- */
   var SECTIONS = [
-    { id: 'verdict', title: 'Verdict', render: renderVerdict },
+    { id: 'signs', title: 'Signs', render: renderSigns },
     { id: 'session', title: 'Session', render: renderSession },
     { id: 'virustotal', title: 'VirusTotal', render: renderVirusTotal },
     { id: 'memory', title: 'Memory', render: renderMemory },
@@ -1508,7 +1470,7 @@
     spy();
   }
 
-  /* ---------- the sphere: a WebGL point sphere tinted by the band ---------- */
+  /* ---------- the sphere: a WebGL point sphere in the accent colour ---------- */
   function sphere() {
     var cv = document.getElementById('gl');
     if (REDUCED) { cv.remove(); return; }
@@ -1539,7 +1501,7 @@
     var ut = gl.getUniformLocation(pr, 't'), ua = gl.getUniformLocation(pr, 'a'), uc = gl.getUniformLocation(pr, 'col');
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    var col = BAND.rgb;
+    var col = [0.38, 0.62, 1.0];
     function size() {
       var dpr = Math.min(2, window.devicePixelRatio || 1);
       cv.width = Math.max(1, Math.round(cv.clientWidth * dpr)); cv.height = Math.max(1, Math.round(cv.clientHeight * dpr));

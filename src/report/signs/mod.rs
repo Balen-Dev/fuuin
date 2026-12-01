@@ -13,64 +13,18 @@ mod guest;
 pub use disk::{HOUSEKEEPING, is_housekeeping};
 use disk::{hidden_files, log_deleted, new_executables, persistence, system_binaries};
 
-/// How much a fired sign weighs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Size {
-    Strong,
-    Medium,
-    Weak,
-}
-
-impl Size {
-    /// The points a fired sign of this size adds to the score.
-    pub fn points(self) -> u32 {
-        match self {
-            Size::Strong => 40,
-            Size::Medium => 20,
-            Size::Weak => 10,
-        }
-    }
-}
-
 /// What a rule found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// The rule matched; the sign adds its points.
+    /// The rule matched.
     Fired,
     /// The check ran and found nothing.
     Clear,
-    /// Shown with its detail; adds nothing.
+    /// Shown with its detail; not counted as fired.
     Noted,
     /// The evidence was absent or unreadable; the reason is in the note.
     NotChecked,
-}
-
-/// The verdict's band, from the score and any fired sign's floor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Band {
-    None,
-    Low,
-    Medium,
-    High,
-    Critical,
-    Inconclusive,
-}
-
-impl Band {
-    /// The band as the page words it.
-    pub fn word(self) -> &'static str {
-        match self {
-            Band::None => "None",
-            Band::Low => "Low",
-            Band::Medium => "Medium",
-            Band::High => "High",
-            Band::Critical => "Critical",
-            Band::Inconclusive => "Inconclusive",
-        }
-    }
 }
 
 /// A MITRE ATT&CK technique.
@@ -87,11 +41,6 @@ pub struct Sign {
     pub title: &'static str,
     pub section: &'static str,
     pub status: Status,
-    pub size: Option<Size>,
-    /// `size.points()` when fired, else 0.
-    pub points: u32,
-    /// The minimum band this sign fixes when it fires.
-    pub floor: Option<Band>,
     pub detail: String,
     /// The file(s) the rule read.
     pub evidence: Vec<&'static str>,
@@ -125,9 +74,6 @@ impl Sign {
             title,
             section,
             status,
-            size: None,
-            points: 0,
-            floor: None,
             detail: String::new(),
             evidence: Vec::new(),
             source: HOST,
@@ -141,16 +87,6 @@ impl Sign {
         let mut s = Sign::new(id, title, section, status);
         s.source = GUEST;
         s
-    }
-
-    fn size(mut self, size: Size) -> Sign {
-        self.size = Some(size);
-        self.points = if self.status == Status::Fired {
-            size.points()
-        } else {
-            0
-        };
-        self
     }
 
     fn evidence(mut self, files: &[&'static str]) -> Sign {
@@ -363,15 +299,12 @@ fn findings(checkpoint: &Value) -> &[Value] {
 
 fn kernel_modified(f: &Folder) -> Sign {
     let sign = |status| {
-        let mut s = memory_sign(
+        memory_sign(
             "kernel_modified",
             "Kernel code was changed",
             status,
             &["memory.json"],
         )
-        .size(Size::Strong);
-        s.floor = (status == Status::Fired).then_some(Band::Critical);
-        s
     };
     let cp = match compared_checkpoint(f) {
         Err(why) => return sign(Status::NotChecked).note(Some(why)),
@@ -428,11 +361,7 @@ fn kernel_self_patch(f: &Folder) -> Sign {
 fn final_check_missed(f: &Folder) -> Sign {
     let (id, title) = ("final_check_missed", "Final memory check was missed");
     let evidence = &["memory.json", "meta.json"];
-    let sign = |status| {
-        memory_sign(id, title, status, evidence)
-            .attack(vec![SHUTDOWN])
-            .size(Size::Medium)
-    };
+    let sign = |status| memory_sign(id, title, status, evidence).attack(vec![SHUTDOWN]);
     // Gated on the record alone: a missed final check is evidence however
     // many checkpoints completed.
     let mem = match memory(f) {
@@ -464,14 +393,10 @@ fn unexpected_end(f: &Folder) -> Sign {
         .evidence(&["meta.json"])
     };
     let Some(end) = &f.meta.end else {
-        return sign(Status::NotChecked)
-            .size(Size::Medium)
-            .note(Some("meta.json records no end".to_string()));
+        return sign(Status::NotChecked).note(Some("meta.json records no end".to_string()));
     };
     if !end.unexpected {
-        return sign(Status::Clear)
-            .size(Size::Medium)
-            .detail(format!("ended: {}", end.reason));
+        return sign(Status::Clear).detail(format!("ended: {}", end.reason));
     }
     let attack = if end.reason == "guest_exited" {
         vec![SHUTDOWN]
@@ -483,10 +408,7 @@ fn unexpected_end(f: &Folder) -> Sign {
     } else {
         format!("{}: {}", end.reason, end.detail)
     };
-    sign(Status::Fired)
-        .size(Size::Medium)
-        .attack(attack)
-        .detail(detail)
+    sign(Status::Fired).attack(attack).detail(detail)
 }
 
 // ---- network ----
@@ -528,13 +450,9 @@ fn outbound_attempts(f: &Folder) -> Sign {
     };
     let Some(conns) = &f.connections else {
         if let Some(size) = too_large(f, "connections.json") {
-            return sign(Status::Fired)
-                .size(Size::Medium)
-                .detail(too_large_detail("connections.json", &size));
+            return sign(Status::Fired).detail(too_large_detail("connections.json", &size));
         }
-        return sign(Status::NotChecked)
-            .size(Size::Medium)
-            .note(Some(not_read(f, "connections.json")));
+        return sign(Status::NotChecked).note(Some(not_read(f, "connections.json")));
     };
     let mut outside = Distinct::default();
     let mut unparsed = Distinct::default();
@@ -550,7 +468,6 @@ fn outbound_attempts(f: &Folder) -> Sign {
         .then(|| format!("{} destination(s) not parsed", unparsed.items.len()));
     if outside.items.is_empty() {
         return sign(Status::Clear)
-            .size(Size::Medium)
             .detail("no destination outside the sandbox")
             .note(note);
     }
@@ -560,7 +477,6 @@ fn outbound_attempts(f: &Folder) -> Sign {
         "on"
     };
     sign(Status::Fired)
-        .size(Size::Medium)
         .detail(format!(
             "{} destination(s) with network {net}",
             outside.items.len()
@@ -579,13 +495,9 @@ fn dns_queries(f: &Folder) -> Sign {
     };
     let Some(dns) = &f.dns else {
         if let Some(size) = too_large(f, "dns.json") {
-            return sign(Status::Fired)
-                .size(Size::Weak)
-                .detail(too_large_detail("dns.json", &size));
+            return sign(Status::Fired).detail(too_large_detail("dns.json", &size));
         }
-        return sign(Status::NotChecked)
-            .size(Size::Weak)
-            .note(Some(not_read(f, "dns.json")));
+        return sign(Status::NotChecked).note(Some(not_read(f, "dns.json")));
     };
     let queries = dns["queries"].as_array().map_or(&[][..], |v| v);
     let mut names = Distinct::default();
@@ -594,9 +506,9 @@ fn dns_queries(f: &Folder) -> Sign {
     }
     let names = names.items;
     if names.is_empty() {
-        return sign(Status::Clear).size(Size::Weak).detail("no query");
+        return sign(Status::Clear).detail("no query");
     }
-    sign(Status::Fired).size(Size::Weak).detail(format!(
+    sign(Status::Fired).detail(format!(
         "{}: {}",
         if queries.len() == 1 {
             "1 query".to_string()
@@ -643,13 +555,10 @@ fn vt_detections(f: &Folder) -> Sign {
         count("suspicious"),
         count("total_engines"),
     );
-    let size = match (malicious, suspicious) {
-        (5.., _) => Size::Strong,
-        (1.., _) => Size::Medium,
-        (0, 1..) => Size::Weak,
-        (0, 0) => return sign(Status::Clear).detail(format!("0 of {total} engines")),
-    };
-    sign(Status::Fired).size(size).detail(format!(
+    if malicious == 0 && suspicious == 0 {
+        return sign(Status::Clear).detail(format!("0 of {total} engines"));
+    }
+    sign(Status::Fired).detail(format!(
         "{malicious} of {total} engines say malicious, {suspicious} suspicious"
     ))
 }
@@ -724,12 +633,6 @@ mod tests {
                 Status::Fired
             };
             assert_eq!(sign.status, want, "{sign:?}");
-            assert_eq!(
-                sign.points,
-                sign.size
-                    .filter(|_| want == Status::Fired)
-                    .map_or(0, Size::points)
-            );
             let source = if sign.id == "vt_detections" {
                 "virustotal"
             } else {
@@ -738,8 +641,7 @@ mod tests {
             assert_eq!(sign.source, source);
         }
         let km = by_id(&s, "kernel_modified");
-        assert_eq!((km.status, km.floor), (Status::Fired, Some(Band::Critical)));
-        assert_eq!(km.points, 40);
+        assert_eq!(km.status, Status::Fired);
         assert_eq!(
             km.detail,
             "some_function+0x40 (8 bytes), 2 findings at detach"
@@ -752,7 +654,6 @@ mod tests {
                 name: "Rootkit"
             }]
         );
-        assert_eq!(by_id(&s, "vt_detections").size, Some(Size::Strong));
         let out = by_id(&s, "outbound_attempts");
         assert!(out.detail.starts_with("1 destination"), "{out:?}");
         assert!(out.detail.ends_with("with network off"), "{out:?}");
@@ -786,10 +687,9 @@ mod tests {
                 matches!(sign.status, Status::Clear | Status::NotChecked),
                 "{sign:?}"
             );
-            assert_eq!(sign.points, 0);
         }
         let km = by_id(&s, "kernel_modified");
-        assert_eq!((km.status, km.floor), (Status::NotChecked, None));
+        assert_eq!(km.status, Status::NotChecked);
         assert_eq!(km.note.as_deref(), Some("memory check was off"));
         let vt = by_id(&s, "vt_detections");
         assert_eq!(vt.status, Status::NotChecked);
@@ -889,12 +789,8 @@ mod tests {
         });
         let s = signs_of(&dir);
         assert_eq!(by_id(&s, "kernel_self_patch").status, Status::Noted);
-        assert_eq!(by_id(&s, "kernel_self_patch").points, 0);
         let km = by_id(&s, "kernel_modified");
-        assert_eq!(
-            (km.status, &km.note, km.floor),
-            (Status::Clear, &None, None)
-        );
+        assert_eq!((km.status, &km.note), (Status::Clear, &None));
         edit(&dir, "meta.json", |v| v["end"]["unexpected"] = json!(false));
         let s = signs_of(&dir);
         assert_eq!(by_id(&s, "final_check_missed").status, Status::Clear);
@@ -952,10 +848,7 @@ mod tests {
         }
         let s = signs_of(&dir);
         let out = by_id(&s, "outbound_attempts");
-        assert_eq!(
-            (out.status, out.points, out.source),
-            (Status::Fired, 20, "host-observed")
-        );
+        assert_eq!((out.status, out.source), (Status::Fired, "host-observed"));
         assert_eq!(
             out.detail,
             format!(
@@ -963,7 +856,7 @@ mod tests {
             )
         );
         let dns = by_id(&s, "dns_queries");
-        assert_eq!((dns.status, dns.points), (Status::Fired, 10));
+        assert_eq!(dns.status, Status::Fired);
         assert_eq!(
             dns.detail,
             format!(
@@ -1005,17 +898,11 @@ mod tests {
             }
         };
         let s = vt(&set(5, 0));
-        assert_eq!(
-            (s.status, s.size, s.points),
-            (Status::Fired, Some(Size::Strong), 40)
-        );
+        assert_eq!(s.status, Status::Fired);
         let s = vt(&set(1, 0));
-        assert_eq!((s.status, s.size), (Status::Fired, Some(Size::Medium)));
+        assert_eq!(s.status, Status::Fired);
         let s = vt(&set(0, 2));
-        assert_eq!(
-            (s.status, s.size, s.points),
-            (Status::Fired, Some(Size::Weak), 10)
-        );
+        assert_eq!(s.status, Status::Fired);
         let s = vt(&set(0, 0));
         assert_eq!(
             (s.status, s.detail.as_str()),
