@@ -369,7 +369,7 @@ This installs the packages above if any of their tools are missing, pinned Firec
 
 **Forwarding and firewall.** A `--net` session needs IPv4 forwarding. If it is off, Fuuin asks first (`Allow IPv4 forwarding on this host for this session? It is turned off again when the session ends.`; the default is No, which stops the run); it is not asked with `--no-net`, or when forwarding is already on. Without a terminal to ask on, the run goes ahead and prints a note. If UFW is active with `DEFAULT_FORWARD_POLICY="DROP"`, the guest could not reach the internet, so a `--net` run stops before booting and `fuuin --doctor` reports it; set `DEFAULT_FORWARD_POLICY="ACCEPT"` in `/etc/default/ufw` and run `sudo ufw reload`, or use `--no-net`. `fuuin --doctor` also lists any missing package with the exact install command for your distribution.
 
-**Architecture note.** Guest artifacts exist for aarch64 (release `guest-v2`) and x86_64 (release `guest-x86_64-v3`). The guest runs on the host's architecture: the first `--sandbox` run downloads the kernel, rootfs and persona pack for the host and checks their size and SHA-256 against the values built into `fuuin`. The syscall trace names the calls of that architecture (see [Guest-reported evidence](#guest-reported-evidence)), and `guest.json` and `meta.json` record it as `arch`.
+**Architecture note.** Guest artifacts exist for aarch64 (release `guest-v3`) and x86_64 (release `guest-x86_64-v3`). The guest runs on the host's architecture: the first `--sandbox` run downloads the kernel, rootfs and persona pack for the host and checks their size and SHA-256 against the values built into `fuuin`. The syscall trace names the calls of that architecture (see [Guest-reported evidence](#guest-reported-evidence)), and `guest.json` and `meta.json` record it as `arch`.
 
 **Downloads.** The prebuilt binary (`--release`) and the guest artifacts are fetched over public HTTPS with `curl`, so no GitHub login is needed, but the repository must be public. For an offline or private setup, set `FUUIN_ASSET_DIR` to a directory holding the kernel, rootfs and persona files (the kernel symbol map for the memory check is compiled into the binary and is never downloaded). On macOS the runner runs inside the Lima VM, so the path must name a directory inside the VM; the front forwards the variable set on the Mac, and accepts only an absolute path of letters, digits, `.`, `_`, `/` and `-`.
 
@@ -413,19 +413,19 @@ git push origin v0.1.0
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the full CI (fmt, clippy, test, builds), and publishes a GitHub Release with `fuuin-linux-x86_64`, `fuuin-linux-aarch64`, `fuuin-macos-aarch64` and their `SHA256SUMS`. `scripts/install-linux.sh --release` downloads from it.
 
-**Guest artifacts (`guest-vN` and `guest-x86_64-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. Each architecture has its own release series: the runner downloads from the release named by the host architecture's manifest in `src/sandbox/runner/assets.rs` (`guest-v2` for aarch64, `guest-x86_64-v3` for x86_64) and uses each file only if its size and SHA-256 match the values embedded there. The kernel symbol maps for the memory check are not release artifacts: `guest/make-kernel-symbols.sh` (aarch64, on the Mac) and `guest/make-kernel-symbols-x86.sh` (x86_64, on an x86_64 Linux host with KVM) write them to `guest/kernel-symbols-<arch>.txt`, which are committed and compiled into every build (`MAP_AARCH64` and `MAP_X86_64` in `src/sandbox/runner/evidence/memory/symbols.rs`, each checked against its pinned checksum by a unit test). A new kernel needs a new map. To publish the three downloaded artifacts of one architecture:
+**Guest artifacts (`guest-vN` and `guest-x86_64-vN`), by hand.** The kernel, rootfs and persona pack are built locally (they need Docker) and change rarely. Each architecture has its own release series: the runner downloads from the release named by the host architecture's manifest in `src/sandbox/runner/assets.rs` (`guest-v3` for aarch64, `guest-x86_64-v3` for x86_64) and uses each file only if its size and SHA-256 match the values embedded there. The kernel symbol maps for the memory check are not release artifacts: `guest/make-kernel-symbols.sh` (aarch64, on the Mac) and `guest/make-kernel-symbols-x86.sh` (x86_64, on an x86_64 Linux host with KVM) write them to `guest/kernel-symbols-<arch>.txt`, which are committed and compiled into every build (`MAP_AARCH64` and `MAP_X86_64` in `src/sandbox/runner/evidence/memory/symbols.rs`, each checked against its pinned checksum by a unit test). A new kernel needs a new map. To publish the three downloaded artifacts of one architecture:
 
 ```sh
 (cd guest/out && shasum -a 256 -c SHA256SUMS)   # must match the checksums in assets.rs
-gh release create guest-v2 guest/out/vmlinux-aarch64 guest/out/rootfs-aarch64.ext4 \
+gh release create guest-v3 guest/out/vmlinux-aarch64 guest/out/rootfs-aarch64.ext4 \
   guest/out/persona-aarch64.tar guest/out/SHA256SUMS \
-  --target <full 40-hex commit id> --title "Guest artifacts v2" \
+  --target <full 40-hex commit id> --title "Guest artifacts v3" \
   --notes "Guest kernel, rootfs (with the sysmond helper) and persona pack for aarch64." --latest=false
 ```
 
 For x86_64 the tag is `guest-x86_64-v3`, the files are `vmlinux-x86_64`, `rootfs-x86_64.ext4` and `persona-x86_64.tar`, and the `SHA256SUMS` in the release should list only that architecture's three files. The target is the full commit id the image was built from (GitHub rejects a short id), and that commit must already be pushed.
 
-A rebuilt guest changes its checksums, so it ships as a new tag (`guest-v3` or `guest-x86_64-v4` next) together with a Fuuin release whose `assets.rs` carries the new tag and checksums. Never replace files in an existing guest release: binaries already in use would reject them.
+A rebuilt guest changes its checksums, so it ships as a new tag (`guest-v4` or `guest-x86_64-v4` next) together with a Fuuin release whose `assets.rs` carries the new tag and checksums. Never replace files in an existing guest release: binaries already in use would reject them.
 
 ## License
 
