@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "fuuin"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "cliclack",
