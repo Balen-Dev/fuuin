@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// GitHub release tag that hosts the aarch64 kernel, rootfs and persona artifacts.
-pub const GUEST_RELEASE_TAG: &str = "guest-v2";
+pub const GUEST_RELEASE_TAG: &str = "guest-v3";
 
 /// GitHub release tag that hosts the x86_64 artifacts. Each architecture has
 /// its own release series, so one can move without touching the other.
@@ -50,7 +50,7 @@ static AARCH64: Manifest = Manifest {
     },
     rootfs: ArtifactSpec {
         name: "rootfs-aarch64.ext4",
-        sha256: "b9886de8c1fecdba0edc5e6ffca4c1238fb347eedfc84d6452a647a1a159da68",
+        sha256: "c9fb6bbb64b5d07713668ce2466f08af331fe6d802c3bd40edc4913f4e465dfc",
         size: 268435456,
     },
     persona: Some(ArtifactSpec {
@@ -1593,7 +1593,7 @@ mod tests {
     fn both_architectures_have_a_manifest_with_their_own_tag() {
         let a = manifest_for("aarch64").unwrap();
         let x = manifest_for("x86_64").unwrap();
-        assert_eq!(a.tag, "guest-v2");
+        assert_eq!(a.tag, "guest-v3");
         assert_eq!(x.tag, "guest-x86_64-v3");
         assert_eq!(x.kernel.name, "vmlinux-x86_64");
         assert_eq!(x.rootfs.name, "rootfs-x86_64.ext4");
@@ -1664,8 +1664,8 @@ mod tests {
     #[test]
     fn guest_url_points_at_the_pinned_release() {
         assert_eq!(
-            guest_artifact_url("guest-v2", "vmlinux-aarch64"),
-            "https://github.com/Balen-Dev/fuuin/releases/download/guest-v2/vmlinux-aarch64"
+            guest_artifact_url("guest-v3", "vmlinux-aarch64"),
+            "https://github.com/Balen-Dev/fuuin/releases/download/guest-v3/vmlinux-aarch64"
         );
         assert_eq!(
             guest_artifact_url("guest-x86_64-v3", "vmlinux-x86_64"),
@@ -1673,7 +1673,7 @@ mod tests {
         );
         let m = manifest_for("aarch64").unwrap();
         for spec in [&m.kernel, &m.rootfs, m.persona.as_ref().unwrap()] {
-            assert!(guest_artifact_url(m.tag, spec.name).contains("/guest-v2/"));
+            assert!(guest_artifact_url(m.tag, spec.name).contains("/guest-v3/"));
         }
     }
 
