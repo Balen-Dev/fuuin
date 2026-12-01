@@ -200,9 +200,15 @@ const CSI_MAX: usize = 32;
 const SEQ_MAX: usize = 4096;
 
 /// Written to the host terminal whenever the bridge ends: default
-/// attributes, visible cursor, main screen. Undoes whatever allowlisted
-/// state (SGR, `?25l`, `?1049h`) the guest left behind.
-pub const TERMINAL_RESET: &[u8] = b"\x1b[0m\x1b[?25h\x1b[?1049l";
+/// attributes and a visible cursor. Undoes the allowlisted SGR and `?25l`
+/// state the guest left behind.
+pub const TERMINAL_RESET: &[u8] = b"\x1b[0m\x1b[?25h";
+
+/// Written after [`TERMINAL_RESET`] only when the guest left the host on
+/// the alternate screen. It is not sent otherwise: a terminal on its main
+/// screen still restores the saved cursor on `?1049l` (home when none was
+/// saved), and the runner's closing lines would be drawn over the console.
+pub const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -238,9 +244,17 @@ pub struct EscapeFilter {
     utf8_need: usize,
     /// Bytes consumed by the current escape sequence or control string.
     seq_len: usize,
+    /// Whether the last `?1049` sequence passed on was `h`: the host
+    /// terminal is on the alternate screen.
+    alt_screen: bool,
 }
 
 impl EscapeFilter {
+    /// Whether the guest has put the host terminal on the alternate screen.
+    pub fn alt_screen(&self) -> bool {
+        self.alt_screen
+    }
+
     pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
         for &b in input {
             self.byte(b, out);
@@ -350,6 +364,9 @@ impl EscapeFilter {
                 0x40..=0x7e => {
                     self.state = State::Ground;
                     if csi_allowed(&self.csi, b) {
+                        if self.csi == b"?1049" {
+                            self.alt_screen = b == b'h';
+                        }
                         out.extend_from_slice(b"\x1b[");
                         out.extend_from_slice(&self.csi);
                         out.push(b);
@@ -746,7 +763,16 @@ fn shuttle_and_reset(
     hooks: Option<&mut dyn ConsoleHooks>,
     guest_gone: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<ExitReason> {
-    let reason = shuttle(fds, stop, boot.as_mut(), sink, hooks, guest_gone);
+    let mut filter = EscapeFilter::default();
+    let reason = shuttle_with(
+        fds,
+        stop,
+        boot.as_mut(),
+        sink,
+        hooks,
+        guest_gone,
+        &mut filter,
+    );
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut tail = match &boot {
         // Detached or interrupted mid-boot: drop the spinner line.
@@ -754,6 +780,9 @@ fn shuttle_and_reset(
         _ => Vec::new(),
     };
     tail.extend_from_slice(TERMINAL_RESET);
+    if filter.alt_screen() {
+        tail.extend_from_slice(LEAVE_ALT_SCREEN);
+    }
     let reset = write_all_host(fds.host_out, &tail, || Instant::now() > deadline);
     let reason = reason?;
     reset?;
@@ -912,16 +941,31 @@ impl LoginWatch {
     }
 }
 
+#[cfg(test)]
 fn shuttle(
+    fds: Fds,
+    stop: &AtomicBool,
+    boot: Option<&mut BootScreen>,
+    sink: Option<&mut dyn ConsoleSink>,
+    hooks: Option<&mut dyn ConsoleHooks>,
+    guest_gone: impl FnMut() -> io::Result<bool>,
+) -> io::Result<ExitReason> {
+    let mut filter = EscapeFilter::default();
+    shuttle_with(fds, stop, boot, sink, hooks, guest_gone, &mut filter)
+}
+
+/// [`shuttle`] over the caller's `filter`, so the caller can ask it
+/// afterwards what state the guest left the host terminal in.
+fn shuttle_with(
     fds: Fds,
     stop: &AtomicBool,
     mut boot: Option<&mut BootScreen>,
     mut sink: Option<&mut dyn ConsoleSink>,
     hooks: Option<&mut dyn ConsoleHooks>,
     mut guest_gone: impl FnMut() -> io::Result<bool>,
+    filter: &mut EscapeFilter,
 ) -> io::Result<ExitReason> {
     let mut detach = DetachDetector::new(DETACH_WINDOW);
-    let mut filter = EscapeFilter::default();
     let mut to_guest: Vec<u8> = Vec::new();
     let mut shown: Vec<u8> = Vec::with_capacity(8192);
     let mut buf = [0u8; 4096];
@@ -942,7 +986,7 @@ fn shuttle(
             return Ok(ExitReason::Signal);
         }
         if guest_gone()? {
-            drain_guest(fds, stop, &mut filter, &mut buf, &mut shown, boot, sink)?;
+            drain_guest(fds, stop, filter, &mut buf, &mut shown, boot, sink)?;
             return Ok(ExitReason::GuestExited);
         }
         if let Some(b) = boot.as_deref_mut() {
@@ -1867,12 +1911,26 @@ mod tests {
         assert_eq!(r, ExitReason::GuestExited);
         let mut want = b"\x1b[8m\x1b[?25l\x1b[?1049hbye".to_vec();
         want.extend_from_slice(TERMINAL_RESET);
+        want.extend_from_slice(LEAVE_ALT_SCREEN);
         assert_eq!(read_avail(hout_r), want);
-        // Also on the signal path.
+        // Also on the signal path. The guest never entered the alternate
+        // screen here, so the host is not told to leave it: on a terminal
+        // that is on its main screen, `?1049l` still restores the saved
+        // cursor (home when none was saved), and the runner's closing lines
+        // would then be drawn over the console.
         let stop = AtomicBool::new(true);
         let r = shuttle_and_reset(fds, &stop, None, None, None, || Ok(false)).unwrap();
         assert_eq!(r, ExitReason::Signal);
         assert_eq!(read_avail(hout_r), TERMINAL_RESET);
+        assert!(find(TERMINAL_RESET, b"?1049").is_none());
+        // Entered and left again by the guest itself: nothing to undo.
+        write_fd(gout_w, b"\x1b[?1049hvi\x1b[?1049l").unwrap();
+        let stop = AtomicBool::new(false);
+        let r = shuttle_and_reset(fds, &stop, None, None, None, || Ok(true)).unwrap();
+        assert_eq!(r, ExitReason::GuestExited);
+        let mut want = b"\x1b[?1049hvi\x1b[?1049l".to_vec();
+        want.extend_from_slice(TERMINAL_RESET);
+        assert_eq!(read_avail(hout_r), want);
         for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r, gout_w] {
             // SAFETY: closing fds this test opened.
             unsafe { libc::close(fd) };
