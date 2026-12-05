@@ -31,93 +31,100 @@
   .mono { font-family:var(--mono); font-size:.92em; }
   .muted { color:var(--muted); }
 
-  /* sticky frosted nav */
-  .bar { position:sticky; top:0; z-index:10; backdrop-filter:saturate(160%) blur(18px); -webkit-backdrop-filter:saturate(160%) blur(18px);
-    background:rgba(10,11,15,.62); border-bottom:1px solid var(--edge); }
-  .bar .in { max-width:1040px; margin:0 auto; padding:0 22px; height:50px; display:flex; align-items:center; gap:24px; font-size:13px; }
+  /* top bar */
+  .bar { position:sticky; top:0; z-index:20; background:rgba(10,11,15,.86); backdrop-filter:saturate(160%) blur(14px); -webkit-backdrop-filter:saturate(160%) blur(14px); border-bottom:1px solid var(--edge); }
+  .bar .in { display:flex; align-items:center; gap:18px; padding:0 20px; height:52px; font-size:13px; min-width:0; }
   .brand { font-weight:700; letter-spacing:.02em; display:flex; align-items:center; gap:8px; flex:none; }
   .brand i { width:8px; height:8px; border-radius:50%; background:var(--accent); box-shadow:0 0 12px rgba(var(--accent-rgb),.8); }
-  .bar nav { display:flex; gap:4px; overflow-x:auto; scrollbar-width:none; margin-left:auto; min-width:0; }
-  .bar nav::-webkit-scrollbar { display:none; }
-  .bar nav button { background:none; border:0; color:var(--muted); padding:6px 9px; border-radius:8px; cursor:pointer; white-space:nowrap; transition:color .2s, background .2s; }
-  .bar nav button:hover { color:var(--ink); background:var(--glass); }
-  .bar nav button.on { color:var(--ink); font-weight:600; }
+  .bar .name { font-family:var(--mono); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:0 1 auto; }
+  .bar .facts { display:flex; gap:16px; color:var(--muted); font-size:12.5px; white-space:nowrap; overflow:hidden; min-width:0; margin-left:auto; }
+  .bar .facts .bad { color:var(--red); }
 
-  /* hero */
-  .hero { position:relative; text-align:center; padding:110px 22px 84px; overflow:hidden; min-height:520px; }
-  #gl { position:absolute; inset:0; width:100%; height:100%; display:block; pointer-events:none; }
-  .hero .c { position:relative; max-width:760px; margin:0 auto; }
-  .eyebrow { font-size:14px; color:var(--muted); display:flex; flex-wrap:wrap; justify-content:center; gap:6px 14px; animation:up 1.1s var(--ease) both; }
-  .eyebrow span { overflow-wrap:anywhere; min-width:0; }
-  .eyebrow .bad { color:var(--red); }
-  .hero h1 { font-size:clamp(46px, 13vw, 104px); line-height:1.02; font-weight:700; letter-spacing:-.045em; margin:16px 0 14px; padding:0 .04em;
-    background:linear-gradient(90deg, var(--accent), var(--accent2)); -webkit-background-clip:text; background-clip:text; color:transparent;
-    animation:up 1.2s var(--ease) .15s both; }
-  .hero .sum { font-size:clamp(18px, 3.4vw, 24px); color:var(--muted); margin:0 auto; max-width:620px; animation:up 1.2s var(--ease) .3s both; }
-  .pill { display:inline-flex; align-items:center; gap:10px; margin-top:30px; background:var(--glass); border:1px solid var(--edge);
-    backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); border-radius:999px; padding:10px 20px; font-size:15px; color:var(--muted);
-    animation:up 1.2s var(--ease) .45s both; max-width:100%; }
-  .pill b { color:var(--ink); font-size:22px; font-variant-numeric:tabular-nums; min-width:2.2ch; text-align:right; }
-  .pill.inc { border-radius:18px; text-align:left; color:var(--ink); }
-  .ran { margin-top:16px; font-size:13px; color:var(--faint); animation:up 1.2s var(--ease) .6s both; }
-  @keyframes up { from { opacity:0; transform:translateY(26px); filter:blur(6px); } to { opacity:1; transform:none; filter:none; } }
-
-  /* sections */
-  .wrap { max-width:1040px; margin:0 auto; padding:0 22px 40px; }
-  .sec { padding:26px 0; border-top:1px solid var(--edge); scroll-margin-top:62px; }
-  .sec:first-child { border-top:0; }
-  .reveal { opacity:0; transform:translateY(28px); transition:opacity 1s var(--ease), transform 1s var(--ease); }
-  .reveal.in { opacity:1; transform:none; }
-  .fold { display:flex; align-items:baseline; gap:14px; width:100%; background:none; border:0; padding:6px 0; cursor:pointer; text-align:left; }
-  .fold h2 { font-size:28px; letter-spacing:-.02em; margin:0; font-weight:700; }
-  .fold .count { font-size:14px; color:var(--muted); font-variant-numeric:tabular-nums; }
-  .fold .chev { margin-left:auto; width:28px; height:28px; border-radius:50%; border:1px solid var(--edge); display:grid; place-items:center; color:var(--muted); flex:none; align-self:center; transition:transform .35s var(--ease), border-color .2s; }
-  .fold .chev::before { content:""; width:7px; height:7px; border-right:1.5px solid currentColor; border-bottom:1.5px solid currentColor; transform:translateY(-2px) rotate(45deg); }
-  .fold:hover .chev { border-color:var(--edge2); color:var(--ink); }
-  .sec.folded .chev { transform:rotate(-90deg); }
-  .body { padding-top:18px; }
+  /* the sidebar and the page beside it */
+  .shell { display:grid; grid-template-columns:224px minmax(0,1fr); min-height:calc(100vh - 52px); }
+  .side { position:sticky; top:52px; align-self:start; height:calc(100vh - 52px); overflow-y:auto; border-right:1px solid var(--edge); background:var(--bg2); padding:12px 10px 20px; }
+  .side button { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; background:none; border:0; text-align:left; padding:7px 10px; border-radius:8px; color:var(--muted); cursor:pointer; font-size:13.5px; }
+  .side button:hover { color:var(--ink); background:var(--glass); }
+  .side button.on { color:var(--ink); background:var(--glass2); font-weight:600; }
+  .side .n { font-size:11px; font-variant-numeric:tabular-nums; padding:1px 8px; border-radius:999px; background:rgba(var(--accent-rgb),.16); color:var(--accent); font-weight:600; }
+  .side .n.z { background:none; color:var(--faint); font-weight:400; }
+  .side .gl { font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--faint); padding:16px 10px 6px; }
+  .page { padding:26px 32px 40px; min-width:0; max-width:1180px; }
+  .page[hidden] { display:none; }
+  .page > h2 { font-size:26px; letter-spacing:-.02em; margin:0 0 2px; font-weight:700; }
+  .page > .count { color:var(--muted); font-size:13px; margin:0 0 22px; }
+  .page > .own { margin:0 0 26px; }
   .lead { color:var(--muted); margin:0 0 18px; max-width:72ch; }
   h3.sub { font-size:15px; font-weight:600; margin:28px 0 10px; color:var(--ink); }
   h3.sub span { color:var(--muted); font-weight:400; margin-left:8px; }
+  .own h3.sub { margin-top:0; }
 
   /* sign cards */
   .grp { font-size:13px; color:var(--muted); margin:22px 0 10px; }
   .grp:first-child { margin-top:0; }
-  .signs { display:grid; gap:10px; perspective:1200px; }
-  .sign { display:grid; grid-template-columns:minmax(0,1fr) auto 118px 96px; gap:4px 20px; align-items:center; padding:16px 20px; border-radius:16px;
-    background:var(--glass); border:1px solid var(--edge); transform-style:preserve-3d; opacity:0; transform:translateY(16px);
-    transition:transform .6s var(--ease), opacity .7s var(--ease), background .4s, border-color .4s, box-shadow .6s; }
-  .in .sign { opacity:1; transform:none; }
-  /* arrival stagger; the class is removed after the reveal so hover is not delayed */
-  .in.stagger .sign:nth-child(1) { transition-delay:.05s; } .in.stagger .sign:nth-child(2) { transition-delay:.115s; }
-  .in.stagger .sign:nth-child(3) { transition-delay:.18s; } .in.stagger .sign:nth-child(4) { transition-delay:.245s; }
-  .in.stagger .sign:nth-child(5) { transition-delay:.31s; } .in.stagger .sign:nth-child(6) { transition-delay:.375s; }
-  .in.stagger .sign:nth-child(7) { transition-delay:.44s; } .in.stagger .sign:nth-child(n+8) { transition-delay:.505s; }
-  .sign:hover { transform:translateZ(24px) translateY(-2px); background:var(--glass2); border-color:var(--edge2); box-shadow:var(--shadow); }
-  .sign .t { font-weight:600; font-size:16px; }
+  .signs { display:grid; gap:8px; }
+  .sign { display:grid; grid-template-columns:minmax(0,1fr) auto 118px 96px; gap:4px 20px; align-items:center; padding:13px 18px; border-radius:12px;
+    background:var(--glass); border:1px solid var(--edge); transition:background .2s, border-color .2s; }
+  .sign:hover { background:var(--glass2); border-color:var(--edge2); }
+  .sign .t { font-weight:600; font-size:15px; }
   .sign .d { color:var(--muted); font-size:13px; margin-top:3px; overflow-wrap:anywhere; }
   .sign .n { color:var(--faint); font-size:13px; margin-top:2px; overflow-wrap:anywhere; }
   .sign .tier { font-size:12px; color:var(--muted); white-space:nowrap; }
   .sign .att { font:12px var(--mono); color:var(--muted); text-align:right; }
   .sign .att span { display:block; }
   .sign.fired { border-left:2px solid rgba(var(--accent-rgb),.7); }
-  .sign.grey { opacity:.55; }
-  .in .sign.grey { opacity:.55; }
+  .sign.grey { opacity:.6; }
   .chip { font-size:12px; font-weight:600; padding:4px 11px; border-radius:999px; background:rgba(var(--accent-rgb),.14); color:var(--accent); white-space:nowrap; justify-self:start; }
   .chip.plain { background:rgba(255,255,255,.06); color:var(--muted); }
-  .chip.noted { background:rgba(91,156,255,.12); color:var(--blue); }
+  .chip.noted { background:rgba(143,188,255,.12); color:var(--accent2); }
 
-  /* tilt panel */
-  .panel { position:relative; margin-top:34px; border-radius:24px; background:linear-gradient(160deg, rgba(255,255,255,.06), rgba(255,255,255,.02));
-    border:1px solid var(--edge); padding:28px; transform-style:preserve-3d; transition:transform .2s ease-out; box-shadow:var(--shadow); }
-  .panelwrap { perspective:1400px; }
-  .tiles { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:18px; transform-style:preserve-3d; position:relative; }
-  .tile h4 { margin:0; font-size:14px; color:var(--muted); font-weight:600; }
-  .tile .big { font-size:46px; font-weight:700; letter-spacing:-.03em; margin:6px 0 2px; transform:translateZ(40px); font-variant-numeric:tabular-nums; }
-  .tile .big.off { color:var(--faint); }
-  .tile p { margin:0; color:var(--muted); font-size:13px; }
-  .glow { position:absolute; inset:-1px; border-radius:24px; pointer-events:none;
-    background:radial-gradient(400px 200px at var(--mx,50%) var(--my,50%), rgba(var(--accent-rgb),.12), transparent 60%); }
+  /* overview */
+  .ov { display:grid; gap:14px; }
+  .ov .row1 { display:grid; grid-template-columns:minmax(250px,300px) minmax(0,1fr); gap:14px; }
+  .box { background:var(--bg2); border:1px solid var(--edge); border-radius:14px; padding:16px 18px; min-width:0; }
+  .box h4 { margin:0 0 12px; font-size:11.5px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.07em; }
+  .ringbox { display:flex; gap:18px; align-items:center; }
+  .ringbox svg { flex:none; }
+  .ringbox .big { font-size:28px; font-weight:700; letter-spacing:-.02em; line-height:1.1; }
+  .ringbox .of { color:var(--muted); font-size:13px; margin:2px 0 10px; }
+  .keys { display:grid; gap:3px; font-size:12.5px; color:var(--muted); }
+  .keys i { display:inline-block; width:9px; height:9px; border-radius:3px; margin-right:7px; vertical-align:-1px; }
+  .keys b { color:var(--ink); font-weight:600; font-variant-numeric:tabular-nums; margin-right:4px; }
+  .cards { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; }
+  .card { display:block; width:100%; text-align:left; cursor:pointer; color:inherit; transition:border-color .2s, background .2s; }
+  .card:hover { border-color:var(--edge2); background:var(--bg3); }
+  .card .big { font-size:30px; font-weight:700; letter-spacing:-.03em; line-height:1.1; font-variant-numeric:tabular-nums; }
+  .card .big.off { color:var(--faint); }
+  .card .big.hot { color:var(--accent); }
+  .card p { margin:4px 0 0; color:var(--muted); font-size:12.5px; }
+  .card .go { margin-top:10px; font-size:12px; color:var(--faint); }
+  .card:hover .go { color:var(--accent2); }
+  .frow { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:4px 14px; align-items:center; width:100%; text-align:left; color:inherit;
+    background:rgba(var(--accent-rgb),.06); border:0; border-left:2px solid var(--accent); border-radius:8px; padding:10px 14px; margin-bottom:6px; cursor:pointer; transition:background .2s; }
+  .frow:hover { background:rgba(var(--accent-rgb),.13); }
+  .frow .t { font-weight:600; }
+  .frow .d { color:var(--muted); font-size:12.5px; overflow-wrap:anywhere; }
+  .frow .ids { font:11.5px var(--mono); color:var(--accent); text-align:right; }
+  .frow .ids span { display:block; }
+  .rest { display:block; width:100%; text-align:left; background:none; border:1px dashed var(--edge2); border-radius:8px; padding:9px 14px; color:var(--muted); cursor:pointer; margin-top:4px; font-size:13px; }
+  .rest:hover { color:var(--ink); }
+  .rest::before { content:"▸ "; }
+  .rest[aria-expanded="true"]::before { content:"▾ "; }
+  .restbody { margin-top:10px; }
+  .quiet { color:var(--faint); font-size:12.5px; margin:2px 2px 0; }
+  .ranl { color:var(--muted); font-size:13px; margin:-12px 0 18px; }
+
+  /* the activity timeline */
+  .tl { position:relative; }
+  .tl .seg { position:absolute; top:10px; right:12px; }
+  .tl .seg button { font-size:12px; padding:3px 10px; }
+  .tl .scroll { overflow-x:auto; -webkit-overflow-scrolling:touch; }
+  .tl svg { width:100%; min-width:560px; height:auto; display:block; }
+  .tl .lab { fill:var(--muted); font-size:11.5px; }
+  .tl .why { fill:var(--faint); font-size:11px; }
+  .tl .ax { fill:var(--faint); font-size:10.5px; }
+  .tl .col:hover { opacity:.75; }
+  .tl .keys { grid-auto-flow:column; justify-content:start; gap:16px; margin-top:8px; }
 
   /* key/value grids */
   .kv { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px,1fr)); background:var(--bg2); border:1px solid var(--edge); border-radius:16px; overflow:hidden; }
@@ -194,9 +201,8 @@
   .grey { color:var(--grey); }
 
   /* memory map */
-  .mapwrap { perspective:1000px; margin-top:6px; }
+  .mapwrap { margin-top:6px; }
   .map { border-radius:20px; overflow:hidden; border:1px solid var(--edge); background:var(--bg2); transition:transform .8s var(--ease), box-shadow .8s; }
-  .mapwrap:hover .map { transform:rotateX(10deg) rotateY(-6deg); box-shadow:var(--shadow); }
   .map canvas { width:100%; height:300px; display:block; }
   .legend { display:flex; flex-wrap:wrap; gap:8px 16px; font-size:13px; color:var(--muted); margin-top:12px; }
   .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:6px; vertical-align:-1px; }
@@ -239,25 +245,33 @@
   @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior:auto; }
     *, *::before, *::after { animation:none !important; transition:none !important; }
-    .reveal, .sign, .in .sign { opacity:1; transform:none; filter:none; }
-    .sign.grey, .in .sign.grey { opacity:.55; }
-    .sign:hover, .mapwrap:hover .map { transform:none; }
-    #gl, .mapwrap, .legend.maplegend { display:none; }
+    .mapwrap, .legend.maplegend { display:none; }
+  }
+  @media (max-width:1000px) {
+    .cards { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .ov .row1 { grid-template-columns:1fr; }
   }
   @media (max-width:760px) {
-    .hero { padding:72px 16px 56px; min-height:0; }
-    .wrap { padding:0 16px 30px; }
-    .bar .in { padding:0 16px; gap:12px; }
-    .fold h2 { font-size:22px; }
-    .sign { grid-template-columns:minmax(0,1fr) auto; padding:14px 16px; }
+    .bar .in { padding:0 14px; gap:12px; }
+    .bar .facts { display:none; }
+    .shell { display:block; }
+    .side { position:sticky; top:52px; z-index:15; height:auto; display:flex; gap:4px; overflow-x:auto; border-right:0; border-bottom:1px solid var(--edge);
+      padding:6px 10px; scrollbar-width:none; background:rgba(18,20,26,.94); }
+    .side::-webkit-scrollbar { display:none; }
+    .side button { width:auto; flex:none; white-space:nowrap; padding:6px 10px; }
+    .side .gl { display:none; }
+    .page { padding:18px 16px 30px; }
+    .page > h2 { font-size:22px; }
+    .sign { grid-template-columns:minmax(0,1fr) auto; padding:12px 14px; }
     .sign .tier { grid-column:1; }
     .sign .att { grid-column:2; grid-row:2; }
     .sign .chip { grid-column:2; grid-row:1; justify-self:end; }
-    .tiles { grid-template-columns:1fr; }
+    .frow { grid-template-columns:minmax(0,1fr) auto; }
+    .frow .tag { display:none; }
+    .tl .seg { position:static; margin-bottom:8px; }
     .tiles3 { grid-template-columns:repeat(3,minmax(0,1fr)); }
     .tiles3 b { font-size:22px; }
     .stat .big { font-size:42px; }
-    .panel { padding:20px; }
     .kv { grid-template-columns:1fr; }
     .map canvas { height:220px; }
     .cmds li { grid-template-columns:1fr; gap:2px; }
@@ -265,9 +279,8 @@
 </style>
 </head>
 <body>
-<header class="bar"><div class="in"><span class="brand"><i></i>fuuin</span><nav id="nav" aria-label="Sections"></nav></div></header>
-<div class="hero" id="hero"><canvas id="gl" aria-hidden="true"></canvas><div class="c" id="heroc"></div></div>
-<main class="wrap" id="app"></main>
+<header class="bar"><div class="in" id="top"><span class="brand"><i></i>fuuin</span></div></header>
+<div class="shell"><nav class="side" id="side" aria-label="Pages"></nav><main id="app"></main></div>
 <footer class="foot" id="foot"></footer>
 <script id="fuuin-data" type="application/json">/*__FUUIN_DATA__*/</script>
 <script>
@@ -405,7 +418,7 @@
     D = JSON.parse(document.getElementById('fuuin-data').textContent);
     if (!isObj(D) || !isObj(D.report)) throw new Error('no report');
   } catch (e) {
-    document.getElementById('hero').remove();
+    document.getElementById('side').remove();
     var f = el('div', 'fatal');
     f.append(el('h2', '', 'This page has no report in it'));
     f.append(el('p', '', 'The data block could not be read. Run fuuin --report on the session folder to write the page again.'));
@@ -554,29 +567,19 @@
     return { text: 'No guest.json', cls: '' };
   }
 
-  /* ---------- hero ---------- */
-  function renderHero() {
-    var c = document.getElementById('heroc');
-    var eb = el('div', 'eyebrow');
-    add(eb, el('span', 'mono', str(META.name || R.session)));
+  /* ---------- top bar ---------- */
+  function renderTop() {
+    var t = document.getElementById('top');
+    t.append(el('span', 'name', str(SAMPLE.name || META.name || R.session)));
+    var f = el('span', 'facts');
     var dur = fmtDuration(META.started, META.ended);
-    if (dur) eb.append(el('span', '', dur));
+    if (dur) f.append(el('span', '', dur));
+    if (SETTINGS.net === 'on' || SETTINGS.net === 'off') f.append(el('span', '', 'network ' + SETTINGS.net));
     var end = isObj(META.end) ? META.end : null;
-    if (end) eb.append(el('span', end.unexpected ? 'bad' : '', end.unexpected ? 'ended unexpectedly' : 'ended: ' + words(end.reason).toLowerCase()));
-    else eb.append(el('span', 'bad', 'no end recorded'));
-    c.append(eb);
-    c.append(el('h1', '', HEAD));
-    if (V.inconclusive) {
-      c.append(el('p', 'sum', capFirst(str(V.text).replace(/^Inconclusive: /, '')).replace(/\.?$/, '.')));
-      var p = el('div', 'pill inc', R.sample_ran
-        ? 'No sign fired, but some evidence was too large to read, so the checks that needed it did not run.'
-        : 'No sign fired. Neither the command transcript (/sample or the sample’s name) nor the guest helper’s process list showed the sample run.');
-      c.append(p);
-    } else {
-      var nr = num(V.not_run) || 0;
-      c.append(el('p', 'sum', (nr === 1 ? '1 check' : nr + ' checks') + ' did not run. A fired sign says what was seen, not that the sample is malicious.'));
-      c.append(el('div', 'ran', ranLine()));
-    }
+    if (end) f.append(el('span', end.unexpected ? 'bad' : '', end.unexpected ? 'ended unexpectedly' : 'ended: ' + words(end.reason).toLowerCase()));
+    else f.append(el('span', 'bad', 'no end recorded'));
+    if (R.fuuin_version) f.append(el('span', '', 'fuuin ' + str(R.fuuin_version)));
+    t.append(f);
   }
 
   /* which evidence showed the sample run, as Rust decided it */
@@ -590,7 +593,28 @@
     return 'Neither the transcript nor the guest helper’s process list shows the sample run.';
   }
 
-  /* ---------- 1. Signs: the signs and the glance panel ---------- */
+  /* ---------- signs by page ---------- */
+  var SIGNS = arr(R.signs).filter(isObj);
+  /* a sign's section names the page it belongs on; guest-helper signs sit on Session */
+  var SEC_PAGE = { memory: 'memory', session: 'session', guest: 'session', network: 'network', disk: 'disk', virustotal: 'virustotal',
+    processes: 'processes', file_events: 'file_events', syscalls: 'syscalls' };
+  function pageOf(s) {
+    var k = str(s.section);
+    return Object.prototype.hasOwnProperty.call(SEC_PAGE, k) ? SEC_PAGE[k] : 'signs';
+  }
+  function signsFor(id) { return SIGNS.filter(function (s) { return pageOf(s) === id; }); }
+  function firedOf(list) { return list.filter(function (s) { return s.status === 'fired'; }); }
+  function firedIn(id) { return id === 'signs' ? firedOf(SIGNS).length : firedOf(signsFor(id)).length; }
+  var STATUS_ORDER = { fired: 0, noted: 1, not_checked: 2, clear: 3 };
+  function statusRank(s) { var k = str(s.status); return Object.prototype.hasOwnProperty.call(STATUS_ORDER, k) ? STATUS_ORDER[k] : 4; }
+  /* compact sign cards, fired first */
+  function signList(list) {
+    var box = el('div', 'signs');
+    list.slice().sort(function (a, b) { return statusRank(a) - statusRank(b); }).forEach(function (s) { box.append(signCard(s)); });
+    return box;
+  }
+
+  /* ---------- 1. Signs ---------- */
   var TIER_WORD = { 'host-observed': 'host-observed', 'virustotal': 'VirusTotal', 'guest-reported': 'guest-reported' };
 
   function signCard(s) {
@@ -633,58 +657,311 @@
       body.append(box);
     });
     if (!signs.length) body.append(emptyState('No signs in this report', 'report.json lists no rules'));
-    body.append(glancePanel());
     return fired ? fired + ' fired' : 'none fired';
   }
 
-  function glancePanel() {
-    var mem = D.memory, fs = D.filesystem, con = D.connections, dns = D.dns;
-    function tile(title, big, text, off) {
-      var t = el('div', 'tile');
-      add(t, el('h4', '', title), el('div', off ? 'big off' : 'big', big), el('p', '', text));
-      return t;
-    }
-    var tiles = el('div', 'tiles');
+  /* ---------- 0. Overview ---------- */
+  var SVGNS = 'http' + ':' + '//www.w3.org/2000/svg';
+  /* an SVG element; attribute values are numbers or fixed strings, text goes in as textContent */
+  function svg(tag, attrs, text) {
+    var n = document.createElementNS(SVGNS, tag);
+    Object.keys(attrs || {}).forEach(function (k) { n.setAttribute(k, String(attrs[k])); });
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+
+  var COL = { fired: '#5b9cff', noted: '#8fbcff', not_checked: '#6b7080', clear: '#2a2e38' };
+
+  /* a ring of parts [{n, col}] with a centre label */
+  function ring(parts, centre, label) {
+    var s = svg('svg', { width: 112, height: 112, viewBox: '0 0 42 42', role: 'img', 'aria-label': label });
+    s.append(svg('circle', { cx: 21, cy: 21, r: 15.915, fill: 'none', stroke: '#1a1d25', 'stroke-width': 5 }));
+    var total = parts.reduce(function (a, p) { return a + p.n; }, 0), at = 25;
+    if (total) parts.forEach(function (p) {
+      if (!p.n) return;
+      var len = p.n / total * 100, gap = p.n < total ? Math.min(0.8, len / 3) : 0;
+      s.append(svg('circle', { cx: 21, cy: 21, r: 15.915, fill: 'none', stroke: p.col, 'stroke-width': 5,
+        'stroke-dasharray': (len - gap).toFixed(3) + ' ' + (100 - len + gap).toFixed(3), 'stroke-dashoffset': at.toFixed(3) }));
+      at -= len;
+    });
+    s.append(svg('text', { x: 21, y: 24.2, 'text-anchor': 'middle', fill: '#eef0f4', 'font-size': centre.length > 2 ? 6 : 10, 'font-weight': 700 }, centre));
+    return s;
+  }
+
+  function ringBox() {
+    var count = { fired: 0, noted: 0, clear: 0, not_checked: 0 };
+    SIGNS.forEach(function (s) { if (Object.prototype.hasOwnProperty.call(count, s.status)) count[s.status]++; });
+    var box = el('div', 'box'), row = el('div', 'ringbox'), right = el('div');
+    box.append(el('h4', '', 'Signs'));
+    var parts = ['fired', 'noted', 'not_checked', 'clear'].map(function (k) { return { n: count[k], col: COL[k] }; });
+    row.append(ring(parts, V.inconclusive ? '?' : String(FIRED), HEAD));
+    right.append(el('div', 'big', HEAD));
+    right.append(el('div', 'of', 'of ' + plural(SIGNS.length, 'sign')));
+    var keys = el('div', 'keys');
+    [['fired', 'fired'], ['noted', 'noted'], ['not_checked', 'not checked'], ['clear', 'clear']].forEach(function (k) {
+      var line = el('span');
+      var sw = el('i');
+      sw.style.background = COL[k[0]];
+      add(line, sw, el('b', '', fmtInt(count[k[0]])), k[1]);
+      keys.append(line);
+    });
+    right.append(keys);
+    add(row, right);
+    box.append(row);
+    return box;
+  }
+
+  /* the four cards: what each part of the evidence holds, each opens its page */
+  function overviewCards() {
+    var mem = D.memory, fs = D.filesystem, con = D.connections, dns = D.dns, out = [];
     var km = signOf('kernel_modified');
-    if (isObj(mem) && km && km.status === 'not_checked') {
-      tiles.append(tile('Memory', '—', sentence(km.note || 'no checkpoint compared memory'), true));
-    } else if (isObj(mem)) {
-      var cp = lastCheckpoint(mem), fn = cp ? arr(cp.findings).length : 0;
-      tiles.append(tile('Memory', String(fn), (fn === 1 ? 'kernel finding' : 'kernel findings') + ' at ' + (cp ? str(cp.trigger) : 'the last check') + ', ' + plural(arr(mem.checkpoints).length, 'checkpoint')));
-    } else tiles.append(tile('Memory', '—', capFirst(coverageNote('memory.json')), true));
+    if (isObj(mem) && km && km.status === 'not_checked') out.push({ id: 'memory', t: 'Memory', big: '—', p: sentence(km.note || 'no checkpoint compared memory'), off: true });
+    else if (isObj(mem)) {
+      var cp = lastCheckpoint(mem), fn = cp ? arr(cp.findings).filter(function (f) { return isObj(f) && f['class'] === 'modified'; }).length : 0;
+      out.push({ id: 'memory', t: 'Memory', big: fn ? fmtInt(fn) : 'Clean', hot: fn > 0,
+        p: fn ? (fn === 1 ? 'kernel code change' : 'kernel code changes') + ' at ' + (cp ? str(cp.trigger) : 'the last check')
+          : 'kernel code unchanged, ' + plural(arr(mem.checkpoints).length, 'checkpoint') });
+    } else out.push({ id: 'memory', t: 'Memory', big: '—', p: capFirst(coverageNote('memory.json')), off: true });
+
     if (isObj(con)) {
-      var cs = arr(con.connections).filter(isObj);
-      var out = cs.filter(function (c) { return c.inside === false; }).length;
-      var names = isObj(dns) ? arr(dns.queries).length + cutOf('dns') : 0;
-      tiles.append(tile('Network', fmtInt(out), (out === 1 ? 'outside destination' : 'outside destinations') +
-        (cutOf('connections') ? ' in the first ' + fmtInt(cs.length) + ' rows' : '') +
-        (SETTINGS.net === 'off' ? ', network off' : '') + ', ' + plural(names, 'DNS query', 'DNS queries')));
-    } else tiles.append(tile('Network', '—', capFirst(coverageNote('connections.json')), true));
+      var cs = arr(con.connections).filter(isObj), dst = Object.create(null);
+      cs.forEach(function (c) { if (c.inside !== true) dst[str(c.dst)] = true; });
+      var nd = Object.keys(dst).length, names = isObj(dns) ? arr(dns.queries).length + cutOf('dns') : 0;
+      out.push({ id: 'network', t: 'Network', big: fmtInt(nd), hot: nd > 0,
+        p: (nd === 1 ? 'destination' : 'destinations') + (cutOf('connections') ? ' in the first ' + fmtInt(cs.length) + ' rows' : '') +
+          ', ' + plural(names, 'DNS query', 'DNS queries') + (SETTINGS.net === 'off' ? ', network off' : '') });
+    } else out.push({ id: 'network', t: 'Network', big: '—', p: capFirst(coverageNote('connections.json')), off: true });
+
     if (isObj(fs)) {
       var ch = arr(fs.changes).filter(isObj), hk = ch.filter(function (c) { return isHousekeeping(c.path); }).length;
       var total = ch.length + cutOf('filesystem');
-      tiles.append(tile('Disk', fmtInt(total), (total === 1 ? 'change' : 'changes') + ', ' + hk + ' ignored as guest housekeeping' +
-        (cutOf('filesystem') ? ' in the first ' + fmtInt(ch.length) : '')));
-    } else tiles.append(tile('Disk', '—', capFirst(coverageNote('filesystem.json')), true));
-    var hs = isObj(D.helper) ? str(D.helper.state) : 'unknown';
-    if (hs === 'died' || hs === 'absent' || hs === 'unknown' || hs === '') tiles.append(tile('Guest', '—', helperState(true).text, true));
-    else if (!Array.isArray(D.processes)) tiles.append(tile('Guest', '—', capFirst(coverageNote('processes.jsonl')), true));
-    else tiles.append(tile('Guest', fmtInt(sampleTreeCount()), plural(traceTotal('file_events'), 'file event') + ', ' + plural(traceTotal('syscalls'), 'syscall')));
+      out.push({ id: 'disk', t: 'Disk', big: fmtInt(total - hk),
+        p: ((total - hk) === 1 ? 'change' : 'changes') + ' after skipping ' + fmtInt(hk) + ' housekeeping' + (cutOf('filesystem') ? ', in the first ' + fmtInt(ch.length) : '') });
+    } else out.push({ id: 'disk', t: 'Disk', big: '—', p: capFirst(coverageNote('filesystem.json')), off: true });
 
-    var wrap = el('div', 'panelwrap'), panel = el('div', 'panel');
-    add(panel, el('div', 'glow'), tiles);
-    wrap.append(panel);
-    if (!REDUCED) {
-      panel.addEventListener('mousemove', function (ev) {
-        var r = panel.getBoundingClientRect();
-        var x = (ev.clientX - r.left) / r.width, y = (ev.clientY - r.top) / r.height;
-        panel.style.transform = 'rotateX(' + ((0.5 - y) * 6).toFixed(2) + 'deg) rotateY(' + ((x - 0.5) * 8).toFixed(2) + 'deg)';
-        panel.style.setProperty('--mx', (x * 100).toFixed(1) + '%');
-        panel.style.setProperty('--my', (y * 100).toFixed(1) + '%');
-      });
-      panel.addEventListener('mouseleave', function () { panel.style.transform = ''; });
+    var hs = isObj(D.helper) ? str(D.helper.state) : '';
+    if (!Array.isArray(D.processes)) out.push({ id: 'processes', t: 'Processes', big: '—', p: hs === 'connected' || hs === 'silent' ? capFirst(coverageNote('processes.jsonl')) : helperState(true).text, off: true });
+    else out.push({ id: 'processes', t: 'Processes', big: fmtInt(sampleTreeCount()),
+      p: 'in the sample tree, ' + plural(traceTotal('file_events'), 'file event') + ', ' + plural(traceTotal('syscalls'), 'syscall') });
+
+    var order = ['processes', 'disk', 'network', 'memory'];
+    out.sort(function (a, b) { return order.indexOf(a.id) - order.indexOf(b.id); });
+    var grid = el('div', 'cards');
+    out.forEach(function (c) {
+      var b = el('button', 'box card');
+      b.setAttribute('type', 'button');
+      var n = firedIn(c.id);
+      add(b, el('h4', '', c.t), el('div', 'big' + (c.off ? ' off' : c.hot ? ' hot' : ''), c.big), el('p', '', c.p),
+        el('div', 'go', (n ? plural(n, 'sign') + ' fired. ' : '') + 'Open ' + c.t + ' →'));
+      b.addEventListener('click', function () { show(c.id); });
+      grid.append(b);
+    });
+    return grid;
+  }
+
+  /* a line that opens `node` in place */
+  function foldOut(into, label, node) {
+    var tog = el('button', 'rest', label);
+    tog.setAttribute('type', 'button');
+    tog.setAttribute('aria-expanded', 'false');
+    var rb = el('div', 'restbody');
+    rb.hidden = true;
+    rb.append(node);
+    tog.addEventListener('click', function () {
+      rb.hidden = !rb.hidden;
+      tog.setAttribute('aria-expanded', rb.hidden ? 'false' : 'true');
+    });
+    add(into, tog, rb);
+  }
+
+  /* one row per fired sign; the rest folded into one line */
+  function firedBox() {
+    var box = el('div', 'box');
+    var fired = firedOf(SIGNS), rest = SIGNS.filter(function (s) { return s.status !== 'fired'; });
+    box.append(el('h4', '', fired.length ? 'What fired' : 'Signs'));
+    if (!SIGNS.length) box.append(emptyState('No signs in this report', 'report.json lists no rules', true));
+    else if (!fired.length) box.append(emptyState(V.inconclusive ? 'Inconclusive' : 'No signs fired',
+      V.inconclusive ? capFirst(str(V.text).replace(/^Inconclusive: /, '')) : 'every check that ran found nothing', true));
+    fired.forEach(function (s) {
+      var b = el('button', 'frow');
+      b.setAttribute('type', 'button');
+      var left = el('div');
+      left.append(el('div', 't', s.title));
+      if (s.detail) left.append(el('div', 'd', sentence(s.detail)));
+      var pid = pageOf(s), title = PAGE_TITLE[pid] || 'Signs';
+      var ids = el('div', 'ids');
+      arr(s.attack).forEach(function (a) { if (isObj(a)) ids.append(el('span', '', a.id)); });
+      add(b, left, el('span', 'tag', title), ids);
+      b.setAttribute('aria-label', str(s.title) + ', open ' + title);
+      b.addEventListener('click', function () { show(pid); });
+      box.append(b);
+    });
+    if (rest.length) {
+      var c = { noted: 0, not_checked: 0, clear: 0 };
+      rest.forEach(function (s) { if (Object.prototype.hasOwnProperty.call(c, s.status)) c[s.status]++; });
+      var parts = [];
+      if (c.clear) parts.push(fmtInt(c.clear) + ' clear');
+      if (c.noted) parts.push(fmtInt(c.noted) + ' noted');
+      if (c.not_checked) parts.push(fmtInt(c.not_checked) + ' not checked');
+      foldOut(box, (fired.length ? 'The other ' : 'All ') + plural(rest.length, 'sign') + (parts.length ? ': ' + parts.join(', ') : ''), signList(rest));
     }
-    return wrap;
+    box.append(el('p', 'quiet', 'A fired sign says what was seen, not that the sample is malicious. ' +
+      ((num(V.not_run) || 0) === 1 ? '1 check' : fmtInt(num(V.not_run) || 0) + ' checks') + ' did not run.'));
+    return box;
+  }
+
+  /* ---------- the activity timeline ---------- */
+  /* lanes of marks on one time axis, bucketed into columns so large traces stay cheap */
+  function timeline() {
+    var box = el('div', 'box tl');
+    box.append(el('h4', '', 'Activity over the run'));
+    var t0 = parseTime(META.started), t1 = parseTime(META.ended);
+    t0 = t0 ? t0.getTime() : null; t1 = t1 ? t1.getTime() : null;
+    function stamps(rows, pick) {
+      var out = [];
+      arr(rows).forEach(function (r) {
+        if (!isObj(r) || !pick(r)) return;
+        var d = parseTime(r.t);
+        if (d) out.push({ ms: d.getTime(), s: r.sample === true });
+      });
+      return out;
+    }
+    var lanes = [
+      { k: 'Processes', file: 'processes.jsonl', have: Array.isArray(D.processes), m: stamps(D.processes, function (r) { return r.event === 'start'; }) },
+      { k: 'Files', file: 'file_events.jsonl', have: Array.isArray(D.file_events), m: stamps(D.file_events, function () { return true; }) },
+      { k: 'Network ≈', file: 'connections.json', have: isObj(D.connections) || isObj(D.dns), m: [] },
+      { k: 'Syscalls', file: 'syscalls.jsonl', have: Array.isArray(D.syscalls), m: stamps(D.syscalls, function () { return true; }) }
+    ];
+    /* network times are seconds from the first packet, whose wall time is not recorded. When the helper saw a
+       connect call, the first connection is lined up with the first one; otherwise they count from the session start */
+    var netBase = t0, netHow = 'the session start';
+    var firstConn = null, firstCall = null;
+    if (isObj(D.connections)) arr(D.connections.connections).forEach(function (c) { if (isObj(c) && num(c.first) !== null && c.first < WALL_S && (firstConn === null || c.first < firstConn)) firstConn = c.first; });
+    arr(D.syscalls).forEach(function (c) {
+      if (!isObj(c) || c.syscall !== 'connect' || !isObj(c.sockaddr) || c.sockaddr.family === 'unix') return;
+      var d = parseTime(c.t);
+      if (d && (firstCall === null || d.getTime() < firstCall)) firstCall = d.getTime();
+    });
+    if (firstConn !== null && firstCall !== null) { netBase = firstCall - firstConn * 1000; netHow = 'the first connect call the helper saw'; }
+    var net = lanes[2].m;
+    /* seconds from the first packet need a base; wall-clock seconds stand on their own */
+    function netMs(v) { return v >= WALL_S ? v * 1000 : netBase !== null ? netBase + v * 1000 : null; }
+    function netPush(v, smp) { var ms = num(v) === null ? null : netMs(v); if (ms !== null) net.push({ ms: ms, s: smp }); }
+    if (isObj(D.connections)) arr(D.connections.connections).forEach(function (c) { if (isObj(c)) netPush(c.first, c.inside !== true); });
+    if (isObj(D.dns)) arr(D.dns.queries).forEach(function (q) { if (isObj(q)) netPush(q.t, true); });
+    /* with a recorded start and end, marks more than a few seconds outside them are left out, so one stray time cannot stretch the axis */
+    var outside = 0;
+    if (t0 !== null && t1 !== null && t1 > t0) {
+      lanes.forEach(function (l) {
+        var kept = l.m.filter(function (x) { return x.ms >= t0 - 5000 && x.ms <= t1 + 5000; });
+        outside += l.m.length - kept.length;
+        l.m = kept;
+      });
+    }
+    var all = [];
+    lanes.forEach(function (l) { l.m.forEach(function (x) { all.push(x.ms); }); });
+    if (!all.length && !outside) {
+      box.append(emptyState('Nothing to place on a timeline', 'no process, file, network or syscall record has a time', true));
+      return box;
+    }
+    if (all.length) {
+      var lo = all[0], hi = all[0];
+      all.forEach(function (v) { if (v < lo) lo = v; if (v > hi) hi = v; });
+      if (t0 === null || t0 > lo) t0 = lo;
+      if (t1 === null || t1 < hi) t1 = hi;
+    }
+    if (t1 - t0 < 1000) t1 = t0 + 1000;
+
+    var W = 820, LX = 96, RX = 10, LH = 30, TOP = 6, N = 120, PW = W - LX - RX, cw = PW / N;
+    var H = TOP + lanes.length * LH + 22;
+    function secs(ms) { var v = (ms - t0) / 1000; return v < 60 ? v.toFixed(v < 10 ? 1 : 0) + 's' : Math.floor(v / 60) + 'm ' + Math.round(v % 60) + 's'; }
+
+    /* the sample's active span: first to last sample-tree mark */
+    var sm = [], sLo = null, sHi = null;
+    lanes.forEach(function (l, i) { if (i !== 2) l.m.forEach(function (m) { if (m.s) sm.push(m.ms); }); });
+    if (sm.length) {
+      sLo = sm[0]; sHi = sm[0];
+      sm.forEach(function (v) { if (v < sLo) sLo = v; if (v > sHi) sHi = v; });
+    }
+
+    /* the chart for the window v0..v1; marks outside it are left out */
+    function draw(v0, v1) {
+      var s = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': 'Activity over the run' });
+      function x(ms) { return LX + (ms - v0) / (v1 - v0) * PW; }
+      if (sLo !== null) {
+        var a = x(sLo), b = x(sHi);
+        s.append(svg('rect', { x: (a - 3).toFixed(1), y: 0, width: Math.max(6, b - a + 6).toFixed(1), height: TOP + lanes.length * LH, rx: 4, fill: 'rgba(91,156,255,.07)' }));
+      }
+      lanes.forEach(function (l, i) {
+        var y = TOP + i * LH, mid = y + LH / 2;
+        s.append(svg('text', { x: 0, y: mid + 4, 'class': 'lab' }, l.k));
+        s.append(svg('line', { x1: LX, x2: W - RX, y1: mid, y2: mid, stroke: '#1f222b', 'stroke-width': 1 }));
+        if (!l.m.length) {
+          s.append(svg('text', { x: LX + 6, y: mid - 5, 'class': 'why' }, l.have ? 'none recorded' : coverageNote(l.file)));
+          return;
+        }
+        var cnt = new Array(N), smp = new Array(N), max = 0;
+        for (var j = 0; j < N; j++) { cnt[j] = 0; smp[j] = 0; }
+        l.m.forEach(function (m) {
+          if (m.ms < v0 || m.ms > v1) return;
+          var c = Math.min(N - 1, Math.floor((m.ms - v0) / (v1 - v0) * N));
+          cnt[c]++; if (m.s) smp[c]++;
+        });
+        for (var k = 0; k < N; k++) if (cnt[k] > max) max = cnt[k];
+        for (var c = 0; c < N; c++) {
+          if (!cnt[c]) continue;
+          var h = 6 + (LH - 12) * Math.log(1 + cnt[c]) / Math.log(1 + max);
+          var r = svg('rect', { x: (LX + c * cw + 0.5).toFixed(1), y: (mid - h / 2).toFixed(1), width: Math.max(1.5, cw - 1).toFixed(1), height: h.toFixed(1), rx: 1.5,
+            fill: smp[c] ? '#5b9cff' : '#4a4f5c', 'class': 'col' });
+          var from = v0 + c / N * (v1 - v0);
+          r.append(svg('title', {}, l.k.replace(' ≈', '') + ' at +' + secs(from) + ': ' + fmtInt(cnt[c]) + (i === 2 ? '' : ', ' + fmtInt(smp[c]) + ' from the sample tree')));
+          s.append(r);
+        }
+      });
+      var ay = TOP + lanes.length * LH + 14;
+      [0, 0.25, 0.5, 0.75, 1].forEach(function (f) {
+        var ms = v0 + f * (v1 - v0);
+        s.append(svg('text', { x: (LX + f * PW).toFixed(1), y: ay, 'class': 'ax', 'text-anchor': f === 0 ? 'start' : f === 1 ? 'end' : 'middle' }, '+' + secs(ms)));
+      });
+      return s;
+    }
+
+    var chart = draw(t0, t1);
+    /* when the sample was busy for under half the run, offer a zoom onto its span */
+    if (sLo !== null && (sHi - sLo) < (t1 - t0) / 2) {
+      var pad = Math.max(1000, (sHi - sLo) * 0.15), z0 = Math.max(t0, sLo - pad), z1 = Math.min(t1, sHi + pad);
+      if (z1 - z0 < 1000) z1 = z0 + 1000;
+      box.append(segment('Timeline span', ['run', 'sample'], ['Whole run', 'Sample activity'], 'run', function (k) {
+        var next = k === 'sample' ? draw(z0, z1) : draw(t0, t1);
+        wrapTl.textContent = '';
+        wrapTl.append(next);
+      }));
+    }
+    var wrapTl = el('div', 'scroll');
+    wrapTl.append(chart);
+    box.append(wrapTl);
+    var keys = el('div', 'keys'), k1 = el('span'), k2 = el('span'), k3 = el('span');
+    var i1 = el('i'), i2 = el('i'), i3 = el('i');
+    i1.style.background = '#5b9cff'; i2.style.background = '#4a4f5c'; i3.style.background = 'rgba(91,156,255,.25)';
+    add(k1, i1, 'the sample tree'); add(k2, i2, 'everything else'); add(k3, i3, 'span of sample activity');
+    add(keys, k1, k2, k3);
+    box.append(keys);
+    if (outside) box.append(el('div', 'callout info', plural(outside, 'record') + ' with a time outside the session ' + (outside === 1 ? 'is' : 'are') + ' not drawn.'));
+    box.append(el('p', 'quiet', 'Time runs from the session start. Network times (≈) count from the first packet, so they are lined up with ' + netHow + ' and their place is approximate. Hover a bar for its counts.'));
+    return box;
+  }
+
+  function renderOverview(body) {
+    var ov = el('div', 'ov');
+    if (!V.inconclusive) body.append(el('p', 'ranl', ranLine()));
+    else body.append(el('div', 'callout', capFirst(str(V.text).replace(/^Inconclusive: /, '')).replace(/\.?$/, '.') + ' ' + (R.sample_ran
+      ? 'Some evidence was too large to read, so the checks that needed it did not run.'
+      : 'Neither the command transcript nor the guest helper’s process list showed the sample run.')));
+    var row = el('div', 'row1');
+    add(row, ringBox(), timeline());
+    add(ov, row, overviewCards(), firedBox());
+    body.append(ov);
+    return HEAD;
   }
 
   /* ---------- 2. Session ---------- */
@@ -883,8 +1160,8 @@
       })));
   }
 
-  /* redraws a section needs when its fold opens, by section id */
-  var ON_UNFOLD = {};
+  /* redraws a page needs when it is shown, by page id */
+  var ON_SHOW = {};
 
   /* the page map: drawn from page counts and finding classes only */
   function drawPageMap(cv, cp) {
@@ -947,17 +1224,24 @@
     }
     var t = null;
     window.addEventListener('resize', function () { clearTimeout(t); t = setTimeout(draw, 80); });
-    ON_UNFOLD.memory = draw;
+    ON_SHOW.memory = draw;
     requestAnimationFrame(draw);
   }
 
   /* ---------- 5. Network ---------- */
+  /* connection and DNS times are seconds from the first packet the host captured */
+  /* a value this large is already a wall-clock time in seconds, as older or hand-written files have it */
+  var WALL_S = 1e9;
+  function rel(v) { v = num(v); return v === null ? '' : v >= WALL_S ? fmtClock(v, true) : '+' + v.toFixed(2) + ' s'; }
   function renderNetwork(body) {
     var con = D.connections, dns = D.dns, nc = 0, nq = 0;
     if (SETTINGS.net === 'off') {
       var tried = (isObj(con) && arr(con.connections).length) || (isObj(dns) && arr(dns.queries).length);
       body.append(el('div', 'callout info', 'The network was off for this session: nothing left the sandbox.' + (tried ? ' The rows below are what the guest tried.' : '')));
     }
+    var relTimes = (isObj(con) && arr(con.connections).some(function (c) { return isObj(c) && num(c.first) !== null && c.first < WALL_S; })) ||
+      (isObj(dns) && arr(dns.queries).some(function (q) { return isObj(q) && num(q.t) !== null && q.t < WALL_S; }));
+    if (relTimes) body.append(el('div', 'callout info', 'Times here count in seconds from the first packet the host captured, not the wall clock.'));
     body.append(el('h3', 'sub', 'Connections'));
     if (!isObj(con)) missing(body, 'connections.json', true);
     else {
@@ -972,7 +1256,7 @@
         ], cs.map(function (c) {
           var loc = c.inside;
           return [str(c.proto).toUpperCase(), c.dst, str(c.port), loc === false ? el('span', 'tag hot', 'outside') : loc === true ? el('span', 'tag', 'inside') : el('span', 'tag', 'unknown'),
-            fmtClock(c.first, true), fmtClock(c.last, true), fmtInt(c.packets), fmtInt(c.bytes), c.replied ? 'Yes' : 'No'];
+            rel(c.first), rel(c.last), fmtInt(c.packets), fmtInt(c.bytes), c.replied ? 'Yes' : 'No'];
         })));
       } else body.append(emptyState('No connections', 'the host saw no packets leave the guest', true));
     }
@@ -988,7 +1272,7 @@
           { label: 'Time', cls: 'nowrap' }, { label: 'Name', cls: 'mono' }, { label: 'Type' }, { label: 'Status' }, { label: 'Answers', cls: 'mono' }
         ], qs.map(function (q) {
           var ans = arr(q.answers).map(function (a) { return isObj(a) ? str(a.data || a.value || JSON.stringify(a)) : str(a); });
-          return [fmtClock(q.t, true), q.name, q.type, words(q.status), ans.length ? ans.join(', ') : '—'];
+          return [rel(q.t), q.name, q.type, words(q.status), ans.length ? ans.join(', ') : '—'];
         })));
       } else body.append(emptyState('No DNS queries', 'the guest asked for no names', true));
     }
@@ -1376,157 +1660,117 @@
     return plural(files.length, 'file');
   }
 
-  /* ---------- sections: add one entry to add a section ---------- */
-  var SECTIONS = [
-    { id: 'signs', title: 'Signs', render: renderSigns },
-    { id: 'session', title: 'Session', render: renderSession },
-    { id: 'virustotal', title: 'VirusTotal', render: renderVirusTotal },
-    { id: 'memory', title: 'Memory', render: renderMemory },
-    { id: 'network', title: 'Network', render: renderNetwork },
-    { id: 'disk', title: 'Disk', render: renderDisk },
-    { id: 'processes', title: 'Processes', render: renderProcesses },
-    { id: 'file_events', title: 'File timeline', render: renderFileEvents },
-    { id: 'syscalls', title: 'Syscalls', render: renderSyscalls },
-    { id: 'commands', title: 'Commands', render: renderCommands },
-    { id: 'console', title: 'Console', render: renderConsole },
-    { id: 'files', title: 'Files', render: renderFiles }
+  /* ---------- pages: add one entry to add a page ---------- */
+  /* group 'main' pages carry a fired-sign badge; file names the evidence a dash stands for */
+  var PAGES = [
+    { id: 'overview', title: 'Overview', group: 'top', render: renderOverview },
+    { id: 'signs', title: 'Signs', group: 'main', render: renderSigns },
+    { id: 'processes', title: 'Processes', group: 'main', file: 'processes.jsonl', render: renderProcesses },
+    { id: 'disk', title: 'Disk', group: 'main', file: 'filesystem.json', render: renderDisk },
+    { id: 'network', title: 'Network', group: 'main', file: 'connections.json', render: renderNetwork },
+    { id: 'file_events', title: 'File timeline', group: 'main', file: 'file_events.jsonl', render: renderFileEvents },
+    { id: 'syscalls', title: 'Syscalls', group: 'main', file: 'syscalls.jsonl', render: renderSyscalls },
+    { id: 'memory', title: 'Memory', group: 'main', file: 'memory.json', render: renderMemory },
+    { id: 'virustotal', title: 'VirusTotal', group: 'main', file: 'virustotal.json', render: renderVirusTotal },
+    { id: 'session', title: 'Session', group: 'more', render: renderSession },
+    { id: 'commands', title: 'Commands', group: 'more', render: renderCommands },
+    { id: 'console', title: 'Console', group: 'more', render: renderConsole },
+    { id: 'files', title: 'Files', group: 'more', render: renderFiles }
   ];
+  var PAGE_TITLE = {};
+  PAGES.forEach(function (p) { PAGE_TITLE[p.id] = p.title; });
+  var PAGE_EL = Object.create(null), SIDE_BTN = Object.create(null), current = null;
+
+  /* go to a page: the hash changes and the hashchange handler shows it, so back and reload work */
+  function show(id) {
+    if (!PAGE_EL[id]) id = 'overview';
+    if (location.hash.slice(1) !== id) location.hash = id;
+    else apply(id);
+  }
+  function apply(id) {
+    if (!PAGE_EL[id]) id = 'overview';
+    if (id === current) return;
+    current = id;
+    Object.keys(PAGE_EL).forEach(function (k) { PAGE_EL[k].hidden = k !== id; });
+    Object.keys(SIDE_BTN).forEach(function (k) {
+      SIDE_BTN[k].classList.toggle('on', k === id);
+      if (k === id) SIDE_BTN[k].setAttribute('aria-current', 'page'); else SIDE_BTN[k].removeAttribute('aria-current');
+    });
+    window.scrollTo(0, 0);
+    /* keep the current name visible when the menu scrolls sideways on a phone */
+    var side = document.getElementById('side'), b = SIDE_BTN[id];
+    if (b && side.scrollWidth > side.clientWidth) side.scrollLeft = Math.max(0, b.offsetLeft - side.offsetLeft - 40);
+    document.title = PAGE_TITLE[id] + ', ' + str(SAMPLE.name || R.session) + ', fuuin report';
+    if (ON_SHOW[id]) ON_SHOW[id]();
+  }
+
+  function badge(p) {
+    if (p.group !== 'main') return null;
+    var n = firedIn(p.id);
+    if (n) return el('span', 'n', fmtInt(n));
+    var c = p.file ? coverage(p.file) : null;
+    if (p.file && (!c || c.status !== 'present')) return el('span', 'n z', '–');
+    return el('span', 'n z', '0');
+  }
 
   function build() {
-    renderHero();
-    var app = document.getElementById('app'), nav = document.getElementById('nav'), navBtns = {};
-    SECTIONS.forEach(function (s) {
-      var sec = el('section', 'sec reveal stagger');
-      sec.id = s.id;
-      var head = el('button', 'fold'), h2 = el('h2', '', s.title), count = el('span', 'count'), chev = el('span', 'chev');
-      head.setAttribute('type', 'button');
-      head.setAttribute('aria-expanded', 'true');
-      head.setAttribute('aria-controls', s.id + '-body');
-      add(head, h2, count, chev);
-      var body = el('div', 'body');
-      body.id = s.id + '-body';
+    renderTop();
+    var app = document.getElementById('app'), side = document.getElementById('side'), lastGroup = 'top';
+    PAGES.forEach(function (p) {
+      if (p.group !== lastGroup && p.group === 'more') side.append(el('div', 'gl', 'Run'));
+      if (p.group !== lastGroup && p.group === 'main') side.append(el('div', 'gl', 'Evidence'));
+      lastGroup = p.group;
+
+      var page = el('section', 'page');
+      page.id = 'p-' + p.id;
+      page.hidden = true;
+      page.setAttribute('aria-label', p.title);
+      var count = el('p', 'count'), body = el('div', 'body');
+      add(page, el('h2', '', p.title), count);
+      /* a page's own signs come first, so it says why it matters before the raw data */
+      var own = p.group === 'top' || p.id === 'signs' ? [] : signsFor(p.id);
+      if (own.length) {
+        var box = el('div', 'own'), nf = firedOf(own).length;
+        box.append(add(el('h3', 'sub', 'Signs'), el('span', '', nf ? nf + ' of ' + own.length + ' fired' : 'none of ' + own.length + ' fired')));
+        /* fired and noted signs show; clear and not checked ones fold into one line */
+        var shown = own.filter(function (x) { return x.status === 'fired' || x.status === 'noted'; });
+        var folded = own.filter(function (x) { return x.status !== 'fired' && x.status !== 'noted'; });
+        if (shown.length) box.append(signList(shown));
+        if (folded.length) {
+          var nc = folded.filter(function (x) { return x.status === 'clear'; }).length, nn = folded.length - nc;
+          var what = [nc ? fmtInt(nc) + ' clear' : '', nn ? fmtInt(nn) + ' not checked' : ''].filter(Boolean).join(', ');
+          foldOut(box, shown.length ? 'The other ' + plural(folded.length, 'sign') + ': ' + what : 'Show all ' + fmtInt(folded.length) + ': ' + what, signList(folded));
+        }
+        page.append(box);
+      }
+      page.append(body);
       var n;
-      try { n = s.render(body); }
+      try { n = p.render(body); }
       catch (e) {
         body.textContent = '';
-        body.append(emptyState('This section could not be drawn', 'its data has an unexpected shape'));
+        body.append(emptyState('This page could not be drawn', 'its data has an unexpected shape'));
         n = 'error';
       }
-      count.textContent = str(n);
-      head.addEventListener('click', function () {
-        var folded = !sec.classList.contains('folded');
-        sec.classList.toggle('folded', folded);
-        body.hidden = folded;
-        head.setAttribute('aria-expanded', folded ? 'false' : 'true');
-        if (!folded && ON_UNFOLD[s.id]) ON_UNFOLD[s.id]();
-      });
-      add(sec, head, body);
-      app.append(sec);
+      count.textContent = capFirst(str(n));
+      app.append(page);
+      PAGE_EL[p.id] = page;
 
-      var nb = el('button', '', s.title);
-      nb.setAttribute('type', 'button');
-      nb.addEventListener('click', function () {
-        if (sec.classList.contains('folded')) head.click();
-        sec.scrollIntoView({ behavior: REDUCED ? 'auto' : 'smooth', block: 'start' });
-      });
-      nav.append(nb);
-      navBtns[s.id] = nb;
+      var b = el('button', '');
+      b.setAttribute('type', 'button');
+      add(b, el('span', '', p.title), badge(p));
+      b.addEventListener('click', function () { show(p.id); });
+      side.append(b);
+      SIDE_BTN[p.id] = b;
     });
 
     var foot = document.getElementById('foot');
     foot.textContent = 'Written by fuuin ' + str(R.fuuin_version) + ' on ' + fmtTime(R.generated) + '. Every number on this page comes from the session folder; nothing was loaded from the network.';
 
-    /* reveal on scroll, and the nav follows the section in view */
-    var secs = Array.prototype.slice.call(app.querySelectorAll('.sec'));
-    if (REDUCED || !('IntersectionObserver' in window)) secs.forEach(function (s) { s.classList.add('in'); });
-    else {
-      var io = new IntersectionObserver(function (es) {
-        es.forEach(function (e) {
-          if (!e.isIntersecting) return;
-          var t = e.target;
-          t.classList.add('in');
-          io.unobserve(t);
-          setTimeout(function () { t.classList.remove('stagger'); }, 1800);
-        });
-      }, { threshold: 0.05, rootMargin: '0px 0px -40px 0px' });
-      secs.forEach(function (s) { io.observe(s); });
-    }
-    var lastOn = null;
-    function spy() {
-      var y = 90, on = null;
-      secs.forEach(function (s) { if (s.getBoundingClientRect().top <= y + 10) on = s.id; });
-      if (on === lastOn) return;
-      lastOn = on;
-      Object.keys(navBtns).forEach(function (k) { navBtns[k].classList.toggle('on', k === on); });
-      /* keep the current name visible when the nav scrolls sideways on a phone */
-      var b = on && navBtns[on];
-      if (b && nav.scrollWidth > nav.clientWidth) {
-        var left = b.offsetLeft - nav.offsetLeft, right = left + b.offsetWidth;
-        if (left < nav.scrollLeft) nav.scrollLeft = left - 8;
-        else if (right > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = right - nav.clientWidth + 8;
-      }
-    }
-    window.addEventListener('scroll', spy, { passive: true });
-    spy();
-  }
-
-  /* ---------- the sphere: a WebGL point sphere in the accent colour ---------- */
-  function sphere() {
-    var cv = document.getElementById('gl');
-    if (REDUCED) { cv.remove(); return; }
-    var gl = null;
-    try { gl = cv.getContext('webgl', { antialias: true, alpha: true, premultipliedAlpha: false }); } catch (e) { gl = null; }
-    if (!gl) { cv.remove(); return; }
-    var N = 1600, base = new Float32Array(N * 3), seed = 11;
-    function rnd() { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; }
-    for (var i = 0; i < N; i++) {
-      var u = rnd() * 2 - 1, th = rnd() * 6.2832, r = Math.sqrt(1 - u * u);
-      base[i * 3] = r * Math.cos(th); base[i * 3 + 1] = u; base[i * 3 + 2] = r * Math.sin(th);
-    }
-    var vs = 'attribute vec3 p;uniform float t;uniform float a;varying float d;void main(){float c=cos(t),s=sin(t);vec3 q=vec3(p.x*c-p.z*s,p.y,p.x*s+p.z*c);q.y+=0.08*sin(t*2.0+p.x*3.0);float z=q.z+2.6;gl_Position=vec4(q.x*a/z*1.6,q.y/z*1.6,0.0,1.0);gl_PointSize=(1.0+q.z)*2.4+1.0;d=(q.z+1.0)*0.5;}';
-    var fs = 'precision mediump float;uniform vec3 col;varying float d;void main(){vec2 c=gl_PointCoord-0.5;if(dot(c,c)>0.25)discard;gl_FragColor=vec4(col,0.06+d*0.6);}';
-    function sh(type, src) { var o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o); return gl.getShaderParameter(o, gl.COMPILE_STATUS) ? o : null; }
-    var v = sh(gl.VERTEX_SHADER, vs), f = sh(gl.FRAGMENT_SHADER, fs);
-    if (!v || !f) { cv.remove(); return; }
-    var pr = gl.createProgram();
-    gl.attachShader(pr, v); gl.attachShader(pr, f); gl.linkProgram(pr);
-    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) { cv.remove(); return; }
-    gl.useProgram(pr);
-    var buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, base, gl.STATIC_DRAW);
-    var lp = gl.getAttribLocation(pr, 'p');
-    gl.enableVertexAttribArray(lp);
-    gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 0, 0);
-    var ut = gl.getUniformLocation(pr, 't'), ua = gl.getUniformLocation(pr, 'a'), uc = gl.getUniformLocation(pr, 'col');
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    var col = [0.38, 0.62, 1.0];
-    function size() {
-      var dpr = Math.min(2, window.devicePixelRatio || 1);
-      cv.width = Math.max(1, Math.round(cv.clientWidth * dpr)); cv.height = Math.max(1, Math.round(cv.clientHeight * dpr));
-      gl.viewport(0, 0, cv.width, cv.height);
-    }
-    window.addEventListener('resize', size);
-    size();
-    var visible = true;
-    if ('IntersectionObserver' in window) new IntersectionObserver(function (es) { visible = es[0].isIntersecting; }).observe(cv);
-    function draw(t) {
-      if (visible) {
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.uniform1f(ut, t * 0.00012);
-        gl.uniform1f(ua, cv.height / cv.width);
-        gl.uniform3f(uc, col[0], col[1], col[2]);
-        gl.drawArrays(gl.POINTS, 0, N);
-      }
-      requestAnimationFrame(draw);
-    }
-    requestAnimationFrame(draw);
+    window.addEventListener('hashchange', function () { apply(location.hash.slice(1)); });
+    apply(location.hash.slice(1));
   }
 
   build();
-  sphere();
 })();
 </script>
 </body>

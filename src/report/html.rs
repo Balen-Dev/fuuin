@@ -345,6 +345,40 @@ mod tests {
     }
 
     #[test]
+    fn template_is_a_sidebar_app() {
+        for want in [
+            "id: 'overview'",
+            "function show(",
+            "hashchange",
+            "class=\"side\"",
+        ] {
+            assert!(TEMPLATE.contains(want), "{want}");
+        }
+        for gone in ["getContext('webgl'", "function renderHero", "ON_UNFOLD"] {
+            assert!(!TEMPLATE.contains(gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn template_draws_the_overview() {
+        for want in [
+            "function renderOverview(",
+            "function ring(",
+            "function svg(",
+            "createElementNS",
+        ] {
+            assert!(TEMPLATE.contains(want), "{want}");
+        }
+    }
+
+    #[test]
+    fn template_has_the_timeline() {
+        for want in ["function timeline(", "from the first packet"] {
+            assert!(TEMPLATE.contains(want), "{want}");
+        }
+    }
+
+    #[test]
     fn sanitize_value_reaches_keys_and_nested_strings() {
         let mut v = serde_json::json!({"k\u{202E}": ["a\u{0}b", {"x": "\u{2066}"}], "n": 1});
         sanitize_value(&mut v);
