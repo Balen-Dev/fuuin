@@ -73,8 +73,9 @@ pub struct Entry {
     pub kernel_modified: bool,
     /// Every difference from the login state now (cumulative).
     pub findings: Vec<Finding>,
-    /// Pages in the previous checkpoint's findings that are back to their
-    /// login bytes.
+    /// Kernel code/rodata pages back to their login bytes: in the previous
+    /// checkpoint's findings, or written since it (written and put back
+    /// between two checkpoints).
     pub restored: Vec<String>,
     pub data_pages: Vec<DataPage>,
     pub skipped: Option<String>,
@@ -510,6 +511,7 @@ impl<'a> Checkpointer<'a> {
                 })
                 .collect();
         }
+        let written: BTreeSet<u64> = kernel_pages.keys().copied().collect();
         self.state.pages.extend(kernel_pages);
         let base = self.baseline.as_ref().expect("checked above");
         let r = diff::compare(base, &self.state, map, self.sites.as_ref());
@@ -520,9 +522,15 @@ impl<'a> Checkpointer<'a> {
             .filter(|(g, cur)| base.page(**g).is_some_and(|b| b != *cur))
             .map(|(g, _)| *g)
             .collect();
+        // Restored: back to the login bytes now, and either differing at
+        // the previous checkpoint or written since it. The second case is a
+        // patch made and undone between two checkpoints: the comparison
+        // alone never sees it, but the page was dirtied and holds its login
+        // bytes again, so kernel text was written and put back.
         e.restored = self
             .differing
-            .difference(&now_differing)
+            .union(&written)
+            .filter(|g| !now_differing.contains(g))
             .map(|&g| diff::address(g, map))
             .collect();
         self.differing = now_differing;
@@ -732,9 +740,14 @@ fn render(look: Look, tone: Tone, text: String) -> String {
 pub struct MemoryHooks<'c, 'a> {
     cp: &'c mut Checkpointer<'a>,
     ev: &'c Evidence,
+    /// The `every=N` interval the analyst asked for.
+    every: Option<Duration>,
+    /// Time to the next `interval` checkpoint: `every` less a random
+    /// jitter, drawn again whenever the console restarts its interval.
     interval: Option<Duration>,
     look: Look,
     clock: fn() -> i64,
+    random: fn() -> u64,
     shutdown_checked: bool,
     /// When the standing shutdown checkpoint ended, if the guest asked
     /// for it (`guest_shutdown`).
@@ -748,6 +761,24 @@ pub struct MemoryHooks<'c, 'a> {
 /// guest chose when to ask, so a guest that runs on past it could change
 /// the kernel unseen.
 pub const GUEST_SHUTDOWN_GRACE_S: i64 = 30;
+
+/// Most an `interval` checkpoint comes early, in percent of the interval.
+/// A fixed period lets a guest that saw one checkpoint (its helper's vsock
+/// channel resets, its clock jumps) undo a kernel patch just before the
+/// next and redo it just after. With up to 20 % drawn at random each time
+/// it cannot know when the next one comes within that window; checkpoints
+/// still never come later than `every=N` promises.
+pub const JITTER_PERCENT: u32 = 20;
+
+/// `every` shortened by up to [`JITTER_PERCENT`], scaled by `r` (uniform
+/// over `u64`).
+pub fn jittered(every: Duration, r: u64) -> Duration {
+    let max = every.as_nanos() * u128::from(JITTER_PERCENT) / 100;
+    let early = (max * u128::from(r)) >> 64;
+    every.saturating_sub(Duration::from_nanos(
+        u64::try_from(early).unwrap_or(u64::MAX),
+    ))
+}
 
 /// What the hooks leave for the runner once the console has ended.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -784,12 +815,15 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
         interval: Option<Duration>,
         look: Look,
     ) -> MemoryHooks<'c, 'a> {
+        let random: fn() -> u64 = crate::persona::random_u64;
         MemoryHooks {
             cp,
             ev,
-            interval,
+            every: interval,
+            interval: interval.map(|d| jittered(d, random())),
             look,
             clock: crate::clock::now_secs,
+            random,
             shutdown_checked: false,
             guest_shutdown_at: None,
             notes: Vec::new(),
@@ -802,6 +836,16 @@ impl<'c, 'a> MemoryHooks<'c, 'a> {
             MemoryCheck::Every(n) => Some(Duration::from_secs(u64::from(n) * 60)),
             MemoryCheck::Off | MemoryCheck::End => None,
         }
+    }
+
+    /// Draws the time to the next `interval` checkpoint. Called wherever
+    /// the console restarts its interval (login, a tick, a shutdown
+    /// checkpoint), since it reads [`ConsoleHooks::interval`] against the
+    /// time of that restart.
+    ///
+    /// [`ConsoleHooks::interval`]: crate::sandbox::runner::console::ConsoleHooks::interval
+    fn redraw_interval(&mut self) {
+        self.interval = self.every.map(|d| jittered(d, (self.random)()));
     }
 
     /// See [`Checkpointer::set_on_snapshot`].
@@ -866,6 +910,8 @@ impl MemoryHooks<'_, '_> {
             Some(r) => self.cp.set_final_check(&format!("missed: {r}")),
         }
         self.shutdown_checked = true;
+        // The console restarts its interval after this checkpoint.
+        self.redraw_interval();
         // Timed when the checkpoint ends: the guest runs on from there.
         self.guest_shutdown_at = (trigger == "guest_shutdown").then(|| (self.clock)());
         (self.after(&e, true), e)
@@ -912,12 +958,14 @@ impl crate::sandbox::runner::console::ConsoleHooks for MemoryHooks<'_, '_> {
     /// The login checkpoint; a line only when it was skipped.
     fn on_login(&mut self) -> Vec<u8> {
         let e = self.cp.login((self.clock)());
+        self.redraw_interval();
         self.after(&e, e.skipped.is_some())
     }
 
     fn on_tick(&mut self, _now: Instant) -> Vec<u8> {
         self.revoke_shutdown_check();
         let e = self.cp.checkpoint("interval", (self.clock)(), true);
+        self.redraw_interval();
         self.after(&e, true)
     }
 
@@ -1187,7 +1235,11 @@ mod tests {
         {
             let mut h = MemoryHooks::new(&mut c, &ev, Some(Duration::from_secs(60)), Look::Plain);
             h.clock = || 1_700_000_000;
-            assert_eq!(h.interval(), Some(Duration::from_secs(60)));
+            let i = h.interval().unwrap();
+            assert!(
+                i > Duration::from_secs(47) && i <= Duration::from_secs(60),
+                "{i:?}"
+            );
             // A clean login shows nothing.
             assert!(h.on_login().is_empty());
             assert_eq!(read(&ev)["checkpoints"][0]["trigger"], "login");
@@ -1222,6 +1274,23 @@ mod tests {
             Some(Duration::from_secs(300))
         );
         assert_eq!(MemoryHooks::interval_of(MemoryCheck::End), None);
+        // Each restart of the interval draws a new jitter.
+        {
+            let mut h = MemoryHooks::new(&mut c, &ev, Some(Duration::from_secs(100)), Look::Plain);
+            h.clock = || 1_700_000_000;
+            h.random = || 1 << 62;
+            h.on_tick(Instant::now());
+            assert_eq!(h.interval(), Some(Duration::from_secs(95)));
+            h.random = || 0;
+            h.on_shutdown_command();
+            assert_eq!(h.interval(), Some(Duration::from_secs(100)));
+            h.random = || 1 << 63;
+            h.on_tick(Instant::now());
+            assert_eq!(h.interval(), Some(Duration::from_secs(90)));
+            let mut none = MemoryHooks::new(&mut *h.cp, &ev, None, Look::Plain);
+            none.redraw_interval();
+            assert_eq!(none.interval(), None);
+        }
         drop(ev);
         let _ = std::fs::remove_dir_all(&api.dir);
     }
@@ -1420,11 +1489,46 @@ mod tests {
         assert_eq!(e2.pages.other, 1);
 
         api.queue(LOAD, vec![1u8; 4096]); // back to the Image bytes
-        api.queue(LOAD + 0x2000, vec![3u8; 4096]); // rewritten, never changed
+        api.queue(LOAD + 0x2000, vec![3u8; 4096]); // written, holds its login bytes
         let e3 = c.checkpoint("detach", 3, false);
         assert!(!e3.kernel_modified);
         assert!(e3.findings.is_empty(), "{:#?}", e3.findings);
-        assert_eq!(e3.restored, vec![format!("{VA:#x}")]);
+        assert_eq!(
+            e3.restored,
+            vec![format!("{VA:#x}"), format!("{:#x}", VA + 0x2000)]
+        );
+    }
+
+    #[test]
+    fn interval_jitter_is_bounded() {
+        let every = Duration::from_secs(120 * 60);
+        assert_eq!(jittered(every, 0), every);
+        let least = jittered(every, u64::MAX);
+        let floor = every * (100 - JITTER_PERCENT) / 100;
+        assert!(least >= floor && least < floor + Duration::from_micros(1));
+        for _ in 0..100 {
+            let d = jittered(every, crate::persona::random_u64());
+            assert!(d >= floor && d <= every, "{d:?}");
+        }
+        assert_eq!(jittered(Duration::ZERO, u64::MAX), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_patch_undone_between_checkpoints_is_restored() {
+        let api = fake();
+        let mut c = cp(&api, 64 * MIB);
+        c.login(0);
+        // Patched and put back before the checkpoint: the page was written
+        // and equals its login bytes, so no finding, but it is listed.
+        api.queue(LOAD + 0x1000, vec![2u8; 4096]);
+        let e = c.checkpoint("interval", 1, true);
+        assert!(!e.kernel_modified);
+        assert!(e.findings.is_empty());
+        assert_eq!(e.restored, vec![format!("{:#x}", VA + 0x1000)]);
+        // Not written again: listed once, not at every later checkpoint.
+        api.queue(0x8000_1000, vec![5; 4096]);
+        let e = c.checkpoint("interval", 2, true);
+        assert!(e.restored.is_empty());
     }
 
     #[test]

@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 const MAX_FINDINGS: usize = 500;
+/// Most `Modified` runs one page reports before they are merged into one
+/// finding for the page.
+const MAX_PAGE_MODIFIED: usize = 64;
 const HEX_BYTES: usize = 16;
 const NOP: u32 = 0xd503_201f;
 
@@ -303,6 +306,30 @@ fn finding(gpa: u64, class: Class, old: &[u8], new: &[u8], map: Option<&KernelMa
     }
 }
 
+/// One difference on a page before it becomes a [`Finding`]: the bytes
+/// `start..end` of the page. Kept this small so every page can be
+/// classified in full while only the findings that are reported get their
+/// strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hit {
+    start: usize,
+    end: usize,
+    class: Class,
+}
+
+impl Hit {
+    fn finding(
+        &self,
+        gpa: u64,
+        old: &[u8; 4096],
+        new: &[u8; 4096],
+        map: Option<&KernelMap>,
+    ) -> Finding {
+        let (s, e) = (self.start, self.end);
+        finding(gpa + s as u64, self.class, &old[s..e], &new[s..e], map)
+    }
+}
+
 /// Maximal runs `[start, end)` of differing bytes.
 fn runs(old: &[u8; 4096], new: &[u8; 4096]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -353,8 +380,25 @@ pub fn page_findings_with(
     sites: Option<&PatchSites>,
     out: &mut Vec<(u64, Finding)>,
 ) {
+    for h in page_hits(arch, gpa, old, new, map, sites) {
+        out.push((gpa + h.start as u64, h.finding(gpa, old, new, map)));
+    }
+}
+
+/// The differences of one page, in the order they are found (see
+/// [`page_findings_with`]).
+fn page_hits(
+    arch: Arch,
+    gpa: u64,
+    old: &[u8; 4096],
+    new: &[u8; 4096],
+    map: Option<&KernelMap>,
+    sites: Option<&PatchSites>,
+) -> Vec<Hit> {
+    let mut out = Vec::new();
     if arch == Arch::X86_64 {
-        return page_findings_x86(gpa, old, new, map, sites, out);
+        page_hits_x86(gpa, old, new, map, sites, &mut out);
+        return out;
     }
     // End of the last word already reported as a self-patch: a flip whose
     // middle byte is unchanged splits into two runs in the same word.
@@ -376,28 +420,32 @@ pub fn page_findings_with(
             });
             if all {
                 for w in (ws..we).step_by(4) {
-                    let g = gpa + w as u64;
-                    let f = finding(g, Class::SelfPatch, &old[w..w + 4], &new[w..w + 4], map);
-                    out.push((g, f));
+                    out.push(Hit {
+                        start: w,
+                        end: w + 4,
+                        class: Class::SelfPatch,
+                    });
                 }
                 patched_end = we;
                 continue;
             }
         }
-        out.push((
-            start,
-            finding(start, Class::Modified, &old[s..e], &new[s..e], map),
-        ));
+        out.push(Hit {
+            start: s,
+            end: e,
+            class: Class::Modified,
+        });
     }
+    out
 }
 
-fn page_findings_x86(
+fn page_hits_x86(
     gpa: u64,
     old: &[u8; 4096],
     new: &[u8; 4096],
     map: Option<&KernelMap>,
     sites: Option<&PatchSites>,
-    out: &mut Vec<(u64, Finding)>,
+    out: &mut Vec<Hit>,
 ) {
     // End of the last instruction reported as a self-patch: a flip whose
     // middle bytes are unchanged splits into runs inside one instruction.
@@ -449,22 +497,52 @@ fn page_findings_x86(
                 })
             };
             if let Some((w, len)) = window {
-                let g = gpa + w as u64;
-                let f = finding(g, Class::SelfPatch, &old[w..w + len], &new[w..w + len], map);
-                out.push((g, f));
+                out.push(Hit {
+                    start: w,
+                    end: w + len,
+                    class: Class::SelfPatch,
+                });
                 patched_end = w + len;
                 continue;
             }
         }
-        out.push((
-            start,
-            finding(start, Class::Modified, &old[s..e], &new[s..e], map),
-        ));
+        out.push(Hit {
+            start: s,
+            end: e,
+            class: Class::Modified,
+        });
     }
 }
 
+/// Replaces the `Modified` hits of a page with one `Modified` hit from the
+/// first one's start to the last one's end, when there are more than
+/// [`MAX_PAGE_MODIFIED`]. Such a page was rewritten, not patched at a few
+/// places, and one finding says so without filling the report with runs.
+/// Self-patches are kept, so their count stays exact. `hits` is sorted by
+/// start and stays so.
+fn collapse_modified(hits: &mut Vec<Hit>) {
+    let modified = || hits.iter().filter(|h| h.class == Class::Modified);
+    if modified().count() <= MAX_PAGE_MODIFIED {
+        return;
+    }
+    let start = modified().map(|h| h.start).min().expect("counted above");
+    let end = modified().map(|h| h.end).max().expect("counted above");
+    hits.retain(|h| h.class != Class::Modified);
+    let at = hits.partition_point(|h| h.start < start);
+    hits.insert(
+        at,
+        Hit {
+            start,
+            end,
+            class: Class::Modified,
+        },
+    );
+}
+
 /// The outcome of a comparison. The verdict fields cover every finding,
-/// including those cut by the cap.
+/// including those cut by the cap. A page with more than
+/// [`MAX_PAGE_MODIFIED`] modified runs counts as one finding (see
+/// [`collapse_modified`]).
 #[derive(Debug)]
 pub struct CompareResult {
     /// Sorted by address, capped at 500 plus a final `… and N more` whose
@@ -505,8 +583,18 @@ pub fn compare_with(
     map: Option<&KernelMap>,
     sites: Option<&PatchSites>,
 ) -> CompareResult {
-    let mut found: Vec<(u64, Finding)> = Vec::new();
+    // Findings are counted as they are found, and only the first
+    // MAX_FINDINGS are turned into `Finding`s with their strings: a guest
+    // with kernel write can make every other byte of kernel text differ,
+    // millions of runs, and building them all before the cap took
+    // gigabytes. Pages come in address order and each page's hits are
+    // sorted, so the kept ones are the lowest addresses, as before.
+    let mut findings: Vec<Finding> = Vec::new();
     let mut restored = Vec::new();
+    let mut total = 0;
+    let mut any_modified = false;
+    let mut self_patch_sites = 0;
+    let mut cut_modified = false;
     for (&gpa, cur) in &state.pages {
         let Some(base) = baseline.page(gpa) else {
             continue;
@@ -515,29 +603,27 @@ pub fn compare_with(
             restored.push(address(gpa, map));
             continue;
         }
-        page_findings_with(arch, gpa, base, cur, map, sites, &mut found);
+        let mut hits = page_hits(arch, gpa, base, cur, map, sites);
+        hits.sort_by_key(|h| h.start);
+        collapse_modified(&mut hits);
+        for h in hits {
+            total += 1;
+            match h.class {
+                Class::Modified => any_modified = true,
+                Class::SelfPatch => self_patch_sites += 1,
+            }
+            if findings.len() < MAX_FINDINGS {
+                findings.push(h.finding(gpa, base, cur, map));
+            } else if h.class == Class::Modified {
+                cut_modified = true;
+            }
+        }
     }
-    found.sort_by_key(|(gpa, _)| *gpa);
-    let total = found.len();
-    let any_modified = found.iter().any(|(_, f)| f.class == Class::Modified);
-    let self_patch_sites = found
-        .iter()
-        .filter(|(_, f)| f.class == Class::SelfPatch)
-        .count();
-    let cut_class = if found
-        .iter()
-        .skip(MAX_FINDINGS)
-        .any(|(_, f)| f.class == Class::Modified)
-    {
+    let cut_class = if cut_modified {
         Class::Modified
     } else {
         Class::SelfPatch
     };
-    let mut findings: Vec<Finding> = found
-        .into_iter()
-        .take(MAX_FINDINGS)
-        .map(|(_, f)| f)
-        .collect();
     if total > MAX_FINDINGS {
         findings.push(Finding {
             region: Region::Other,
@@ -902,11 +988,43 @@ ffff800008011000 T bar\n";
 
     #[test]
     fn findings_are_capped() {
+        // Without a map the whole Image is the baseline: 20 pages, each
+        // with MAX_PAGE_MODIFIED one-byte runs (not merged), 1280 in all.
+        // A constant fill, so no changed word looks like a NOP or a branch.
+        let img = vec![1u8; 20 * 4096];
+        let b = Baseline::from_image_and_login(&img, LOAD, &BTreeMap::new(), None);
+        let mut state = State::default();
+        for i in 0..20u64 {
+            let mut p = [1u8; 4096];
+            for j in (0..MAX_PAGE_MODIFIED * 2).step_by(2) {
+                p[j] = 0xee;
+            }
+            state.pages.insert(LOAD + i * 0x1000, p);
+        }
+        let r = compare_for(Arch::Aarch64, &b, &state, None);
+        assert_eq!(
+            (r.total, r.any_modified, r.self_patch_sites),
+            (1280, true, 0)
+        );
+        let f = r.findings;
+        assert_eq!(f.len(), 501);
+        assert_eq!(f[500].symbol, "… and 780 more");
+        assert_eq!(f[500].class, Class::Modified);
+        assert_eq!(f[500].length, 0);
+        assert_eq!(f[500].before, "");
+        assert_eq!(f[500].after, "");
+        assert_eq!(f[0].address, format!("{LOAD:#x}"));
+        // 500 = 7 full pages of 64, then 52 into the eighth.
+        assert_eq!(f[499].address, format!("{:#x}", LOAD + 7 * 0x1000 + 51 * 2));
+    }
+
+    #[test]
+    fn a_page_of_many_modified_runs_is_one_finding() {
         let m = map();
         let img = image(6);
         let b = Baseline::from_image_and_login(&img, LOAD, &BTreeMap::new(), Some(&m));
         let mut state = State::default();
-        // Every other byte differs: 2048 ranges per page, 2 pages.
+        // Every other byte differs: 2048 runs per page, 2 pages.
         for (i, n) in [(0u64, 1u8), (1, 2)] {
             let mut p = [n; 4096];
             for j in (0..4096).step_by(2) {
@@ -914,14 +1032,68 @@ ffff800008011000 T bar\n";
             }
             state.pages.insert(LOAD + i * 0x1000, p);
         }
-        let f = compare_for(Arch::Aarch64, &b, &state, Some(&m)).findings;
-        assert_eq!(f.len(), 501);
-        assert_eq!(f[500].symbol, "… and 3596 more");
-        assert_eq!(f[500].length, 0);
-        assert_eq!(f[500].before, "");
-        assert_eq!(f[500].after, "");
+        let r = compare_for(Arch::Aarch64, &b, &state, Some(&m));
+        assert_eq!((r.total, r.any_modified, r.self_patch_sites), (2, true, 0));
+        let f = r.findings;
+        assert_eq!(f.len(), 2, "{f:#?}");
         assert_eq!(f[0].address, format!("{VA:#x}"));
-        assert_eq!(f[499].address, format!("{:#x}", VA + 998));
+        assert_eq!(f[0].class, Class::Modified);
+        assert_eq!(f[0].length, 4095);
+        assert_eq!(f[0].before, "01".repeat(HEX_BYTES));
+        assert_eq!(f[0].after, "ee01".repeat(HEX_BYTES / 2));
+        assert_eq!(f[1].address, format!("{:#x}", VA + 0x1000));
+    }
+
+    #[test]
+    fn merging_keeps_self_patches_and_order() {
+        let m = map();
+        // Words 0..4 flip NOP to B (self-patches); then 65 one-byte
+        // changes at the page's end, past them.
+        let (b, mut state) = nops_flipped(4);
+        let p = state.pages.get_mut(&LOAD).unwrap();
+        for k in 0..=MAX_PAGE_MODIFIED {
+            p[4095 - k * 8] ^= 0xff;
+        }
+        let r = compare_for(Arch::Aarch64, &b, &state, Some(&m));
+        let got: Vec<Class> = r.findings.iter().map(|f| f.class).collect();
+        assert_eq!(
+            got,
+            [&[Class::SelfPatch; 4][..], &[Class::Modified]].concat()
+        );
+        assert_eq!((r.total, r.self_patch_sites), (5, 4));
+        let first = 4095 - MAX_PAGE_MODIFIED * 8;
+        assert_eq!(r.findings[4].address, format!("{:#x}", VA + first as u64));
+        assert_eq!(r.findings[4].length, (4096 - first) as u64);
+        // One run fewer stays one finding per run.
+        let (b, mut state) = nops_flipped(0);
+        let p = state.pages.get_mut(&LOAD).unwrap();
+        for k in 0..MAX_PAGE_MODIFIED {
+            p[4095 - k * 8] ^= 0xff;
+        }
+        let r = compare_for(Arch::Aarch64, &b, &state, Some(&m));
+        assert_eq!(r.total, MAX_PAGE_MODIFIED);
+    }
+
+    #[test]
+    fn cut_findings_are_not_built() {
+        // Many pages fully rewritten: memory and findings stay bounded,
+        // and the verdict still counts them.
+        let img = vec![1u8; 999 * 4096];
+        let b = Baseline::from_image_and_login(&img, LOAD, &BTreeMap::new(), None);
+        let mut state = State::default();
+        for i in 0..999u64 {
+            let mut p = [1u8; 4096];
+            for j in (0..4096).step_by(2) {
+                p[j] = 0xfe;
+            }
+            state.pages.insert(LOAD + i * 0x1000, p);
+        }
+        let r = compare_for(Arch::X86_64, &b, &state, None);
+        assert_eq!(r.total, 999);
+        assert!(r.any_modified);
+        assert_eq!(r.findings.len(), 501);
+        assert_eq!(r.findings[500].symbol, "… and 499 more");
+        assert_eq!(r.findings[500].class, Class::Modified);
     }
 
     #[test]

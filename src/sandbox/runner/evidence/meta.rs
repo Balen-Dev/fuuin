@@ -128,7 +128,10 @@ pub const UNEXPECTED_END_EXIT: u8 = 3;
 /// The `end` block for a session that ended for `reason`, with
 /// Firecracker's exit status (if it had exited) and the analyst's last
 /// logged command. A guest that shut down is expected only after a
-/// shutdown command and with Firecracker exiting cleanly.
+/// shutdown command and with Firecracker exiting cleanly. `last_command`
+/// must be one the analyst typed (`Transcript::last_command`): a command
+/// read from a row the guest drew is the guest's word and passes as
+/// `None`, so a guest cannot make its own shutdown look expected.
 pub fn classify_end(
     reason: ExitReason,
     fc_status: Option<ExitStatus>,

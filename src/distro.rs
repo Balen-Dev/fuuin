@@ -125,6 +125,75 @@ pub fn missing(tools: &[(&str, Pkg)], exists: &dyn Fn(&str) -> bool) -> Vec<Pkg>
     out
 }
 
+/// Oldest e2fsprogs whose `debugfs` and `e2fsck` may parse a disk image the
+/// guest wrote. The disk comparison reads a fully guest-controlled ext4
+/// image as root, so older libext2fs releases (with their known bugs on
+/// crafted images) are refused rather than trusted.
+pub const E2FSPROGS_MIN: (u32, u32, u32) = (1, 47, 0);
+
+/// The libext2fs version in `debugfs -V` or `e2fsck -V` output (both print
+/// to stderr): the `Using EXT2FS Library version X.Y.Z` line, else the
+/// tool's own `debugfs X.Y.Z (date)` first line. The library is what
+/// parses the image, so it wins when both are present.
+pub fn parse_e2fsprogs_version(text: &str) -> Option<(u32, u32, u32)> {
+    fn triple(s: &str) -> Option<(u32, u32, u32)> {
+        let s = s.trim().trim_end_matches(',');
+        let mut it = s.splitn(3, '.');
+        let major = it.next()?.parse().ok()?;
+        let minor = it.next()?.parse().ok()?;
+        // A patch level is optional (`1.47`), and may carry a suffix such
+        // as `1.47.0-rc1` that does not change the release it belongs to.
+        let patch = match it.next() {
+            None => 0,
+            Some(p) => {
+                let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().ok()?
+            }
+        };
+        Some((major, minor, patch))
+    }
+    let lib = text.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("Using EXT2FS Library version ")
+            .and_then(|v| triple(v.split_whitespace().next()?))
+    });
+    lib.or_else(|| {
+        text.lines().find_map(|l| {
+            let mut t = l.split_whitespace();
+            matches!(t.next(), Some("debugfs" | "e2fsck"))
+                .then(|| triple(t.next()?))
+                .flatten()
+        })
+    })
+}
+
+/// `Ok(version)` when `debugfs -V` output shows e2fsprogs at least
+/// [`E2FSPROGS_MIN`], else the reason it is refused.
+pub fn e2fsprogs_check(version_output: &str) -> Result<String, String> {
+    let (a, b, c) = E2FSPROGS_MIN;
+    match parse_e2fsprogs_version(version_output) {
+        None => Err("could not read the e2fsprogs version from debugfs -V".into()),
+        Some(v) if v < E2FSPROGS_MIN => Err(format!(
+            "e2fsprogs {}.{}.{} is older than {a}.{b}.{c}",
+            v.0, v.1, v.2
+        )),
+        Some(v) => Ok(format!("{}.{}.{}", v.0, v.1, v.2)),
+    }
+}
+
+/// [`e2fsprogs_check`] on this machine's `debugfs -V`.
+pub fn e2fsprogs_on_host() -> Result<String, String> {
+    let out = std::process::Command::new("debugfs")
+        .arg("-V")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("debugfs -V could not run: {e}"))?;
+    let mut text = String::from_utf8_lossy(&out.stderr).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&out.stdout));
+    e2fsprogs_check(&text)
+}
+
 /// What UFW would do with forwarded packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UfwState {
@@ -220,6 +289,37 @@ mod tests {
         let exists = |t: &str| t != "debugfs" && t != "e2fsck";
         assert_eq!(missing(RUNNER_TOOLS, &exists), vec![Pkg::E2fsprogs]);
         assert!(missing(RUNNER_TOOLS, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn e2fsprogs_versions() {
+        // Ubuntu 24.04 (the Lima VM) and Homebrew, as printed to stderr.
+        let noble = "debugfs 1.47.0 (5-Feb-2023)\n\tUsing EXT2FS Library version 1.47.0\n";
+        assert_eq!(parse_e2fsprogs_version(noble), Some((1, 47, 0)));
+        assert_eq!(e2fsprogs_check(noble), Ok("1.47.0".into()));
+        let fsck =
+            "e2fsck 1.47.4 (6-Mar-2025)\n\tUsing EXT2FS Library version 1.47.4, 6-Mar-2025\n";
+        assert_eq!(parse_e2fsprogs_version(fsck), Some((1, 47, 4)));
+        // Ubuntu 22.04 ships 1.46.5: refused.
+        let jammy = "debugfs 1.46.5 (30-Dec-2021)\n\tUsing EXT2FS Library version 1.46.5\n";
+        assert_eq!(
+            e2fsprogs_check(jammy),
+            Err("e2fsprogs 1.46.5 is older than 1.47.0".into())
+        );
+        // The library version wins over the tool's own.
+        let mixed = "debugfs 1.47.1 (x)\n\tUsing EXT2FS Library version 1.46.6\n";
+        assert!(e2fsprogs_check(mixed).is_err());
+        assert_eq!(
+            parse_e2fsprogs_version("debugfs 1.48 (x)\n"),
+            Some((1, 48, 0))
+        );
+        assert_eq!(
+            parse_e2fsprogs_version("debugfs 1.47.2-rc1 (x)\n"),
+            Some((1, 47, 2))
+        );
+        assert_eq!(parse_e2fsprogs_version("debugfs: not found\n"), None);
+        assert!(e2fsprogs_check("").is_err());
+        assert!(e2fsprogs_check("debugfs 2.0.0 (x)").is_ok());
     }
 
     #[test]

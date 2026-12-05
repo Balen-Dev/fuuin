@@ -9,6 +9,11 @@
 //! times within [`DETACH_WINDOW`]), Firecracker exits, or a stop flag set by
 //! a signal handler is seen. The terminal is put in raw mode for the
 //! duration and restored by a guard on every path, including panics.
+//!
+//! The guest can still draw anything made of text and cursor movement,
+//! including a copy of the runner's own end screen. So the bridge shows a
+//! random session mark when the console opens and repeats it only when it
+//! really closes ([`HostTerm`]); the guest never sees the mark.
 
 use super::firecracker::Firecracker;
 use crate::ui::Look;
@@ -25,7 +30,8 @@ pub const DETACH_PRESSES: usize = 3;
 /// Window, from the first press, within which all presses must land.
 pub const DETACH_WINDOW: Duration = Duration::from_secs(2);
 
-/// Most bytes queued for the guest before host input is throttled.
+/// Most bytes queued for the guest. Host input is still read past it (so
+/// the detach key is always seen), but other bytes are then dropped.
 const GUEST_QUEUE_MAX: usize = 64 * 1024;
 /// Poll timeout; bounds how late a stop flag or guest exit is noticed.
 const POLL_MS: libc::c_int = 100;
@@ -199,6 +205,99 @@ const CSI_MAX: usize = 32;
 /// cannot blank the rest of the session.
 const SEQ_MAX: usize = 4096;
 
+/// What the bridge knows about the analyst's terminal and session before
+/// the guest prints anything.
+#[derive(Debug, Clone)]
+pub struct HostTerm {
+    /// Random per-session mark, shown when the console opens and again
+    /// when the runner really closes it. It is written only to the host
+    /// terminal, never to the guest or the transcript, and the guest
+    /// cannot query the terminal (the filter drops every report request),
+    /// so a fake end screen drawn by the guest cannot carry it.
+    pub mark: String,
+    /// Whether the terminal decodes UTF-8 ([`locale_is_utf8`]). When it
+    /// does not, only printable ASCII from the guest is passed.
+    pub utf8: bool,
+}
+
+impl HostTerm {
+    /// A fresh mark and the locale of this process.
+    pub fn detect() -> HostTerm {
+        let hex = crate::persona::random_hex(8);
+        HostTerm {
+            mark: format!("{}-{}", &hex[..4], &hex[4..]),
+            utf8: locale_is_utf8(|k| std::env::var(k).ok()),
+        }
+    }
+
+    /// Runner lines written when the console opens.
+    fn opening(&self, look: Look) -> Vec<u8> {
+        let mut out = note_line(
+            look,
+            &format!(
+                "Session mark {}. Only fuuin's own end of the console repeats it; \
+                 an end message without it was drawn by the guest.",
+                self.mark
+            ),
+        );
+        if !self.utf8 {
+            out.extend(note_line(
+                look,
+                "The terminal locale (LC_ALL, LC_CTYPE, LANG) is not UTF-8, so guest \
+                 characters outside ASCII are shown as ?.",
+            ));
+        }
+        out
+    }
+
+    /// Runner lines written when the console closes, on a line of their own.
+    fn closing(&self, look: Look, dropped: u64) -> Vec<u8> {
+        let mut out = b"\r\n".to_vec();
+        out.extend(note_line(
+            look,
+            &format!("Console closed by fuuin, session mark {}.", self.mark),
+        ));
+        if dropped > 0 {
+            out.extend(note_line(
+                look,
+                &format!(
+                    "{dropped} typed bytes were dropped because the guest was not reading its console."
+                ),
+            ));
+        }
+        out
+    }
+}
+
+/// One runner note, in raw-mode line ends.
+fn note_line(look: Look, msg: &str) -> Vec<u8> {
+    let mut out = crlf(&crate::ui::render_note_look(look, msg));
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// Whether the locale says the terminal decodes UTF-8: the first of
+/// `LC_ALL`, `LC_CTYPE` and `LANG` that is set and not empty (POSIX
+/// precedence) names a UTF-8 codeset (`en_US.UTF-8`, `C.utf8`, or macOS's
+/// bare `UTF-8`). Unset everywhere is the POSIX locale: not UTF-8.
+///
+/// This matters because a valid UTF-8 character can contain bytes
+/// 0x80..0x9f (U+06DD is `db 9d`). A terminal decoding an 8-bit charset
+/// reads such a byte as a C1 control (0x9d is OSC, 0x9b is CSI), which
+/// would bypass the escape allowlist.
+pub fn locale_is_utf8(get: impl Fn(&str) -> Option<String>) -> bool {
+    let Some(v) = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|k| get(k).filter(|v| !v.is_empty()))
+    else {
+        return false;
+    };
+    let v = v.to_ascii_lowercase();
+    let v = v.split('@').next().unwrap_or_default();
+    let codeset = v.rsplit('.').next().unwrap_or_default();
+    matches!(codeset, "utf-8" | "utf8")
+}
+
 /// Written to the host terminal whenever the bridge ends: default
 /// attributes and a visible cursor. Undoes the allowlisted SGR and `?25l`
 /// state the guest left behind.
@@ -247,9 +346,20 @@ pub struct EscapeFilter {
     /// Whether the last `?1049` sequence passed on was `h`: the host
     /// terminal is on the alternate screen.
     alt_screen: bool,
+    /// The terminal is not UTF-8: every non-ASCII character is shown as
+    /// `?`, so no byte of 0x80 or above reaches it.
+    ascii_only: bool,
 }
 
 impl EscapeFilter {
+    /// A filter for a terminal that decodes UTF-8 (`utf8`) or not.
+    pub fn for_terminal(utf8: bool) -> EscapeFilter {
+        EscapeFilter {
+            ascii_only: !utf8,
+            ..EscapeFilter::default()
+        }
+    }
+
     /// Whether the guest has put the host terminal on the alternate screen.
     pub fn alt_screen(&self) -> bool {
         self.alt_screen
@@ -323,7 +433,12 @@ impl EscapeFilter {
                     let bytes = &self.utf8[..self.utf8_len];
                     if let Ok(s) = std::str::from_utf8(bytes) {
                         // U+0080..U+009F are C1 controls in disguise.
-                        if !s.chars().all(|c| ('\u{80}'..='\u{9f}').contains(&c)) {
+                        let c1 = s.chars().all(|c| ('\u{80}'..='\u{9f}').contains(&c));
+                        if !c1 && self.ascii_only {
+                            // Its trailing bytes may be 8-bit C1 controls
+                            // to a terminal that does not decode UTF-8.
+                            out.push(b'?');
+                        } else if !c1 {
                             out.extend_from_slice(bytes);
                         }
                     }
@@ -747,23 +862,32 @@ pub fn bridge(
         guest_in: guest_in.as_fd().as_raw_fd(),
         guest_out: guest_out.as_fd().as_raw_fd(),
     };
-    shuttle_and_reset(fds, stop, boot, sink, hooks, || {
+    let term = HostTerm::detect();
+    shuttle_and_reset(fds, stop, boot, sink, hooks, &term, || {
         fc.try_wait().map(|s| s.is_some())
     })
     // `_raw` restores the terminal here; the pipes close after it.
 }
 
-/// [`shuttle`], then [`TERMINAL_RESET`] to the host on every outcome (still
-/// in raw mode, before any runner message), bounded to one second.
+/// The session mark line ([`HostTerm::opening`]), [`shuttle`], then
+/// [`TERMINAL_RESET`] and the closing line with the mark to the host on
+/// every outcome (still in raw mode, before any other runner message),
+/// bounded to one second.
 fn shuttle_and_reset(
     fds: Fds,
     stop: &AtomicBool,
     mut boot: Option<BootScreen>,
     sink: Option<&mut dyn ConsoleSink>,
     hooks: Option<&mut dyn ConsoleHooks>,
+    term: &HostTerm,
     guest_gone: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<ExitReason> {
-    let mut filter = EscapeFilter::default();
+    let look = boot.as_ref().map_or_else(crate::ui::look, |b| b.look);
+    write_all_host(fds.host_out, &term.opening(look), || {
+        stop.load(Ordering::SeqCst)
+    })?;
+    let mut filter = EscapeFilter::for_terminal(term.utf8);
+    let mut dropped = 0;
     let reason = shuttle_with(
         fds,
         stop,
@@ -772,6 +896,7 @@ fn shuttle_and_reset(
         hooks,
         guest_gone,
         &mut filter,
+        &mut dropped,
     );
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut tail = match &boot {
@@ -783,6 +908,7 @@ fn shuttle_and_reset(
     if filter.alt_screen() {
         tail.extend_from_slice(LEAVE_ALT_SCREEN);
     }
+    tail.extend(term.closing(look, dropped));
     let reset = write_all_host(fds.host_out, &tail, || Instant::now() > deadline);
     let reason = reason?;
     reset?;
@@ -951,11 +1077,35 @@ fn shuttle(
     guest_gone: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<ExitReason> {
     let mut filter = EscapeFilter::default();
-    shuttle_with(fds, stop, boot, sink, hooks, guest_gone, &mut filter)
+    let mut dropped = 0;
+    shuttle_with(
+        fds,
+        stop,
+        boot,
+        sink,
+        hooks,
+        guest_gone,
+        &mut filter,
+        &mut dropped,
+    )
 }
 
+/// Queues `n` copies of `b` for the guest, up to [`GUEST_QUEUE_MAX`];
+/// counts the rest in `dropped`.
+fn queue_capped(to_guest: &mut Vec<u8>, b: u8, n: usize, dropped: &mut u64) {
+    let room = GUEST_QUEUE_MAX.saturating_sub(to_guest.len());
+    let kept = n.min(room);
+    to_guest.extend(std::iter::repeat_n(b, kept));
+    *dropped += (n - kept) as u64;
+}
+
+const INPUT_DROPPED: &str = "The guest is not reading its console input, so typed input is \
+     being dropped. Ctrl-] three times still ends the session.";
+
 /// [`shuttle`] over the caller's `filter`, so the caller can ask it
-/// afterwards what state the guest left the host terminal in.
+/// afterwards what state the guest left the host terminal in. Typed bytes
+/// dropped because the guest queue was full are added to `dropped`.
+#[allow(clippy::too_many_arguments)]
 fn shuttle_with(
     fds: Fds,
     stop: &AtomicBool,
@@ -964,7 +1114,9 @@ fn shuttle_with(
     hooks: Option<&mut dyn ConsoleHooks>,
     mut guest_gone: impl FnMut() -> io::Result<bool>,
     filter: &mut EscapeFilter,
+    dropped: &mut u64,
 ) -> io::Result<ExitReason> {
+    let look = boot.as_deref().map_or_else(crate::ui::look, |b| b.look);
     let mut detach = DetachDetector::new(DETACH_WINDOW);
     let mut to_guest: Vec<u8> = Vec::new();
     let mut shown: Vec<u8> = Vec::with_capacity(8192);
@@ -1015,9 +1167,12 @@ fn shuttle_with(
         hooked.extend(hk.tick(Instant::now()));
         write_all_host(fds.host_out, &hooked, give_up)?;
         let held = detach.flush_expired(Instant::now());
-        to_guest.extend(std::iter::repeat_n(DETACH_BYTE, held));
+        queue_capped(&mut to_guest, DETACH_BYTE, held, dropped);
 
-        let want_host = host_open && to_guest.len() < GUEST_QUEUE_MAX;
+        // Host input is read even when the guest queue is full: a guest
+        // that stops draining its serial input must not stop the host
+        // from seeing the detach key. Bytes past the cap are dropped.
+        let want_host = host_open;
         let mut pfds = [
             libc::pollfd {
                 fd: if want_host { fds.host_in } else { -1 },
@@ -1100,6 +1255,7 @@ fn shuttle_with(
                 Some(0) => host_open = false,
                 Some(n) => {
                     let now = Instant::now();
+                    let dropped_before = *dropped;
                     for &b in &buf[..n] {
                         let before = detach.pending();
                         if detach.feed(b, now) {
@@ -1116,10 +1272,15 @@ fn shuttle_with(
                         } else {
                             before
                         };
-                        to_guest.extend(std::iter::repeat_n(DETACH_BYTE, released));
+                        queue_capped(&mut to_guest, DETACH_BYTE, released, dropped);
                         if b != DETACH_BYTE {
-                            to_guest.push(b);
+                            queue_capped(&mut to_guest, b, 1, dropped);
                         }
+                    }
+                    // Said once per session; the total is in the closing line.
+                    if dropped_before == 0 && *dropped > 0 {
+                        let notice = hk.framed(note_line(look, INPUT_DROPPED));
+                        write_all_host(fds.host_out, &notice, give_up)?;
                     }
                 }
                 None => {}
@@ -1904,14 +2065,18 @@ mod tests {
             guest_in: gin_w,
             guest_out: gout_r,
         };
+        let term = test_term(true);
+        let look = crate::ui::look();
         // Concealed text, hidden cursor, alternate screen, then the guest dies.
         write_fd(gout_w, b"\x1b[8m\x1b[?25l\x1b[?1049hbye").unwrap();
         let stop = AtomicBool::new(false);
-        let r = shuttle_and_reset(fds, &stop, None, None, None, || Ok(true)).unwrap();
+        let r = shuttle_and_reset(fds, &stop, None, None, None, &term, || Ok(true)).unwrap();
         assert_eq!(r, ExitReason::GuestExited);
-        let mut want = b"\x1b[8m\x1b[?25l\x1b[?1049hbye".to_vec();
+        let mut want = term.opening(look);
+        want.extend_from_slice(b"\x1b[8m\x1b[?25l\x1b[?1049hbye");
         want.extend_from_slice(TERMINAL_RESET);
         want.extend_from_slice(LEAVE_ALT_SCREEN);
+        want.extend(term.closing(look, 0));
         assert_eq!(read_avail(hout_r), want);
         // Also on the signal path. The guest never entered the alternate
         // screen here, so the host is not told to leave it: on a terminal
@@ -1919,22 +2084,218 @@ mod tests {
         // cursor (home when none was saved), and the runner's closing lines
         // would then be drawn over the console.
         let stop = AtomicBool::new(true);
-        let r = shuttle_and_reset(fds, &stop, None, None, None, || Ok(false)).unwrap();
+        let r = shuttle_and_reset(fds, &stop, None, None, None, &term, || Ok(false)).unwrap();
         assert_eq!(r, ExitReason::Signal);
-        assert_eq!(read_avail(hout_r), TERMINAL_RESET);
+        let mut want = TERMINAL_RESET.to_vec();
+        want.extend(term.closing(look, 0));
+        assert_eq!(read_avail(hout_r), want);
         assert!(find(TERMINAL_RESET, b"?1049").is_none());
         // Entered and left again by the guest itself: nothing to undo.
         write_fd(gout_w, b"\x1b[?1049hvi\x1b[?1049l").unwrap();
         let stop = AtomicBool::new(false);
-        let r = shuttle_and_reset(fds, &stop, None, None, None, || Ok(true)).unwrap();
+        let r = shuttle_and_reset(fds, &stop, None, None, None, &term, || Ok(true)).unwrap();
         assert_eq!(r, ExitReason::GuestExited);
-        let mut want = b"\x1b[?1049hvi\x1b[?1049l".to_vec();
+        let mut want = term.opening(look);
+        want.extend_from_slice(b"\x1b[?1049hvi\x1b[?1049l");
         want.extend_from_slice(TERMINAL_RESET);
+        want.extend(term.closing(look, 0));
         assert_eq!(read_avail(hout_r), want);
         for fd in [hin_r, hin_w, hout_r, hout_w, gin_r, gin_w, gout_r, gout_w] {
             // SAFETY: closing fds this test opened.
             unsafe { libc::close(fd) };
         }
+    }
+
+    fn test_term(utf8: bool) -> HostTerm {
+        HostTerm {
+            mark: "1a2b-3c4d".into(),
+            utf8,
+        }
+    }
+
+    #[test]
+    fn session_mark_is_random_and_only_on_runner_lines() {
+        let a = HostTerm::detect();
+        let b = HostTerm::detect();
+        assert_ne!(a.mark, b.mark);
+        assert_eq!(a.mark.len(), 9);
+        assert!(
+            a.mark.bytes().enumerate().all(|(i, c)| if i == 4 {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }),
+            "{}",
+            a.mark
+        );
+        let term = test_term(true);
+        for look in [Look::Plain, Look::Styled, Look::Rail] {
+            let open = String::from_utf8(term.opening(look)).unwrap();
+            assert!(open.contains("Session mark 1a2b-3c4d"), "{open:?}");
+            assert!(open.ends_with("\r\n"));
+            let close = String::from_utf8(term.closing(look, 0)).unwrap();
+            assert!(close.starts_with("\r\n") && close.ends_with("\r\n"));
+            assert!(close.contains("session mark 1a2b-3c4d"), "{close:?}");
+            assert!(!close.contains("dropped"));
+            let close = String::from_utf8(term.closing(look, 7)).unwrap();
+            assert!(close.contains("7 typed bytes were dropped"), "{close:?}");
+        }
+        assert!(!term.opening(Look::Plain).windows(5).any(|w| w == b"UTF-8"));
+        let open = String::from_utf8(test_term(false).opening(Look::Plain)).unwrap();
+        assert!(open.contains("not UTF-8"), "{open:?}");
+    }
+
+    #[test]
+    fn guest_drawn_end_screen_cannot_carry_the_mark() {
+        // A guest that clears the screen and draws the runner's end lines
+        // without the mark. The real end follows it with the mark, which
+        // neither the guest nor the transcript ever sees.
+        let (fds, [hin_w, hout_r, gin_r, gout_w]) = pipes();
+        set_nonblocking(fds.guest_out).unwrap();
+        let term = test_term(true);
+        let fake = b"\x1b[2J\x1b[H\x1b[2m\xe2\x94\x82\x1b[0m  Console closed by fuuin, session mark ????.\r\n";
+        write_fd(gout_w, fake).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut rec = Rec::default();
+        let r =
+            shuttle_and_reset(fds, &stop, None, Some(&mut rec), None, &term, || Ok(true)).unwrap();
+        assert_eq!(r, ExitReason::GuestExited);
+        let shown = read_avail(hout_r);
+        let text = String::from_utf8_lossy(&shown);
+        assert_eq!(text.matches("1a2b-3c4d").count(), 2, "{text:?}");
+        // The last mark comes after everything the guest drew.
+        let last = text.rfind("1a2b-3c4d").unwrap();
+        assert!(last > text.find("????").unwrap());
+        assert!(find(&rec.out, b"1a2b-3c4d").is_none());
+        assert!(rec.inp.is_empty());
+        assert!(read_avail(gin_r).is_empty());
+        close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
+    }
+
+    #[test]
+    fn host_input_is_read_and_detach_seen_when_the_guest_stops_reading() {
+        let (fds, [hin_w, hout_r, gin_r, gout_w]) = pipes();
+        // As in `bridge`; nothing ever reads `gin_r`, like a guest that
+        // stopped draining its serial input.
+        set_nonblocking(fds.guest_in).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            static STOP: AtomicBool = AtomicBool::new(false);
+            let mut filter = EscapeFilter::default();
+            let mut dropped = 0;
+            let r = shuttle_with(
+                fds,
+                &STOP,
+                None,
+                None,
+                None,
+                || Ok(false),
+                &mut filter,
+                &mut dropped,
+            );
+            let _ = tx.send((r.map_err(|e| e.to_string()), dropped));
+        });
+        // A paste far larger than the queue, the guest pipe and its buffer.
+        let paste = vec![b'x'; 1024 * 1024];
+        let writer = std::thread::spawn(move || {
+            let mut rest = &paste[..];
+            while !rest.is_empty() {
+                // SAFETY: writing from a valid buffer; `hin_w` is blocking.
+                let n = unsafe { libc::write(hin_w, rest.as_ptr().cast(), rest.len()) };
+                assert!(n > 0);
+                rest = &rest[n as usize..];
+            }
+            write_fd(hin_w, b"\x1d\x1d\x1d").unwrap();
+            hin_w
+        });
+        let (r, dropped) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the detach key was not seen");
+        assert_eq!(r.unwrap(), ExitReason::Detached);
+        let hin_w = writer.join().unwrap();
+        // Every typed byte was forwarded, left in the queue (at most the
+        // cap) or dropped and counted.
+        let forwarded = read_avail(gin_r).len() as u64;
+        let typed = 1024 * 1024;
+        assert!(dropped > 0);
+        assert!(dropped <= typed - forwarded, "{dropped} {forwarded}");
+        assert!(
+            dropped + forwarded + GUEST_QUEUE_MAX as u64 >= typed,
+            "{dropped} {forwarded}"
+        );
+        let shown = String::from_utf8(read_avail(hout_r)).unwrap();
+        assert_eq!(shown.matches("not reading its console input").count(), 1);
+        close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
+    }
+
+    #[test]
+    fn queue_cap_drops_and_counts() {
+        let mut q = vec![b'a'; GUEST_QUEUE_MAX - 2];
+        let mut dropped = 0;
+        queue_capped(&mut q, b'b', 1, &mut dropped);
+        queue_capped(&mut q, DETACH_BYTE, 3, &mut dropped);
+        assert_eq!(q.len(), GUEST_QUEUE_MAX);
+        assert_eq!(&q[GUEST_QUEUE_MAX - 2..], &[b'b', DETACH_BYTE]);
+        assert_eq!(dropped, 2);
+    }
+
+    #[test]
+    fn utf8_locale_detection() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        for (pairs, want) in [
+            (&[("LANG", "en_US.UTF-8")][..], true),
+            (&[("LANG", "C.utf8")][..], true),
+            (&[("LC_CTYPE", "UTF-8")][..], true),
+            (&[("LANG", "de_DE.UTF-8@euro")][..], true),
+            (&[("LANG", "en_US.ISO-8859-1")][..], false),
+            (&[("LANG", "C")][..], false),
+            (&[][..], false),
+            // LC_ALL wins over the others, LC_CTYPE over LANG.
+            (&[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")][..], false),
+            (&[("LC_CTYPE", "en_US.UTF-8"), ("LANG", "C")][..], true),
+            (&[("LC_CTYPE", "POSIX"), ("LANG", "en_US.UTF-8")][..], false),
+            // Set but empty does not count.
+            (&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")][..], true),
+        ] {
+            assert_eq!(locale_is_utf8(env(pairs)), want, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn non_utf8_terminal_gets_only_ascii() {
+        let ascii = |chunks: &[&[u8]]| {
+            let mut f = EscapeFilter::for_terminal(false);
+            let mut out = Vec::new();
+            for c in chunks {
+                f.feed(c, &mut out);
+            }
+            out
+        };
+        // U+06DD is `db 9d`: 0x9d is OSC to an 8-bit terminal.
+        assert_eq!(ascii(&[b"\xdb\x9d52.c.QQ==\x07"]), b"?52.c.QQ==\x07");
+        // U+06DB is `db 9b`: 0x9b is CSI.
+        assert_eq!(ascii(&[b"\xdb\x9b6n"]), b"?6n");
+        // Ordinary characters, split across feeds too, become one `?` each.
+        let s = "ünï 漢 🙂".as_bytes();
+        assert_eq!(ascii(&[s]), b"?n? ? ?");
+        assert_eq!(ascii(&[&s[..1], &s[1..]]), b"?n? ? ?");
+        // No byte of 0x80 or above ever passes.
+        let all: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        assert!(ascii(&[&all]).iter().all(|&b| b < 0x80));
+        // A UTF-8 terminal keeps today's behaviour: the character decodes
+        // back to a harmless printable mark there.
+        assert_eq!(filt(&[b"\xdb\x9d52.c.QQ==\x07"]), b"\xdb\x9d52.c.QQ==\x07");
+        assert_eq!(
+            EscapeFilter::for_terminal(true).ascii_only,
+            EscapeFilter::default().ascii_only
+        );
     }
 
     fn filt(chunks: &[&[u8]]) -> Vec<u8> {

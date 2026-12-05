@@ -21,7 +21,10 @@ pub const NATIVE_HEADROOM_MIB: u64 = 2048;
 /// Smallest tmpfs worth starting a session with (base rootfs plus slack).
 pub const MIN_SESSION_MIB: u64 = 768;
 
-/// Session tmpfs budget: host RAM minus MicroVM RAM minus headroom.
+/// Session tmpfs budget: available host RAM minus MicroVM RAM minus
+/// headroom. `host_mem_mib` is `MemAvailable`, not `MemTotal`, so memory
+/// the host already uses (the Lima or WSL userland, the analyst's own
+/// programs on native Linux) is never handed to the session.
 ///
 /// `None` when the result is below [`MIN_SESSION_MIB`].
 pub fn session_budget_mib(host_mem_mib: u64, vm_mem_mib: u64, headroom_mib: u64) -> Option<u64> {
@@ -31,11 +34,65 @@ pub fn session_budget_mib(host_mem_mib: u64, vm_mem_mib: u64, headroom_mib: u64)
     (budget >= MIN_SESSION_MIB).then_some(budget)
 }
 
-/// `MemTotal` from `/proc/meminfo` text, in MiB.
-pub fn parse_meminfo_total_mib(meminfo: &str) -> Option<u64> {
-    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+/// One `<key>:  <n> kB` line of `/proc/meminfo` text, in MiB.
+fn parse_meminfo_mib(meminfo: &str, key: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.split(':').next() == Some(key))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib / 1024)
+}
+
+/// `MemTotal` from `/proc/meminfo` text, in MiB.
+pub fn parse_meminfo_total_mib(meminfo: &str) -> Option<u64> {
+    parse_meminfo_mib(meminfo, "MemTotal")
+}
+
+/// `MemAvailable` from `/proc/meminfo` text, in MiB.
+pub fn parse_meminfo_available_mib(meminfo: &str) -> Option<u64> {
+    parse_meminfo_mib(meminfo, "MemAvailable")
+}
+
+/// How the session budget is shared between the session tmpfs and the
+/// memory check's snapshot tmpfs. The two together never exceed the
+/// budget, so the snapshot space is not extra RAM on top of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// Size of the session tmpfs.
+    pub session_mib: u64,
+    /// Size of the snapshot tmpfs, when the memory check gets one.
+    pub snap_mib: Option<u64>,
+}
+
+/// Splits `total_mib` (from [`session_budget_mib`]). With `want_snap` the
+/// snapshot tmpfs gets [`snap_cap_mib`], at most half the budget, and the
+/// session tmpfs the rest. When that leaves either side too small there
+/// is no snapshot space and the memory check is skipped.
+pub fn split_budget(total_mib: u64, guest_mib: u64, want_snap: bool) -> Budget {
+    let snap_mib = want_snap
+        .then(|| snap_cap_mib(total_mib, guest_mib))
+        .flatten()
+        .map(|c| c.min(total_mib / 2))
+        .filter(|c| *c >= MIN_SNAP_MIB && total_mib - c >= MIN_SESSION_MIB);
+    Budget {
+        session_mib: total_mib - snap_mib.unwrap_or(0),
+        snap_mib,
+    }
+}
+
+/// Session tmpfs space kept back from the guest disk for everything else
+/// in the session (kernel, sample disk, Firecracker's copy, the guest
+/// helper's socket folder).
+pub const DISK_RESERVE_MIB: u64 = 512;
+
+/// The size, in GiB, to grow the rootfs copy to: the asked `disk_gib`,
+/// cut to what the session tmpfs can back. A larger sparse disk would
+/// promise the guest space that exists only as host RAM the budget does
+/// not have. `None` when no whole GiB above the base image (`base_bytes`)
+/// fits: the copy then keeps its base size and is never truncated below it.
+pub fn disk_gib_for(disk_gib: u32, session_mib: u64, base_bytes: u64) -> Option<u32> {
+    let fits = session_mib.saturating_sub(DISK_RESERVE_MIB) / 1024;
+    let gib = u64::from(disk_gib).min(fits);
+    // `gib <= disk_gib`, so it always fits a u32.
+    (gib * 1024 * 1024 * 1024 > base_bytes).then_some(gib as u32)
 }
 
 /// Headroom for this host: Lima guests carry a cidata mount.
@@ -47,11 +104,13 @@ pub fn host_headroom_mib() -> u64 {
     }
 }
 
-/// Total RAM of this host in MiB.
-pub fn host_mem_mib() -> io::Result<u64> {
+/// RAM this host can still give out, in MiB (`MemAvailable`). There is
+/// no fallback to `MemTotal`: that would size the session from memory
+/// that is already in use.
+pub fn host_available_mib() -> io::Result<u64> {
     let text = fs::read_to_string("/proc/meminfo")?;
-    parse_meminfo_total_mib(&text)
-        .ok_or_else(|| io::Error::other("could not read MemTotal from /proc/meminfo"))
+    parse_meminfo_available_mib(&text)
+        .ok_or_else(|| io::Error::other("could not read MemAvailable from /proc/meminfo"))
 }
 
 /// `flock(fd, op)` as an `io::Result`.
@@ -186,8 +245,8 @@ pub fn lock_path(id: &str) -> PathBuf {
     Path::new(SESSION_ROOT).join(format!("{id}.lock"))
 }
 
-/// Whether session `id` is still running: its lock is held, or a process
-/// carries `--id <id>` (the jailer and Firecracker do).
+/// Whether session `id` is still running: its lock is held, or the
+/// session's own jailer or Firecracker still runs ([`proc_ids`]).
 pub fn is_live(id: &str) -> bool {
     is_live_at(&lock_path(id), id)
 }
@@ -216,8 +275,104 @@ pub fn cmdline_id(cmdline: &[u8]) -> Option<String> {
     None
 }
 
-/// Every `--id` value on a running process's command line.
-pub fn proc_ids() -> Vec<String> {
+/// Folder inside a session directory that the jailer builds its chroot in
+/// (`<session>/jail/firecracker/<id>/root`).
+pub const JAIL_DIR: &str = "jail";
+
+/// The copy of Firecracker the jailer places in session `id`'s chroot,
+/// which is what that session's Firecracker process executes. It lives in
+/// the root-only session tmpfs, so no other user can run it.
+pub fn jail_exec_copy(id: &str) -> PathBuf {
+    let exe = Path::new(super::FIRECRACKER_BIN)
+        .file_name()
+        .unwrap_or_default();
+    Path::new(SESSION_ROOT)
+        .join(id)
+        .join(JAIL_DIR)
+        .join("firecracker")
+        .join(id)
+        .join("root")
+        .join(exe)
+}
+
+/// Every value of the `key:` line of `/proc/<pid>/status` text (`Uid`,
+/// `Gid`: real, effective, saved, filesystem; `Groups`: supplementary).
+pub fn status_ids(status: &str, key: &str) -> Vec<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+        .map(|rest| {
+            rest.split_whitespace()
+                .filter_map(|v| v.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A file's identity (device, inode).
+pub type FileId = (u64, u64);
+
+/// What a process looks like to the liveness scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcView {
+    /// The `Uid:` values of its status (real, effective, saved, fs).
+    pub uids: Vec<u32>,
+    /// Identity of the file it executes (`/proc/<pid>/exe`, followed).
+    pub exe: Option<FileId>,
+    /// Its `--id` argument.
+    pub id: Option<String>,
+}
+
+/// The session id `p` may vouch for, or `None` when it is not one of
+/// Fuuin's own processes. Anyone can put `--id <id>` on a command line,
+/// so the argument alone proves nothing: the process must also be
+/// - the jailer: every uid root, executing `jailer` (the configured
+///   binary, root-owned), or
+/// - that session's Firecracker: every uid the jail uid, executing the
+///   copy in that session's root-only chroot (`exec_copy(id)`).
+///
+/// The id must be a 12-hex session id, so it cannot steer `exec_copy`
+/// to a path outside `/run/fuuin`. Executables are compared by device
+/// and inode, which `/proc/<pid>/exe` gives whatever mount namespace the
+/// process is in.
+pub fn vouched_id(
+    p: &ProcView,
+    jail_uid: u32,
+    jailer: Option<FileId>,
+    exec_copy: &dyn Fn(&str) -> Option<FileId>,
+) -> Option<String> {
+    let id = p.id.as_deref()?;
+    if !(id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+        return None;
+    }
+    let exe = p.exe?;
+    let all = |uid: u32| !p.uids.is_empty() && p.uids.iter().all(|u| *u == uid);
+    let ours = (all(0) && jailer == Some(exe)) || (all(jail_uid) && exec_copy(id) == Some(exe));
+    ours.then(|| id.to_string())
+}
+
+fn file_id(path: &Path) -> Option<FileId> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// [`ProcView`] of the process at `/proc/<pid>`; `None` once it is gone.
+pub fn proc_view(dir: &Path) -> Option<(ProcView, String)> {
+    let status = fs::read_to_string(dir.join("status")).ok()?;
+    let id = fs::read(dir.join("cmdline"))
+        .ok()
+        .and_then(|c| cmdline_id(&c));
+    Some((
+        ProcView {
+            uids: status_ids(&status, "Uid"),
+            exe: file_id(&dir.join("exe")),
+            id,
+        },
+        status,
+    ))
+}
+
+/// `/proc/<pid>` of every process.
+pub fn proc_dirs() -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -227,12 +382,35 @@ pub fn proc_ids() -> Vec<String> {
                 .to_str()
                 .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
         })
-        .filter_map(|e| fs::read(e.path().join("cmdline")).ok())
-        .filter_map(|c| cmdline_id(&c))
+        .map(|e| e.path())
         .collect()
 }
 
-/// Whether a process's command line contains `--id <id>`.
+/// The session id the process seen as `view` vouches for
+/// ([`vouched_id`]), checked against the configured jailer and the
+/// session's chroot copy of Firecracker.
+pub fn vouched_id_of(view: &ProcView) -> Option<String> {
+    vouched_id(
+        view,
+        super::firecracker::JAIL_UID,
+        file_id(Path::new(super::JAILER_BIN)),
+        &|id| file_id(&jail_exec_copy(id)),
+    )
+}
+
+/// The session ids of every running jailer or Firecracker of Fuuin's
+/// ([`vouched_id`]). A process another user started with `--id <id>` on
+/// its command line is not counted, so it cannot keep a dead session's
+/// tmpfs, tap or cgroup from being swept.
+pub fn proc_ids() -> Vec<String> {
+    proc_dirs()
+        .iter()
+        .filter_map(|d| proc_view(d))
+        .filter_map(|(v, _)| vouched_id_of(&v))
+        .collect()
+}
+
+/// Whether session `id`'s own jailer or Firecracker still runs.
 pub fn proc_has_id(id: &str) -> bool {
     proc_ids().iter().any(|p| p == id)
 }
@@ -287,6 +465,8 @@ pub struct Session {
     id: String,
     dir: PathBuf,
     size_mib: u64,
+    /// The snapshot tmpfs's share of the budget, if it has one.
+    snap_mib: Option<u64>,
     /// Mounts inside the session (the snapshot tmpfs), unmounted first.
     inner_mounts: Vec<PathBuf>,
     mounted: bool,
@@ -297,8 +477,11 @@ pub struct Session {
 }
 
 impl Session {
-    /// Creates `/run/fuuin/<id>` and mounts a `mode=0700` tmpfs of `size_mib`.
-    pub fn create(size_mib: u64) -> io::Result<Session> {
+    /// Creates `/run/fuuin/<id>` and mounts a `mode=0700` tmpfs of the
+    /// budget's session share. Its snapshot share is kept for
+    /// [`Session::snap_mib`].
+    pub fn create(budget: Budget) -> io::Result<Session> {
+        let size_mib = budget.session_mib;
         let mut root = fs::DirBuilder::new();
         root.recursive(true).mode(0o700);
         root.create(SESSION_ROOT)?;
@@ -314,6 +497,7 @@ impl Session {
             id,
             dir,
             size_mib,
+            snap_mib: budget.snap_mib,
             inner_mounts: Vec::new(),
             mounted: false,
             dir_exists: true,
@@ -344,6 +528,12 @@ impl Session {
     /// Size of the session tmpfs (the session budget), in MiB.
     pub fn size_mib(&self) -> u64 {
         self.size_mib
+    }
+
+    /// Size the snapshot tmpfs may take, set aside from the budget when
+    /// the session was sized; `None` when there is no room for one.
+    pub fn snap_mib(&self) -> Option<u64> {
+        self.snap_mib
     }
 
     /// Records a mount inside the session directory so teardown unmounts
@@ -490,8 +680,153 @@ mod tests {
 
     #[test]
     fn meminfo_parse() {
-        let text = "MemTotal:       12219392 kB\nMemFree:        10701020 kB\n";
+        let text = "MemTotal:       12219392 kB\nMemFree:        10701020 kB\n\
+                    MemAvailable:    6291456 kB\n";
         assert_eq!(parse_meminfo_total_mib(text), Some(11933));
         assert_eq!(parse_meminfo_total_mib("MemFree: 1 kB\n"), None);
+        // The budget is sized from what is available, not the total.
+        assert_eq!(parse_meminfo_available_mib(text), Some(6 * GIB));
+        assert_eq!(parse_meminfo_available_mib("MemTotal: 1 kB\n"), None);
+        // A key is matched whole, not by prefix.
+        assert_eq!(
+            parse_meminfo_available_mib("MemAvailableX: 2048 kB\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn snapshot_space_comes_out_of_the_budget() {
+        // No memory check: the session gets it all.
+        assert_eq!(
+            split_budget(9 * GIB, 2 * GIB, false),
+            Budget {
+                session_mib: 9 * GIB,
+                snap_mib: None
+            }
+        );
+        // With it: the guest's RAM, and the two add up to the budget.
+        let b = split_budget(9 * GIB, 2 * GIB, true);
+        assert_eq!(b.snap_mib, Some(2 * GIB));
+        assert_eq!(b.session_mib + b.snap_mib.unwrap(), 9 * GIB);
+        // Never more than half the budget.
+        let b = split_budget(3 * GIB, 2 * GIB, true);
+        assert_eq!(b.snap_mib, Some(1536));
+        assert_eq!(b.session_mib, 1536);
+        // Too little for both: no snapshot space, the session keeps all.
+        assert_eq!(
+            split_budget(MIN_SESSION_MIB + 100, 2 * GIB, true),
+            Budget {
+                session_mib: MIN_SESSION_MIB + 100,
+                snap_mib: None
+            }
+        );
+        for total in [MIN_SESSION_MIB, 1000, 1536, 2000, 5000, 20_000] {
+            let b = split_budget(total, 4 * GIB, true);
+            assert_eq!(b.session_mib + b.snap_mib.unwrap_or(0), total);
+            assert!(b.session_mib >= MIN_SESSION_MIB);
+            assert!(b.snap_mib.is_none_or(|s| s >= MIN_SNAP_MIB));
+        }
+    }
+
+    #[test]
+    fn guest_disk_is_cut_to_the_session() {
+        let base = 256 * 1024 * 1024;
+        // Plenty of room: as asked.
+        assert_eq!(disk_gib_for(16, 20 * GIB, base), Some(16));
+        // 9 GiB session: 8 GiB after the reserve.
+        assert_eq!(disk_gib_for(16, 9 * GIB, base), Some(8));
+        // Not even one GiB fits: left at the base size, never truncated.
+        assert_eq!(disk_gib_for(16, 1200, base), None);
+        // A base image of a whole GiB is not grown to the same size.
+        assert_eq!(disk_gib_for(16, 1536, 1024 * 1024 * 1024), None);
+        assert_eq!(disk_gib_for(0, 20 * GIB, base), None);
+    }
+
+    #[test]
+    fn status_id_lines() {
+        let st = "Name:\tfirecracker\nUid:\t60500\t60500\t60500\t60500\n\
+                  Gid:\t60500\t60500\t60500\t60500\nGroups:\t27 100\n";
+        assert_eq!(status_ids(st, "Uid"), [60500; 4]);
+        assert_eq!(status_ids(st, "Groups"), [27, 100]);
+        assert!(status_ids(st, "Gi").is_empty());
+        assert!(status_ids("Groups:\n", "Groups").is_empty());
+    }
+
+    #[test]
+    fn only_fuuins_own_processes_vouch_for_a_session() {
+        let id = "a1b2c3d4e5f6";
+        let jailer = Some((1, 10));
+        let copy = (2, 20);
+        let exec_copy = |i: &str| (i == id).then_some(copy);
+        let view = |uid: u32, exe: (u64, u64), id: &str| ProcView {
+            uids: vec![uid; 4],
+            exe: Some(exe),
+            id: Some(id.to_string()),
+        };
+        let vouch = |p: &ProcView| vouched_id(p, 60500, jailer, &exec_copy);
+
+        // The jailer as root, and the session's Firecracker as the jail uid.
+        assert_eq!(vouch(&view(0, (1, 10), id)), Some(id.to_string()));
+        assert_eq!(vouch(&view(60500, copy, id)), Some(id.to_string()));
+
+        // Any other user's process with `--id <id>` in its argv.
+        assert_eq!(vouch(&view(1000, (9, 9), id)), None);
+        assert_eq!(vouch(&view(1000, (1, 10), id)), None);
+        // Root running something else (a shell given `--id`).
+        assert_eq!(vouch(&view(0, (9, 9), id)), None);
+        // The jail uid running the jailer or another session's copy.
+        assert_eq!(vouch(&view(60500, (1, 10), id)), None);
+        assert_eq!(vouch(&view(60500, copy, "0123456789ab")), None);
+        // Mixed uids (a setuid helper) are not root or the jail uid.
+        let mut mixed = view(0, (1, 10), id);
+        mixed.uids = vec![1000, 0, 0, 0];
+        assert_eq!(vouch(&mixed), None);
+        // No readable exe, no uids, no id, or an id that is not a session id.
+        let mut no_exe = view(0, (1, 10), id);
+        no_exe.exe = None;
+        assert_eq!(vouch(&no_exe), None);
+        let mut no_uids = view(0, (1, 10), id);
+        no_uids.uids.clear();
+        assert_eq!(vouch(&no_uids), None);
+        let mut no_id = view(0, (1, 10), id);
+        no_id.id = None;
+        assert_eq!(vouch(&no_id), None);
+        let traversal = |i: &str| {
+            assert!(!i.contains('/'), "path built from {i:?}");
+            Some(copy)
+        };
+        let p = view(60500, copy, "../../../tmp");
+        assert_eq!(vouched_id(&p, 60500, jailer, &traversal), None);
+        assert_eq!(vouch(&view(0, (1, 10), "A1B2C3D4E5F6")), None);
+    }
+
+    #[test]
+    fn exec_copy_is_inside_the_session_chroot() {
+        assert_eq!(
+            jail_exec_copy("a1b2c3d4e5f6"),
+            Path::new("/run/fuuin/a1b2c3d4e5f6/jail/firecracker/a1b2c3d4e5f6/root/firecracker")
+        );
+    }
+
+    #[test]
+    fn a_decoy_with_the_id_in_its_argv_does_not_keep_a_session_live() {
+        // Any user can run a process whose command line carries
+        // `--id <id>`; it must not make a dead session look live.
+        let id = "fedcba987654";
+        let mut decoy = Command::new("sh")
+            .args(["-c", "sleep 30", "sh", "--id", id])
+            .spawn()
+            .unwrap();
+        let cmdline = fs::read(format!("/proc/{}/cmdline", decoy.id()));
+        if let Ok(c) = &cmdline {
+            // Linux: the scan sees the argument, and still does not count it.
+            assert_eq!(cmdline_id(c).as_deref(), Some(id));
+        }
+        assert!(!proc_has_id(id));
+        let d = lock_scratch("decoy");
+        assert!(!is_live_at(&d.join(format!("{id}.lock")), id));
+        let _ = decoy.kill();
+        let _ = decoy.wait();
+        let _ = fs::remove_dir_all(&d);
     }
 }

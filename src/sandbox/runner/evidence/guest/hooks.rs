@@ -35,6 +35,17 @@ pub const CHECKPOINT_NO_VM: &str = "skipped: Firecracker is not running";
 /// `guest.json.shutdown.checkpoint` for a request that came in while the
 /// session was detaching (the detach checkpoint follows).
 pub const CHECKPOINT_AT_DETACH: &str = "skipped: requested while detaching";
+/// `guest.json.shutdown.checkpoint` for a request refused because earlier
+/// `guest_shutdown` checkpoints failed (see [`SHUTDOWN_RETRY_GAP`]).
+pub const CHECKPOINT_REPEATED: &str = "skipped: repeated request after a failed checkpoint";
+
+/// After a failed `guest_shutdown` checkpoint, the next request in this
+/// long is acked without one. Each attempt pauses and may snapshot the
+/// VM, and a guest can send `shutdown` as often as it likes.
+const SHUTDOWN_RETRY_GAP: Duration = Duration::from_secs(30);
+/// Failed `guest_shutdown` checkpoints after which no more are tried in
+/// the session: the first attempt and one retry.
+const MAX_FAILED_SHUTDOWN_CHECKPOINTS: u32 = 2;
 
 /// The host's answer to a `shutdown` request.
 const ACK_SHUTDOWN: &str = r#"{"c":"ack","what":"shutdown"}"#;
@@ -78,7 +89,13 @@ pub(crate) struct PendingAck {
 }
 
 impl State {
+    /// Queues `e` unless the same event is already waiting: a burst of
+    /// identical requests (a guest repeating `shutdown`) is answered once
+    /// per drain, not once per line.
     pub(crate) fn push_event(&mut self, e: &str) {
+        if self.events.iter().any(|q| q == e) {
+            return;
+        }
         if self.events.len() >= MAX_EVENTS {
             self.events.pop_front();
         }
@@ -91,6 +108,11 @@ impl State {
 pub(crate) struct WriteHalf {
     pub(crate) generation: u64,
     pub(crate) stream: Option<UnixStream>,
+    /// A write to this connection failed (most often its timeout: a guest
+    /// that stopped reading). Nothing more is written to it until a new
+    /// connection is installed, so a stalled guest costs one timeout, not
+    /// one per line the host would send.
+    pub(crate) stalled: bool,
 }
 
 /// A cloneable handle on the guest channel.
@@ -119,6 +141,7 @@ impl GuestHandle {
             }
             o.generation = generation;
             o.stream = stream;
+            o.stalled = false;
         }
         let mut st = self.state();
         st.generation = generation;
@@ -126,19 +149,27 @@ impl GuestHandle {
     }
 
     /// Writes one line on connection `generation`; false if that is no
-    /// longer the current connection or the write failed.
+    /// longer the current connection, an earlier write to it failed, or
+    /// this write failed (which marks it stalled).
     pub(crate) fn send_on(&self, generation: u64, line: &str) -> bool {
         let mut b = Vec::with_capacity(line.len() + 1);
         b.extend_from_slice(line.as_bytes());
         b.push(b'\n');
         let mut o = self.out();
-        if o.generation != generation {
+        if o.generation != generation || o.stalled {
             return false;
         }
-        match o.stream.as_mut() {
-            Some(s) => s.write_all(&b).and_then(|()| s.flush()).is_ok(),
-            None => false,
+        let Some(s) = o.stream.as_mut() else {
+            return false;
+        };
+        let ok = s.write_all(&b).and_then(|()| s.flush()).is_ok();
+        if !ok {
+            // A partial line may be in the socket now, and a guest that
+            // stopped reading would hold every later write for the full
+            // timeout on the console bridge thread.
+            o.stalled = true;
         }
+        ok
     }
 
     /// Whether a helper is connected and has had the host hello.
@@ -289,18 +320,13 @@ impl GuestHandle {
 
     /// Drains events: true if one was `synced`; a `shutdown` is acked.
     fn drain_for_sync(&self) -> bool {
-        let mut synced = false;
-        for e in self.take_events() {
-            match e.as_str() {
-                "synced" => synced = true,
-                "shutdown" => {
-                    self.ack_shutdown();
-                    self.state().detach_shutdown = true;
-                }
-                _ => {}
-            }
+        let events = self.take_events();
+        // One ack answers any number of requests in this drain.
+        if events.iter().any(|e| e == "shutdown") {
+            self.ack_shutdown();
+            self.state().detach_shutdown = true;
         }
-        synced
+        events.iter().any(|e| e == "synced")
     }
 
     /// Whether [`GuestHandle::sync_at_detach`] acked a `shutdown` (once).
@@ -370,8 +396,10 @@ pub struct GuestOutcome {
 /// ([`ConsoleHooks::on_poll`]). A `shutdown` request gets a
 /// `guest_shutdown` checkpoint (see [`MemoryHooks::guest_shutdown`]) and
 /// then the ack; with no memory check, or with Firecracker gone, the ack is
-/// immediate. Stray `synced` answers are dropped. Nothing here waits on
-/// the guest: the helper's own 20 s wait bounds a slow checkpoint.
+/// immediate. After a failed checkpoint, later requests are acked without
+/// one for a while ([`ShutdownRetries`]). Stray `synced` answers are
+/// dropped. Nothing here waits on the guest: the helper's own 20 s wait
+/// bounds a slow checkpoint.
 pub struct GuestHooks<'c, 'a> {
     memory: Option<MemoryHooks<'c, 'a>>,
     guest: GuestHandle,
@@ -380,6 +408,45 @@ pub struct GuestHooks<'c, 'a> {
     clock: fn() -> i64,
     shutdown: Option<ShutdownRecord>,
     login: Option<i64>,
+    retries: ShutdownRetries,
+}
+
+/// Bounds `guest_shutdown` checkpoints after failures: at most
+/// [`MAX_FAILED_SHUTDOWN_CHECKPOINTS`] in the session, at least `gap`
+/// apart. A successful one is not limited here: a repeat with nothing in
+/// between is already skipped without a pause by the checkpointer.
+#[derive(Debug)]
+struct ShutdownRetries {
+    failed: u32,
+    /// When the last failed one ended.
+    last_failed: Option<Instant>,
+    gap: Duration,
+}
+
+impl ShutdownRetries {
+    fn new(gap: Duration) -> ShutdownRetries {
+        ShutdownRetries {
+            failed: 0,
+            last_failed: None,
+            gap,
+        }
+    }
+
+    /// Whether a checkpoint may be tried at `now`.
+    fn allowed(&self, now: Instant) -> bool {
+        self.failed < MAX_FAILED_SHUTDOWN_CHECKPOINTS
+            && self
+                .last_failed
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.gap)
+    }
+
+    /// Records a checkpoint's result (`done` or `skipped: <why>`) at `now`.
+    fn note(&mut self, result: &str, now: Instant) {
+        if result.starts_with("skipped:") && result != CHECKPOINT_ALREADY_TAKEN {
+            self.failed += 1;
+            self.last_failed = Some(now);
+        }
+    }
 }
 
 impl<'c, 'a> GuestHooks<'c, 'a> {
@@ -399,6 +466,7 @@ impl<'c, 'a> GuestHooks<'c, 'a> {
             clock: crate::clock::now_secs,
             shutdown: None,
             login: None,
+            retries: ShutdownRetries::new(SHUTDOWN_RETRY_GAP),
         }
     }
 
@@ -417,10 +485,18 @@ impl<'c, 'a> GuestHooks<'c, 'a> {
         // The boot that asked, before a snapshot can bring another hello.
         let boot = self.guest.boot();
         let before = self.guest.snapshots();
+        let allowed = self.retries.allowed(Instant::now());
         let (out, checkpoint) = match self.memory.as_mut() {
             None => (Vec::new(), CHECKPOINT_NOT_NEEDED.to_string()),
             Some(_) if !(self.alive)() => (Vec::new(), CHECKPOINT_NO_VM.to_string()),
-            Some(m) => m.guest_shutdown(),
+            // After a failure the checkpointer would pause (and maybe
+            // snapshot) again for every request; bounded here instead.
+            Some(_) if !allowed => (Vec::new(), CHECKPOINT_REPEATED.to_string()),
+            Some(m) => {
+                let (out, result) = m.guest_shutdown();
+                self.retries.note(&result, Instant::now());
+                (out, result)
+            }
         };
         // Only a snapshot resets the channel; a checkpoint skipped before
         // the pause (no baseline, no space, already taken) does not.
@@ -471,13 +547,12 @@ impl ConsoleHooks for GuestHooks<'_, '_> {
     }
 
     fn on_poll(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
-        for e in self.guest.take_events() {
-            if e == "shutdown" {
-                out.extend(self.guest_shutdown());
-            }
+        // At most one checkpoint and one ack per drain, however many
+        // requests the guest queued since the last poll.
+        if self.guest.take_events().iter().any(|e| e == "shutdown") {
+            return self.guest_shutdown();
         }
-        out
+        Vec::new()
     }
 }
 
@@ -526,6 +601,82 @@ mod tests {
         assert_eq!(sd.checkpoint, "not needed");
         assert!(sd.requested > 0);
         assert!(out.login.is_some(), "the login time is kept");
+    }
+
+    /// A guest repeating `shutdown` gets one ack per drain, not one per
+    /// line: each ack can stall the console bridge on a guest that stopped
+    /// reading.
+    #[test]
+    fn repeated_shutdown_requests_are_acked_once_per_drain() {
+        let (h, mut peer) = pair();
+        let mut hooks = GuestHooks::new(None, h.clone(), Box::new(|| true));
+        for _ in 0..50 {
+            h.state().push_event("shutdown");
+        }
+        h.state().push_event("synced");
+        h.state().push_event("shutdown");
+        assert_eq!(h.state().events.len(), 2, "duplicates are not queued");
+        assert!(hooks.on_poll().is_empty());
+        assert_eq!(read_line(&mut peer), ACK_SHUTDOWN);
+        peer.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut more = String::new();
+        assert!(peer.read_line(&mut more).is_err(), "second ack: {more:?}");
+    }
+
+    /// After one failed write (a guest that stopped reading), nothing more
+    /// is written to that connection, so each later send costs nothing;
+    /// a new connection starts clean.
+    #[test]
+    fn a_failed_write_marks_the_connection_stalled() {
+        let (host, _guest) = UnixStream::pair().unwrap();
+        host.set_write_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let h = GuestHandle::default();
+        h.install(1, Some(host));
+        h.state().hello_sent = true;
+        // Far more than the socket buffer holds, with nobody reading.
+        let big = "x".repeat(8 << 20);
+        assert!(!h.send_on(1, &big));
+        let start = Instant::now();
+        for _ in 0..20 {
+            assert!(!h.ack_shutdown());
+            assert!(!h.request_sync());
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "a stalled connection was written to again"
+        );
+        let (host2, guest2) = UnixStream::pair().unwrap();
+        guest2
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        h.install(2, Some(host2));
+        h.state().hello_sent = true;
+        assert!(h.ack_shutdown());
+        assert_eq!(read_line(&mut BufReader::new(guest2)), ACK_SHUTDOWN);
+    }
+
+    #[test]
+    fn failed_shutdown_checkpoints_are_retried_once_after_a_gap() {
+        let gap = Duration::from_secs(30);
+        let t0 = Instant::now();
+        let mut r = ShutdownRetries::new(gap);
+        assert!(r.allowed(t0));
+        // A success or a repeat already covered is not limited.
+        r.note("done", t0);
+        r.note(CHECKPOINT_ALREADY_TAKEN, t0);
+        assert!(r.allowed(t0));
+        r.note("skipped: no space for the snapshot", t0);
+        assert!(!r.allowed(t0), "right after a failure");
+        assert!(!r.allowed(t0 + gap - Duration::from_millis(1)));
+        assert!(r.allowed(t0 + gap), "one retry after the gap");
+        r.note("skipped: the snapshot failed", t0 + gap);
+        // Two failures: no more, however long it waits.
+        assert!(!r.allowed(t0 + gap * 100));
+        assert_eq!(SHUTDOWN_RETRY_GAP, gap);
+        assert_eq!(MAX_FAILED_SHUTDOWN_CHECKPOINTS, 2);
     }
 
     #[test]

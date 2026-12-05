@@ -1,8 +1,13 @@
 //! Startup sweep: removes what crashed sessions left behind.
 //!
 //! Runs as root, first thing in every session. Liveness: a session id is
-//! live while its `/run/fuuin/<id>.lock` is held, or while a process
-//! carries `--id <id>` ([`session::is_live`]). Only dead ids are touched.
+//! live while its `/run/fuuin/<id>.lock` is held, or while its own jailer
+//! or Firecracker still runs ([`session::is_live`]). A process counts as
+//! that only when it runs the root-owned jailer as root, or the session's
+//! chroot copy of Firecracker as the jail uid ([`session::vouched_id`]):
+//! any user can put `--id <id>` on a command line, and must not be able
+//! to keep a dead session's RAM or tap alive that way. Only dead ids are
+//! touched.
 //! In order: dead session mounts, dead taps with their firewall rules,
 //! `ip_forward` once no tap remains, dead jailer cgroups, stale `/dev/shm`
 //! staging and password entries. Every removal is one note; every failure
@@ -146,8 +151,9 @@ pub fn is_stale_shm(name: &str, mtime: u64, now: u64) -> bool {
 }
 
 /// Whether the tap with id prefix `prefix` belongs to a live session: a
-/// session dir with that prefix decides; without one, a running process
-/// whose `--id` starts with it keeps the tap.
+/// session dir with that prefix decides; without one, a running jailer or
+/// Firecracker of Fuuin's ([`session::proc_ids`]) whose `--id` starts
+/// with it keeps the tap.
 pub fn tap_is_live(
     prefix: &str,
     sessions: &[String],
@@ -293,6 +299,10 @@ fn delete_rules(
     n
 }
 
+/// Tables a dead tap's rules are looked for in: every table `rules_for`
+/// writes to.
+pub(crate) const SWEPT_TABLES: [&str; 3] = ["filter", "nat", "raw"];
+
 /// Step 2: delete dead taps, then their firewall rules and NAT.
 fn sweep_taps(live: &dyn Fn(&str) -> bool, notes: &mut Vec<String>) {
     let taps = tap_ids(&names_in(SYS_CLASS_NET));
@@ -314,12 +324,14 @@ fn sweep_taps(live: &dyn Fn(&str) -> bool, notes: &mut Vec<String>) {
         notes.push(format!("swept leftover tap {tap}"));
         let mut removed = 0;
         for tool in ["iptables", "ip6tables"] {
-            for table in ["filter", "nat"] {
+            // raw holds the tap's PREROUTING DROPs; a leftover one would
+            // silently cut off a later session whose tap gets the same name.
+            for table in SWEPT_TABLES {
                 removed += delete_rules(
                     tool,
                     table,
                     &|t| rules_naming_tap(t, &tap),
-                    tool == "ip6tables",
+                    tool == "ip6tables" || table == "raw",
                     notes,
                 );
             }

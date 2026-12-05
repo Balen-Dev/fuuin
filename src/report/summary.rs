@@ -109,9 +109,40 @@ pub fn build(f: &Folder, now_secs: i64) -> ReportJson {
     }
 }
 
-/// `r` as pretty JSON with a trailing newline.
+/// `r` with every owned string sanitised the way report.html and the
+/// terminal show it: control and bidi characters become U+FFFD. Sign
+/// details, notes and coverage file names can carry guest-chosen text, and
+/// a consumer that decodes report.json (`jq -r`) would otherwise print it
+/// raw. The `&'static str` fields are Fuuin's own text and stay as they are.
+fn sanitized(r: &ReportJson) -> ReportJson {
+    use crate::ui::report::sanitize;
+    let mut r = r.clone();
+    for s in [
+        &mut r.fuuin_version,
+        &mut r.generated,
+        &mut r.session,
+        &mut r.summary.text,
+    ] {
+        *s = sanitize(s);
+    }
+    for sign in &mut r.signs {
+        sign.detail = sanitize(&sign.detail);
+        if let Some(n) = &mut sign.note {
+            *n = sanitize(n);
+        }
+    }
+    for c in &mut r.coverage {
+        c.file = sanitize(&c.file);
+        if let Some(n) = &mut c.note {
+            *n = sanitize(n);
+        }
+    }
+    r
+}
+
+/// `r` as pretty JSON with a trailing newline, its strings sanitised.
 pub fn render_json(r: &ReportJson) -> String {
-    let mut s = serde_json::to_string_pretty(r).unwrap_or_else(|_| "{}".to_string());
+    let mut s = serde_json::to_string_pretty(&sanitized(r)).unwrap_or_else(|_| "{}".to_string());
     s.push('\n');
     s
 }
@@ -150,6 +181,48 @@ mod tests {
         assert_eq!(json["sample_ran"], true);
         assert_eq!(json["signs"].as_array().unwrap().len(), 28);
         assert!(json["coverage"][0]["file"].is_string());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every string in `v`, object keys included.
+    fn all_strings(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|i| all_strings(i, out)),
+            Value::Object(m) => {
+                for (k, i) in m {
+                    out.push(k.clone());
+                    all_strings(i, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn report_json_strings_are_sanitised_like_the_page() {
+        use crate::ui::report::sanitize;
+        let dir = fixture("busy");
+        let mut r = report_of(&dir);
+        let hostile = "evil\u{1b}]0;x\u{7}\u{202e}gpj.exe\u{9b}\n";
+        r.session = hostile.into();
+        r.summary.text = hostile.into();
+        r.signs[0].detail = hostile.into();
+        r.signs[0].note = Some(hostile.into());
+        r.coverage[0].file = hostile.into();
+        r.coverage[0].note = Some(hostile.into());
+        let text = render_json(&r);
+        let json: Value = serde_json::from_str(&text).unwrap();
+        let mut strings = Vec::new();
+        all_strings(&json, &mut strings);
+        for s in &strings {
+            assert_eq!(&sanitize(s), s, "unsanitised string in report.json: {s:?}");
+        }
+        assert_eq!(json["signs"][0]["detail"], sanitize(hostile));
+        assert_eq!(json["coverage"][0]["file"], sanitize(hostile));
+        // The order of the top-level fields is kept.
+        let first = text.lines().nth(1).unwrap();
+        assert!(first.contains("\"fuuin_version\""), "{first}");
         let _ = fs::remove_dir_all(&dir);
     }
 

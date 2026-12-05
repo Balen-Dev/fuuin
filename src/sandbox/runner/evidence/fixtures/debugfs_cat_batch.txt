@@ -1,0 +1,6 @@
+debugfs: cat <15>
+root:x:0:0:root:/root:/bin/sh
+debugfs: cat <14>
+debugfs: cat <16>
+#!/bin/sh
+echo hi

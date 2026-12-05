@@ -508,7 +508,9 @@ fn session_rules() -> Vec<String> {
     for argv in [
         &["iptables", "-w", "-S"][..],
         &["iptables", "-w", "-t", "nat", "-S"],
+        &["iptables", "-w", "-t", "raw", "-S"],
         &["ip6tables", "-w", "-S"],
+        &["ip6tables", "-w", "-t", "raw", "-S"],
     ] {
         // A session rule names its tap or its /30 subnet. Docker and ufw-docker
         // on the host have rules for the whole 172.16.0.0/12 range, which are
@@ -680,6 +682,19 @@ fn net_session(net: NetChoice, script: &str) -> (String, Midrun) {
                     "-n",
                     "-x",
                 ]),
+                // The tap's first DROPs live in raw PREROUTING, so the
+                // probes are usually counted here, not in INPUT or FORWARD.
+                host_cmd(&[
+                    "iptables",
+                    "-w",
+                    "-t",
+                    "raw",
+                    "-L",
+                    "PREROUTING",
+                    "-v",
+                    "-n",
+                    "-x",
+                ]),
             ]
             .join(""),
             forward: ip_forward(),
@@ -756,7 +771,7 @@ fn assert_net_clean(what: &str, forward_before: &str) {
     assert!(rules.is_empty(), "{what}: rules left: {rules:#?}");
     assert_eq!(ip_forward(), forward_before, "{what}: ip_forward changed");
     println!(
-        "{what}: no fc-* tap, no tap/subnet rule in iptables/ip6tables (filter, nat), \
+        "{what}: no fc-* tap, no tap/subnet rule in iptables/ip6tables (filter, nat, raw), \
          ip_forward={forward_before} as before"
     );
 }
@@ -830,11 +845,22 @@ fn no_net_blocks_egress() {
     );
     assert!(!mid.rules.iter().any(|r| r.contains("MASQUERADE")));
     assert_eq!(mid.forward, forward_before, "--no-net touched ip_forward");
+    assert!(
+        mid.rules
+            .iter()
+            .any(|r| r.contains("-t raw -S") && r.contains("-A PREROUTING -i fc-")),
+        "{:#?}",
+        mid.rules
+    );
     let in_drops = drop_count(&mid.counters, "INPUT", 5);
     let fwd_drops = drop_count(&mid.counters, "FORWARD", 5);
-    println!("DROP counters for the tap: INPUT {in_drops}, FORWARD (from tap) {fwd_drops}");
-    assert!(in_drops > 0, "INPUT drop never matched");
-    assert!(fwd_drops > 0, "FORWARD drop never matched (ip_forward=1)");
+    let raw_drops = drop_count(&mid.counters, "PREROUTING", 5);
+    println!(
+        "DROP counters for the tap: raw PREROUTING {raw_drops}, INPUT {in_drops}, FORWARD (from tap) {fwd_drops}"
+    );
+    // raw PREROUTING drops every packet from the tap before INPUT or
+    // FORWARD see it; the filter DROPs are the second layer.
+    assert!(raw_drops > 0, "raw PREROUTING drop never matched");
     assert_net_clean("after --no-net", &forward_before);
     assert_clean("after --no-net");
     drop(restore);
@@ -920,9 +946,23 @@ fn net_allows_egress() {
     );
     let in_drops = drop_count(&mid.counters, "INPUT", 5);
     let priv_drops = drop_count(&mid.counters, "FORWARD", 5);
-    println!("DROP counters for the tap: INPUT {in_drops}, FORWARD private ranges {priv_drops}");
-    assert!(in_drops > 0, "INPUT drop never matched");
-    assert!(priv_drops > 0, "private-range FORWARD drop never matched");
+    let raw_drops = drop_count(&mid.counters, "PREROUTING", 5);
+    println!(
+        "DROP counters for the tap: raw PREROUTING {raw_drops}, INPUT {in_drops}, FORWARD private ranges {priv_drops}"
+    );
+    // The probes to the host's own address and to the private gateway are
+    // dropped in raw PREROUTING (local destination, blocked range) before
+    // INPUT or FORWARD see them.
+    assert!(raw_drops > 0, "raw PREROUTING drop never matched");
+    for want in ["! -s 172.16.", "-o fc-"] {
+        assert!(
+            mid.rules
+                .iter()
+                .any(|r| r.contains("-A FORWARD") && r.contains(want) && r.ends_with("-j DROP")),
+            "no FORWARD DROP with {want}: {:#?}",
+            mid.rules
+        );
+    }
     assert!(
         mid.rules.iter().any(|r| r.contains("MASQUERADE")),
         "{:#?}",

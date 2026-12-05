@@ -98,12 +98,18 @@ pub fn user_name(uid: u32) -> Option<String> {
     }
 }
 
-/// Whether `tcpdump` is on `PATH`.
+/// Whether `tcpdump` is in the runner's fixed system PATH
+/// ([`SYSTEM_PATH`](crate::sandbox::runner::SYSTEM_PATH)), the same
+/// directories the root runner starts it from. The inherited PATH is never
+/// searched: a user-writable entry there must not decide what root runs.
 pub fn tcpdump_available() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| dir.join("tcpdump").is_file())
+    tool_in(crate::sandbox::runner::SYSTEM_PATH, "tcpdump")
+}
+
+/// Whether a file named `tool` sits in one of the `:`-separated
+/// directories of `path`.
+fn tool_in(path: &str, tool: &str) -> bool {
+    std::env::split_paths(path).any(|dir| dir.join(tool).is_file())
 }
 
 /// A running `tcpdump`. Dropping it without [`Capture::stop`] kills it.
@@ -281,6 +287,29 @@ pub fn kernel_drops(log: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcpdump_is_looked_up_only_in_system_dirs() {
+        assert_eq!(
+            crate::sandbox::runner::SYSTEM_PATH,
+            "/usr/sbin:/usr/bin:/sbin:/bin"
+        );
+        let dir = std::env::temp_dir().join(format!("fuuin-pcap-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tcpdump"), b"").unwrap();
+        let planted = dir.to_str().unwrap();
+        assert!(tool_in(planted, "tcpdump"));
+        assert!(tool_in(&format!("/nonexistent:{planted}"), "tcpdump"));
+        // The fixed list never contains the planted directory, whatever
+        // the inherited PATH holds.
+        assert!(!std::env::split_paths(crate::sandbox::runner::SYSTEM_PATH).any(|d| d == dir));
+        assert!(!tool_in(
+            crate::sandbox::runner::SYSTEM_PATH,
+            "fuuin-no-such-tool"
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn tcpdump_args_exact() {

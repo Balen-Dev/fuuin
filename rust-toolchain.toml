@@ -1,5 +1,8 @@
 [toolchain]
-channel = "stable"
+# An exact version rather than "stable", so the compiler that builds the
+# release binaries does not change between two builds of the same tag. The
+# CI workflows install the same version; update them together.
+channel = "1.99.1"
 components = ["rustfmt", "clippy"]
 targets = [
     "aarch64-apple-darwin",

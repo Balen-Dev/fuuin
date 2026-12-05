@@ -46,7 +46,7 @@ stage_prereqs() {
   fi
   if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     if is_wsl; then
-      die "/dev/kvm is not readable and writable by $(id -un): run sudo chmod 666 /dev/kvm, and add command = chmod 666 /dev/kvm under [boot] in /etc/wsl.conf to keep it"
+      die "/dev/kvm is not readable and writable by $(id -un): run sudo groupadd -f kvm, sudo usermod -aG kvm $(id -un), sudo chgrp kvm /dev/kvm and sudo chmod 660 /dev/kvm, then open a new shell, and add command = chgrp kvm /dev/kvm && chmod 660 /dev/kvm under [boot] in /etc/wsl.conf to keep it"
     fi
     die "/dev/kvm is not readable and writable by $(id -un): sudo usermod -aG kvm $(id -un), then log out and in again"
   fi

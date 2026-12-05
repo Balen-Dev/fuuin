@@ -327,7 +327,7 @@ fn kernel_modified(f: &Folder) -> Sign {
     };
     let gap = f.memory.as_ref().is_some_and(|m| m["tracking_gap"] == true);
     let skipped_after = skipped_after_compared(f);
-    let note = match (gap, skipped_after) {
+    let uncompared = match (gap, skipped_after) {
         (true, _) => Some(
             "an earlier snapshot was lost; pages written before it were not compared".to_string(),
         ),
@@ -338,6 +338,19 @@ fn kernel_modified(f: &Folder) -> Sign {
         )),
         (false, None) => None,
     };
+    // A kernel page back to its login bytes was written after login: a
+    // patch undone before a checkpoint compares equal and leaves no
+    // finding, so this is the only trace of it. The kernel's own patching
+    // can also toggle a site and back, hence Noted, not Fired.
+    let put_back = restored_pages(f).map(|(n, at)| {
+        format!(
+            "{} of kernel code or rodata {} written and put back to the login bytes (first seen at {at}); a change made and undone between checkpoints is not compared",
+            plural(n, "page"),
+            if n == 1 { "was" } else { "were" }
+        )
+    });
+    let notes: Vec<String> = [uncompared, put_back].into_iter().flatten().collect();
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
     // "Unchanged" is only proven when nothing went uncompared.
     let status = if modified {
         Status::Fired
@@ -347,6 +360,23 @@ fn kernel_modified(f: &Folder) -> Sign {
         Status::Clear
     };
     sign(status).detail(detail).note(note)
+}
+
+/// Restored pages over every compared checkpoint, and the trigger of the
+/// first checkpoint that listed one; `None` when none did.
+fn restored_pages(f: &Folder) -> Option<(usize, String)> {
+    let mem = f.memory.as_ref()?;
+    let mut n = 0;
+    let mut first = None;
+    for c in mem["checkpoints"].as_array()? {
+        let k = c["restored"].as_array().map_or(0, Vec::len);
+        if k > 0 && c["skipped"].is_null() {
+            n += k;
+            first
+                .get_or_insert_with(|| c["trigger"].as_str().unwrap_or("a checkpoint").to_string());
+        }
+    }
+    Some((n, first?))
 }
 
 /// How many checkpoints after the last compared one were skipped, if any.
@@ -896,6 +926,46 @@ mod tests {
             by_id(&signs_of(&dir), "kernel_modified").status,
             Status::Noted
         );
+        // A page written and put back: Noted, with the gap's note kept.
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"][1]["restored"] = json!(["0xffffffff81001000"]);
+        });
+        let s = signs_of(&dir);
+        let km = by_id(&s, "kernel_modified");
+        assert_eq!(km.status, Status::Noted);
+        let note = km.note.as_deref().unwrap();
+        assert!(note.starts_with("an earlier snapshot was lost; "), "{note}");
+        assert!(
+            note.contains("1 page of kernel code or rodata was written and put back"),
+            "{note}"
+        );
+        edit(&dir, "memory.json", |v| {
+            v["tracking_gap"] = json!(false);
+            v["checkpoints"][1]["restored"] = json!(["0x1000", "0x2000"]);
+        });
+        let s = signs_of(&dir);
+        let km = by_id(&s, "kernel_modified");
+        assert_eq!(km.status, Status::Noted);
+        assert!(
+            km.note.as_deref().unwrap().starts_with(
+                "2 pages of kernel code or rodata were written and put back to the login bytes (first seen at detach)"
+            ),
+            "{:?}",
+            km.note
+        );
+        // Still Fired when the kernel is modified now.
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"][1]["kernel_modified"] = json!(true);
+        });
+        assert_eq!(
+            by_id(&signs_of(&dir), "kernel_modified").status,
+            Status::Fired
+        );
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"][1]["kernel_modified"] = json!(false);
+            v["checkpoints"][1]["restored"] = json!([]);
+            v["tracking_gap"] = json!(true);
+        });
         edit(&dir, "meta.json", |v| v["end"]["unexpected"] = json!(false));
         let s = signs_of(&dir);
         // Missed although the session ended normally: the check was skipped.

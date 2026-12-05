@@ -157,9 +157,13 @@ pub(crate) fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
 
-/// Private, link-local, CGNAT and loopback ranges a `--net` guest may not
-/// forward to: the Lima VM's neighbours, the analyst's Mac behind the Lima
-/// gateway, the LAN, other sessions.
+/// Destinations a `--net` guest may not forward to: private, link-local,
+/// CGNAT and loopback ranges (the Lima VM's neighbours, the analyst's Mac
+/// behind the Lima gateway, the LAN, other sessions), plus the rest of the
+/// IANA special-purpose IPv4 space. 198.18.0.0/15 is where fake-IP proxies
+/// (Clash, Surge, sing-box) map internal names on the analyst's machine, so
+/// leaving it open would route around the private-range blocks. The
+/// session's DNS server is still reached through its own ACCEPT above these.
 pub(crate) const BLOCKED_RANGES: &[&str] = &[
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -167,16 +171,52 @@ pub(crate) const BLOCKED_RANGES: &[&str] = &[
     "169.254.0.0/16",
     "100.64.0.0/10",
     "127.0.0.0/8",
+    "0.0.0.0/8",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
 ];
 
+/// The guest's own address in `subnet` (`172.16.<x>.0/30` -> `172.16.<x>.2`),
+/// the only source a session's tap may forward from.
+pub(crate) fn guest_ip(subnet: &str) -> Option<String> {
+    let base: std::net::Ipv4Addr = subnet.strip_suffix("/30")?.parse().ok()?;
+    let n = u32::from(base);
+    (n & 0b11 == 0).then(|| std::net::Ipv4Addr::from(n + 2).to_string())
+}
+
 /// Firewall commands (full argv), in the order they are applied, that set
-/// up `choice` for `tap`. Filter rules are inserted with `-I` (top of the
-/// chain) so nothing earlier in the chain overrides them; each insert lands
-/// above the previous one, so the resulting chain order is the reverse of
-/// this list. For `On` that order is: DNS to `dns` (udp, tcp), DROP to each
-/// of [`BLOCKED_RANGES`], ACCEPT out of `iface`, ACCEPT replies back in; and
-/// the host itself is unreachable (INPUT DROP). `iface` and `dns` are only
-/// used by `On`.
+/// up `choice` for `tap`. Rules are inserted with `-I` (top of the chain)
+/// so nothing earlier in the chain overrides them; each insert lands above
+/// the previous one, so the resulting chain order is the reverse of this
+/// list, and the catch-all DROPs are added before the ACCEPTs they back up.
+///
+/// The raw table's PREROUTING runs before conntrack, NAT and the filter
+/// table, and Docker and firewalld only ever add their own rules there, so
+/// the raw DROPs keep isolating the tap even if a dockerd restart re-inserts
+/// its jumps above the filter rules (its DNAT to published ports happens in
+/// nat PREROUTING, after raw). The filter rules stay as a second layer.
+///
+/// `Off`: every packet from the tap is dropped in raw, and FORWARD both ways
+/// and INPUT are dropped in filter, for IPv4 and IPv6.
+///
+/// `On`, resulting raw PREROUTING order for the tap: DROP any source other
+/// than `guest`, DROP anything for a host-local address (the INPUT DROP,
+/// and also Docker's DNAT to published ports, which matches local
+/// destinations), ACCEPT DNS to `dns`, DROP each of [`BLOCKED_RANGES`].
+/// Resulting FORWARD order: DROP any source other than `guest` (no spoofed
+/// packets out the uplink, no riding another session's MASQUERADE), DNS to
+/// `dns` (udp, tcp), DROP to each of [`BLOCKED_RANGES`], ACCEPT `guest` out
+/// of `iface`, ACCEPT replies back in, DROP anything else toward the tap (no
+/// new connection into the guest) and anything else from it. The host
+/// itself is unreachable (INPUT DROP). `iface` and `dns` are only used by
+/// `On`. POSTROUTING cannot match an input interface, so the MASQUERADE rule
+/// is scoped by source subnet; the source pinning above it keeps other
+/// sessions' addresses from reaching it through this tap.
 pub(crate) fn rules_for(
     choice: NetChoice,
     tap: &str,
@@ -187,8 +227,38 @@ pub(crate) fn rules_for(
     let w = "-w";
     match choice {
         NetChoice::On => {
-            let mut v = vec![
+            // The subnet is always one the runner made; an unparsable one
+            // pins to an address no packet carries, so the tap forwards
+            // nothing rather than everything.
+            let guest = guest_ip(subnet).unwrap_or_else(|| "255.255.255.255".to_string());
+            let guest = guest.as_str();
+            let raw = |rest: &[&str]| {
+                let mut a = argv(&["iptables", w, "-t", "raw", "-I", "PREROUTING", "-i", tap]);
+                a.extend(argv(rest));
+                a
+            };
+            let mut v = Vec::new();
+            for range in BLOCKED_RANGES.iter().rev() {
+                v.push(raw(&["-d", range, "-j", "DROP"]));
+            }
+            for proto in ["tcp", "udp"] {
+                v.push(raw(&[
+                    "-s", guest, "-d", dns, "-p", proto, "--dport", "53", "-j", "ACCEPT",
+                ]));
+            }
+            v.push(raw(&[
+                "-m",
+                "addrtype",
+                "--dst-type",
+                "LOCAL",
+                "-j",
+                "DROP",
+            ]));
+            v.push(raw(&["!", "-s", guest, "-j", "DROP"]));
+            v.extend([
                 argv(&["iptables", w, "-I", "INPUT", "-i", tap, "-j", "DROP"]),
+                argv(&["iptables", w, "-I", "FORWARD", "-i", tap, "-j", "DROP"]),
+                argv(&["iptables", w, "-I", "FORWARD", "-o", tap, "-j", "DROP"]),
                 argv(&[
                     "iptables",
                     w,
@@ -220,9 +290,10 @@ pub(crate) fn rules_for(
                     "ACCEPT",
                 ]),
                 argv(&[
-                    "iptables", w, "-I", "FORWARD", "-i", tap, "-o", iface, "-j", "ACCEPT",
+                    "iptables", w, "-I", "FORWARD", "-i", tap, "-s", guest, "-o", iface, "-j",
+                    "ACCEPT",
                 ]),
-            ];
+            ]);
             for range in BLOCKED_RANGES.iter().rev() {
                 v.push(argv(&[
                     "iptables", w, "-I", "FORWARD", "-i", tap, "-d", range, "-j", "DROP",
@@ -230,16 +301,31 @@ pub(crate) fn rules_for(
             }
             for proto in ["tcp", "udp"] {
                 v.push(argv(&[
-                    "iptables", w, "-I", "FORWARD", "-i", tap, "-d", dns, "-p", proto, "--dport",
-                    "53", "-j", "ACCEPT",
+                    "iptables", w, "-I", "FORWARD", "-i", tap, "-s", guest, "-d", dns, "-p", proto,
+                    "--dport", "53", "-j", "ACCEPT",
                 ]));
             }
+            v.push(argv(&[
+                "iptables", w, "-I", "FORWARD", "-i", tap, "!", "-s", guest, "-j", "DROP",
+            ]));
             v
         }
         NetChoice::Off => ["iptables", "ip6tables"]
             .iter()
             .flat_map(|tool| {
                 [
+                    argv(&[
+                        tool,
+                        w,
+                        "-t",
+                        "raw",
+                        "-I",
+                        "PREROUTING",
+                        "-i",
+                        tap,
+                        "-j",
+                        "DROP",
+                    ]),
                     argv(&[tool, w, "-I", "FORWARD", "-i", tap, "-j", "DROP"]),
                     argv(&[tool, w, "-I", "FORWARD", "-o", tap, "-j", "DROP"]),
                     argv(&[tool, w, "-I", "INPUT", "-i", tap, "-j", "DROP"]),
@@ -668,10 +754,61 @@ fn lock_jail_output() -> io::Result<()> {
     Ok(())
 }
 
+/// Host-wide lock serialising [`setup_net`] across concurrent sessions.
+pub(crate) const NET_LOCK: &str = "/run/fuuin/net.lock";
+
+/// Opens (creating it 0600 if needed, never through a symlink) and takes
+/// an exclusive `flock` on `path`, held until the returned file is closed.
+/// The file is never unlinked, so every session locks the same inode. The
+/// descriptor is close-on-exec, so `ip` and `iptables` do not inherit it.
+pub(crate) fn lock_net_setup(path: &Path) -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Some(dir) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    loop {
+        // SAFETY: flock on a descriptor we own; no memory is passed.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(f);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(io::Error::other(format!(
+                "could not lock {}: {e}",
+                path.display()
+            )));
+        }
+    }
+}
+
 /// Creates the session's tap (owned by the jailer uid), addresses it, and
 /// adds the firewall rules for `choice`. On error everything already done
 /// is undone.
 pub fn setup_net(session_id: &str, choice: NetChoice) -> io::Result<NetHandle> {
+    // Held until this function returns, after the host address is on the
+    // tap: picking a free 172.16.<x>.0/30 reads the addresses in use and
+    // claims one only at the end, so two sessions starting together could
+    // otherwise pick the same subnet and mix each other's traffic and pcap.
+    // It also keeps concurrent runs from racing on the OUTPUT rule below.
+    let _net_lock = lock_net_setup(Path::new(NET_LOCK))?;
     let backend = iptables_backend()?;
     lock_jail_output()?;
     let tap = tap_name(session_id);
@@ -723,6 +860,12 @@ pub fn setup_net(session_id: &str, choice: NetChoice) -> io::Result<NetHandle> {
             Ok(())
         }
     })?;
+    // Strict reverse-path filtering: the kernel drops packets from the tap
+    // whose source does not route back through it. The kernel uses the
+    // larger of `all` and the device value, so a host with all=2 (loose,
+    // Ubuntu's default) stays loose here; the source-pinning rules in
+    // `rules_for` enforce it in that case.
+    fs::write(format!("/proc/sys/net/ipv4/conf/{tap}/rp_filter"), "1\n")?;
     // Rules before the link comes up, so no packet passes unfiltered.
     h.add_rules(choice, &subnet, &iface)?;
     let marker = Path::new(FORWARD_MARKER).exists();
@@ -905,18 +1048,47 @@ mod tests {
     #[test]
     fn rules_on_exact() {
         let expected = lines(
-            "iptables -w -I INPUT -i fc-a1b2c3 -j DROP
+            "iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 240.0.0.0/4 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 224.0.0.0/4 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 203.0.113.0/24 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 198.51.100.0/24 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 198.18.0.0/15 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 192.0.2.0/24 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 192.0.0.0/24 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 0.0.0.0/8 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 127.0.0.0/8 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 100.64.0.0/10 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 169.254.0.0/16 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 192.168.0.0/16 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 172.16.0.0/12 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -d 10.0.0.0/8 -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -s 172.16.33.2 -d 192.168.5.2 -p tcp --dport 53 -j ACCEPT
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -s 172.16.33.2 -d 192.168.5.2 -p udp --dport 53 -j ACCEPT
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -m addrtype --dst-type LOCAL -j DROP
+             iptables -w -t raw -I PREROUTING -i fc-a1b2c3 ! -s 172.16.33.2 -j DROP
+             iptables -w -I INPUT -i fc-a1b2c3 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -j DROP
+             iptables -w -I FORWARD -o fc-a1b2c3 -j DROP
              iptables -w -t nat -A POSTROUTING -s 172.16.33.0/30 -o eth0 -j MASQUERADE
              iptables -w -I FORWARD -i eth0 -o fc-a1b2c3 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-             iptables -w -I FORWARD -i fc-a1b2c3 -o eth0 -j ACCEPT
+             iptables -w -I FORWARD -i fc-a1b2c3 -s 172.16.33.2 -o eth0 -j ACCEPT
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 240.0.0.0/4 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 224.0.0.0/4 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 203.0.113.0/24 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 198.51.100.0/24 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 198.18.0.0/15 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 192.0.2.0/24 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 192.0.0.0/24 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -d 0.0.0.0/8 -j DROP
              iptables -w -I FORWARD -i fc-a1b2c3 -d 127.0.0.0/8 -j DROP
              iptables -w -I FORWARD -i fc-a1b2c3 -d 100.64.0.0/10 -j DROP
              iptables -w -I FORWARD -i fc-a1b2c3 -d 169.254.0.0/16 -j DROP
              iptables -w -I FORWARD -i fc-a1b2c3 -d 192.168.0.0/16 -j DROP
              iptables -w -I FORWARD -i fc-a1b2c3 -d 172.16.0.0/12 -j DROP
              iptables -w -I FORWARD -i fc-a1b2c3 -d 10.0.0.0/8 -j DROP
-             iptables -w -I FORWARD -i fc-a1b2c3 -d 192.168.5.2 -p tcp --dport 53 -j ACCEPT
-             iptables -w -I FORWARD -i fc-a1b2c3 -d 192.168.5.2 -p udp --dport 53 -j ACCEPT",
+             iptables -w -I FORWARD -i fc-a1b2c3 -s 172.16.33.2 -d 192.168.5.2 -p tcp --dport 53 -j ACCEPT
+             iptables -w -I FORWARD -i fc-a1b2c3 -s 172.16.33.2 -d 192.168.5.2 -p udp --dport 53 -j ACCEPT
+             iptables -w -I FORWARD -i fc-a1b2c3 ! -s 172.16.33.2 -j DROP",
         );
         assert_eq!(
             rules_for(NetChoice::On, TAP, NET, "eth0", "192.168.5.2"),
@@ -927,9 +1099,11 @@ mod tests {
     #[test]
     fn rules_off_exact() {
         let expected = lines(
-            "iptables -w -I FORWARD -i fc-a1b2c3 -j DROP
+            "iptables -w -t raw -I PREROUTING -i fc-a1b2c3 -j DROP
+             iptables -w -I FORWARD -i fc-a1b2c3 -j DROP
              iptables -w -I FORWARD -o fc-a1b2c3 -j DROP
              iptables -w -I INPUT -i fc-a1b2c3 -j DROP
+             ip6tables -w -t raw -I PREROUTING -i fc-a1b2c3 -j DROP
              ip6tables -w -I FORWARD -i fc-a1b2c3 -j DROP
              ip6tables -w -I FORWARD -o fc-a1b2c3 -j DROP
              ip6tables -w -I INPUT -i fc-a1b2c3 -j DROP",
@@ -943,25 +1117,36 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_on_exact() {
-        let expected = lines(
-            "iptables -w -D FORWARD -i fc-a1b2c3 -d 192.168.5.2 -p udp --dport 53 -j ACCEPT
-             iptables -w -D FORWARD -i fc-a1b2c3 -d 192.168.5.2 -p tcp --dport 53 -j ACCEPT
-             iptables -w -D FORWARD -i fc-a1b2c3 -d 10.0.0.0/8 -j DROP
-             iptables -w -D FORWARD -i fc-a1b2c3 -d 172.16.0.0/12 -j DROP
-             iptables -w -D FORWARD -i fc-a1b2c3 -d 192.168.0.0/16 -j DROP
-             iptables -w -D FORWARD -i fc-a1b2c3 -d 169.254.0.0/16 -j DROP
-             iptables -w -D FORWARD -i fc-a1b2c3 -d 100.64.0.0/10 -j DROP
-             iptables -w -D FORWARD -i fc-a1b2c3 -d 127.0.0.0/8 -j DROP
-             iptables -w -D FORWARD -i fc-a1b2c3 -o eth0 -j ACCEPT
-             iptables -w -D FORWARD -i eth0 -o fc-a1b2c3 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-             iptables -w -t nat -D POSTROUTING -s 172.16.33.0/30 -o eth0 -j MASQUERADE
-             iptables -w -D INPUT -i fc-a1b2c3 -j DROP",
+    fn cleanup_on_removes_every_rule_in_reverse() {
+        let up = rules_for(NetChoice::On, TAP, NET, "eth0", "192.168.5.2");
+        let down = rules_cleanup_for(NetChoice::On, TAP, NET, "eth0", "192.168.5.2");
+        assert_eq!(down.len(), up.len());
+        for (rule, undo) in up.iter().rev().zip(&down) {
+            assert_eq!(&to_delete(rule), undo);
+            assert!(!undo.iter().any(|a| a == "-I" || a == "-A"), "{undo:?}");
+        }
+        let has = |l: &str| down.contains(&lines(l)[0]);
+        // Newest first: the anti-spoof DROP goes first, the raw table last.
+        assert_eq!(
+            down[0],
+            lines("iptables -w -D FORWARD -i fc-a1b2c3 ! -s 172.16.33.2 -j DROP")[0]
         );
         assert_eq!(
-            rules_cleanup_for(NetChoice::On, TAP, NET, "eth0", "192.168.5.2"),
-            expected
+            down.last().unwrap(),
+            &lines("iptables -w -t raw -D PREROUTING -i fc-a1b2c3 -d 240.0.0.0/4 -j DROP")[0]
         );
+        assert!(has(
+            "iptables -w -t raw -D PREROUTING -i fc-a1b2c3 ! -s 172.16.33.2 -j DROP"
+        ));
+        assert!(has(
+            "iptables -w -t raw -D PREROUTING -i fc-a1b2c3 -m addrtype --dst-type LOCAL -j DROP"
+        ));
+        assert!(has("iptables -w -D FORWARD -o fc-a1b2c3 -j DROP"));
+        assert!(has("iptables -w -D FORWARD -i fc-a1b2c3 -j DROP"));
+        assert!(has(
+            "iptables -w -t nat -D POSTROUTING -s 172.16.33.0/30 -o eth0 -j MASQUERADE"
+        ));
+        assert!(has("iptables -w -D INPUT -i fc-a1b2c3 -j DROP"));
     }
 
     #[test]
@@ -970,14 +1155,259 @@ mod tests {
             "ip6tables -w -D INPUT -i fc-a1b2c3 -j DROP
              ip6tables -w -D FORWARD -o fc-a1b2c3 -j DROP
              ip6tables -w -D FORWARD -i fc-a1b2c3 -j DROP
+             ip6tables -w -t raw -D PREROUTING -i fc-a1b2c3 -j DROP
              iptables -w -D INPUT -i fc-a1b2c3 -j DROP
              iptables -w -D FORWARD -o fc-a1b2c3 -j DROP
-             iptables -w -D FORWARD -i fc-a1b2c3 -j DROP",
+             iptables -w -D FORWARD -i fc-a1b2c3 -j DROP
+             iptables -w -t raw -D PREROUTING -i fc-a1b2c3 -j DROP",
         );
         assert_eq!(
             rules_cleanup_for(NetChoice::Off, TAP, NET, "", ""),
             expected
         );
+    }
+
+    /// Applies `rules` the way iptables would (`-I` to the top, `-A` to the
+    /// bottom) and returns each chain's resulting order, keyed by
+    /// `tool table chain`, with the rule's match and target words only.
+    fn chains(rules: &[Vec<String>]) -> std::collections::HashMap<String, Vec<String>> {
+        let mut out: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for r in rules {
+            let (table, rest) = if r[2] == "-t" {
+                (r[3].as_str(), &r[4..])
+            } else {
+                ("filter", &r[2..])
+            };
+            let key = format!("{} {table} {}", r[0], rest[1]);
+            let body = rest[2..].join(" ");
+            let chain = out.entry(key).or_default();
+            match rest[0].as_str() {
+                "-I" => chain.insert(0, body),
+                "-A" => chain.push(body),
+                other => panic!("unexpected {other}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn on_chain_order_pins_source_and_denies_by_default() {
+        let c = chains(&rules_for(NetChoice::On, TAP, NET, "eth0", "192.168.5.2"));
+        let fwd = &c["iptables filter FORWARD"];
+        // Spoofed sources are dropped before anything can accept them.
+        assert_eq!(fwd[0], "-i fc-a1b2c3 ! -s 172.16.33.2 -j DROP");
+        // DNS to the session resolver comes before the range DROPs (the
+        // Lima resolver 192.168.5.2 is in 192.168.0.0/16).
+        let pos = |want: &str| fwd.iter().position(|r| r == want).expect(want);
+        let dns = pos("-i fc-a1b2c3 -s 172.16.33.2 -d 192.168.5.2 -p udp --dport 53 -j ACCEPT");
+        let lan = pos("-i fc-a1b2c3 -d 192.168.0.0/16 -j DROP");
+        let fake_ip = pos("-i fc-a1b2c3 -d 198.18.0.0/15 -j DROP");
+        let out = pos("-i fc-a1b2c3 -s 172.16.33.2 -o eth0 -j ACCEPT");
+        let back = pos("-i eth0 -o fc-a1b2c3 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT");
+        let no_new_in = pos("-o fc-a1b2c3 -j DROP");
+        let rest_out = pos("-i fc-a1b2c3 -j DROP");
+        assert!(dns < lan && dns < fake_ip);
+        assert!(lan < out && fake_ip < out);
+        assert!(out < back && back < no_new_in);
+        assert!(out < rest_out);
+        // The catch-all DROPs are the last two tap rules.
+        assert_eq!(fwd.len() - 2, no_new_in.min(rest_out));
+        // Every ACCEPT from the tap names the guest's own address.
+        for r in fwd
+            .iter()
+            .filter(|r| r.starts_with("-i fc-") && r.ends_with("ACCEPT"))
+        {
+            assert!(r.contains("-s 172.16.33.2 "), "{r}");
+        }
+
+        let raw = &c["iptables raw PREROUTING"];
+        assert_eq!(raw[0], "-i fc-a1b2c3 ! -s 172.16.33.2 -j DROP");
+        assert_eq!(raw[1], "-i fc-a1b2c3 -m addrtype --dst-type LOCAL -j DROP");
+        assert!(raw[2].ends_with("--dport 53 -j ACCEPT"));
+        assert!(raw[3].ends_with("--dport 53 -j ACCEPT"));
+        assert_eq!(raw.len(), 4 + BLOCKED_RANGES.len());
+        for r in &raw[4..] {
+            assert!(r.ends_with("-j DROP"), "{r}");
+        }
+        assert_eq!(c["iptables filter INPUT"], ["-i fc-a1b2c3 -j DROP"]);
+        assert_eq!(
+            c["iptables nat POSTROUTING"],
+            ["-s 172.16.33.0/30 -o eth0 -j MASQUERADE"]
+        );
+        assert_eq!(c.len(), 4, "{:?}", c.keys());
+    }
+
+    /// A crashed session's rules are removed by the startup sweep, which
+    /// lists each swept table and matches rules naming the tap (or the
+    /// MASQUERADE for its subnet). Every rule `rules_for` adds must be one
+    /// it finds.
+    #[test]
+    fn sweep_finds_every_rule_a_session_adds() {
+        use super::super::sweep::{SWEPT_TABLES, masquerade_rules, rules_naming_tap};
+        for choice in [NetChoice::On, NetChoice::Off] {
+            let c = chains(&rules_for(choice, TAP, NET, "eth0", "192.168.5.2"));
+            let mut total = 0;
+            for (key, rules) in &c {
+                let mut k = key.split(' ');
+                let (_tool, table, chain) = (k.next(), k.next().unwrap(), k.next().unwrap());
+                assert!(SWEPT_TABLES.contains(&table), "{key} not swept");
+                // `iptables -S` style listing; it prints `!` before the flag.
+                let listing: String = rules.iter().map(|r| format!("-A {chain} {r}\n")).collect();
+                let found =
+                    rules_naming_tap(&listing, TAP).len() + masquerade_rules(&listing, NET).len();
+                assert_eq!(found, rules.len(), "{key}: {listing}");
+                total += found;
+            }
+            assert_eq!(
+                total,
+                rules_for(choice, TAP, NET, "eth0", "192.168.5.2").len()
+            );
+        }
+    }
+
+    #[test]
+    fn off_drops_the_tap_in_raw_before_any_other_table() {
+        let c = chains(&rules_for(NetChoice::Off, TAP, NET, "", ""));
+        for tool in ["iptables", "ip6tables"] {
+            assert_eq!(
+                c[&format!("{tool} raw PREROUTING")],
+                ["-i fc-a1b2c3 -j DROP"]
+            );
+            assert_eq!(c[&format!("{tool} filter INPUT")], ["-i fc-a1b2c3 -j DROP"]);
+            assert_eq!(
+                c[&format!("{tool} filter FORWARD")],
+                ["-o fc-a1b2c3 -j DROP", "-i fc-a1b2c3 -j DROP"]
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_ranges_cover_iana_special_purpose_space() {
+        for r in [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.0.2.0/24",
+            "192.168.0.0/16",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+        ] {
+            assert!(BLOCKED_RANGES.contains(&r), "{r} missing");
+        }
+        for r in BLOCKED_RANGES {
+            let (ip, len) = r.split_once('/').unwrap();
+            let ip: std::net::Ipv4Addr = ip.parse().unwrap();
+            let len: u32 = len.parse().unwrap();
+            assert!((1..=32).contains(&len), "{r}");
+            assert_eq!(
+                u32::from(ip) & !(u32::MAX << (32 - len)),
+                0,
+                "{r} not a network"
+            );
+        }
+    }
+
+    #[test]
+    fn guest_ip_of_subnet() {
+        assert_eq!(guest_ip("172.16.33.0/30").as_deref(), Some("172.16.33.2"));
+        assert_eq!(guest_ip("172.16.254.0/30").as_deref(), Some("172.16.254.2"));
+        assert_eq!(guest_ip("172.16.33.4/30").as_deref(), Some("172.16.33.6"));
+        assert_eq!(guest_ip("172.16.33.1/30"), None);
+        assert_eq!(guest_ip("172.16.33.0/24"), None);
+        assert_eq!(guest_ip(""), None);
+        // An unparsable subnet pins the tap to an address nothing sends from.
+        let r = rules_for(NetChoice::On, TAP, "bogus", "eth0", "1.1.1.1");
+        assert!(
+            r.iter().any(|a| a.join(" ")
+                == "iptables -w -I FORWARD -i fc-a1b2c3 ! -s 255.255.255.255 -j DROP")
+        );
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fuuin-net-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    /// Whether a fresh descriptor can take the lock on `path` right now.
+    fn can_lock(path: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+        let f = fs::OpenOptions::new().read(true).open(path).unwrap();
+        // SAFETY: flock on a descriptor we own.
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    #[test]
+    fn net_lock_is_exclusive_and_reusable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch_dir("lock");
+        let path = d.join("net.lock");
+        let held = lock_net_setup(&path).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&d), 0o700);
+        assert!(!can_lock(&path), "a second session must wait");
+        drop(held);
+        assert!(can_lock(&path), "released when the file closes");
+        // The file stays, and locking it again works.
+        let again = lock_net_setup(&path).unwrap();
+        assert!(!can_lock(&path));
+        drop(again);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn net_lock_waits_for_the_holder() {
+        let d = scratch_dir("lock-wait");
+        let path = d.join("net.lock");
+        let held = lock_net_setup(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        let t = std::thread::spawn(move || {
+            let _l = lock_net_setup(&p).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "second lock taken while the first is held"
+        );
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second lock not taken after release");
+        t.join().unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn net_lock_refuses_symlinks() {
+        let d = scratch_dir("lock-link");
+        fs::create_dir_all(&d).unwrap();
+        let target = d.join("elsewhere");
+        fs::write(&target, b"").unwrap();
+        let path = d.join("net.lock");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(lock_net_setup(&path).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn net_lock_lives_in_run_fuuin_and_is_not_swept() {
+        assert_eq!(
+            Path::new(NET_LOCK).parent(),
+            Some(Path::new(super::super::session::SESSION_ROOT))
+        );
+        // The sweep only removes `<12 hex>.lock` files.
+        let name = Path::new(NET_LOCK).file_name().unwrap().to_str().unwrap();
+        let id = name.strip_suffix(".lock").unwrap();
+        assert!(!(id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit())));
     }
 
     #[test]

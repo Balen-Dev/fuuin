@@ -90,6 +90,18 @@ pub fn is_session_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b) || b == b'_')
 }
 
+/// A session name without its `-N` collision suffix, if it has one:
+/// `fuuin_x_<date>_10-00-00-2` gives `fuuin_x_<date>_10-00-00`.
+pub fn session_base(name: &str) -> &str {
+    match name.rsplit_once('_') {
+        // The time is `HH-MM-SS`; a fourth `-` part is the suffix.
+        Some((_, tail)) if tail.matches('-').count() == 3 => {
+            name.rsplit_once('-').map_or(name, |(head, _)| head)
+        }
+        _ => name,
+    }
+}
+
 /// `name` under `parent`, else `name-2`, `name-3`, ... whichever is free.
 pub fn unique_dir(parent: &Path, name: &str) -> PathBuf {
     let first = parent.join(name);
@@ -209,6 +221,19 @@ mod tests {
         ] {
             assert!(!is_session_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn session_base_strips_only_the_collision_suffix() {
+        let plain = "fuuin_x_2026-11-21_14-02-11";
+        assert_eq!(session_base(plain), plain);
+        assert_eq!(session_base("fuuin_x_2026-11-21_14-02-11-2"), plain);
+        assert_eq!(session_base("fuuin_x_2026-11-21_14-02-11-17"), plain);
+        assert_eq!(
+            session_base("fuuin_a-b_2026-11-21_14-02-11"),
+            "fuuin_a-b_2026-11-21_14-02-11"
+        );
+        assert_eq!(session_base("x"), "x");
     }
 
     #[test]

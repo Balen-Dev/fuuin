@@ -339,9 +339,22 @@ pub fn staging_dir_of(sample: &Path) -> Option<&Path> {
     .then_some(dir)
 }
 
-/// Entry point of `fuuin __run-sandbox`: parse, take the password from its
-/// file, run the session attached to this terminal.
+/// The only PATH the root runner searches: root-owned system directories.
+pub const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Entry point of `fuuin __run-sandbox`: pin PATH, parse, take the
+/// password from its file, run the session attached to this terminal.
 pub fn run_cli(args: &[String]) -> ExitCode {
+    // The runner is root and starts mount, tcpdump, debugfs, useradd and
+    // other tools by bare name. Without sudo's secure_path the caller's
+    // PATH reaches this process, and a directory the user can write early
+    // in it would turn a planted `mount` into root code. Pin PATH to the
+    // root-owned system directories before anything is spawned.
+    //
+    // SAFETY: this is the first thing the `__run-sandbox` entry does,
+    // before any thread is started (main has only parsed arguments), so no
+    // other thread can be reading the environment.
+    unsafe { std::env::set_var("PATH", SYSTEM_PATH) };
     let parsed = match RunnerArgs::parse(args) {
         Ok(a) => a,
         Err(e) => {
@@ -560,10 +573,12 @@ fn session_main(
 
     step(
         "Checking Firecracker",
-        "Install firecracker and jailer into /usr/local/bin (see the install script).",
+        "Install firecracker and jailer into /usr/local/bin (see the install script). \
+         Firecracker runs as uid/gid 60500: no user, group or other process may use them.",
         || {
             firecracker::require_binary(Path::new(JAILER_BIN))?;
-            firecracker::require_binary(Path::new(FIRECRACKER_BIN))
+            firecracker::require_binary(Path::new(FIRECRACKER_BIN))?;
+            firecracker::require_jail_ids_free(firecracker::JAIL_UID, firecracker::JAIL_GID)
         },
     )?;
     // The capture is part of the evidence; without an evidence folder there
@@ -621,14 +636,29 @@ fn session_main(
         "Sizing session memory",
         "Give the Linux VM more RAM or lower --mem.",
         || {
-            let host = session::host_mem_mib()?;
-            session::session_budget_mib(host, u64::from(opts.mem_mib), session::host_headroom_mib())
-                .ok_or_else(|| {
-                    io::Error::other(format!(
-                        "{host} MiB RAM cannot hold a {} MiB guest plus a session",
-                        opts.mem_mib
-                    ))
-                })
+            let host = session::host_available_mib()?;
+            let total = session::session_budget_mib(
+                host,
+                u64::from(opts.mem_mib),
+                session::host_headroom_mib(),
+            )
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "{host} MiB of available RAM cannot hold a {} MiB guest plus a session",
+                    opts.mem_mib
+                ))
+            })?;
+            // The memory check's snapshot space comes out of the same
+            // budget (it is only mounted under these conditions; see
+            // `boot_and_attach`).
+            let want_snap = opts.memory_check != MemoryCheck::Off
+                && opts.evidence.is_some()
+                && !matches!(console, Console::Piped(_));
+            Ok(session::split_budget(
+                total,
+                u64::from(opts.mem_mib),
+                want_snap,
+            ))
         },
     )?;
 
@@ -800,6 +830,7 @@ fn boot_and_attach(
     // The cache may be the user's own folder, so each artifact is verified
     // again after it is copied into the root-owned session: what boots is
     // exactly what the manifest pins, whatever happened in the cache since.
+    let mut disk_gib: Option<u32> = None;
     let persona = step(
         "Copying guest root filesystem",
         "Check free RAM in the Linux VM and e2fsprogs being installed; \
@@ -815,7 +846,13 @@ fn boot_and_attach(
                 &rootfs_img,
             )?;
             assets::verify_file(&rootfs_img, assets.rootfs_sha256)?;
-            rootfs::grow(&rootfs_img, opts.disk_gib)?;
+            // The disk the guest sees is cut to what the session tmpfs
+            // can back, so it is never promised RAM the budget lacks.
+            let base = fs::metadata(&rootfs_img)?.len();
+            disk_gib = session::disk_gib_for(opts.disk_gib, sess.size_mib(), base);
+            if let Some(gib) = disk_gib {
+                rootfs::grow(&rootfs_img, gib)?;
+            }
             match (&assets.persona, assets.persona_sha256) {
                 (Some(src), Some(sha256)) => {
                     assets::copy_out(src, &persona_tar, assets.owner)?;
@@ -826,6 +863,17 @@ fn boot_and_attach(
             }
         },
     )?;
+    if disk_gib != Some(opts.disk_gib) {
+        let n = format!(
+            "the guest disk is {} instead of {} GiB: that is what the session's RAM budget \
+             ({} MiB) can hold",
+            disk_gib.map_or("its base size".to_string(), |g| format!("{g} GiB")),
+            opts.disk_gib,
+            sess.size_mib()
+        );
+        note(&n);
+        notes.push(n);
+    }
     // The guest helper's per-session key: written into the rootfs copy for
     // the helper (root, started before any login) to read and unlink, and
     // required on its hello, so no other guest process can take over the
@@ -898,13 +946,30 @@ fn boot_and_attach(
         }
     });
 
+    // Firecracker's cgroup may hold the guest's RAM plus everything it can
+    // write into the session and snapshot tmpfs (those pages are charged
+    // to it), and no more: the whole session stays inside its budget even
+    // after a VMM escape.
+    let cgroup_support = firecracker::CgroupSupport::probe();
+    for n in firecracker::cgroup_notes(cgroup_support) {
+        note(&n);
+        notes.push(n);
+    }
     let jail = JailSpec {
         id: sess.id().to_string(),
-        chroot_base: sess.dir().join("jail"),
+        chroot_base: sess.dir().join(session::JAIL_DIR),
         uid: firecracker::JAIL_UID,
         gid: firecracker::JAIL_GID,
         jailer_bin: PathBuf::from(JAILER_BIN),
         firecracker_bin: PathBuf::from(FIRECRACKER_BIN),
+        cgroup: firecracker::cgroup_limits(
+            cgroup_support,
+            u64::from(opts.mem_mib)
+                + sess.size_mib()
+                + sess.snap_mib().unwrap_or(0)
+                + firecracker::VMM_OVERHEAD_MIB,
+            opts.cpus.saturating_add(firecracker::PIDS_SLACK),
+        ),
     };
     // The memory check needs an evidence folder for memory.json and its
     // own capped tmpfs inside the jail for the snapshot files. Mounted
@@ -931,7 +996,8 @@ fn boot_and_attach(
             );
             None
         }
-        (_, Some(ev)) => match session::snap_cap_mib(sess.size_mib(), u64::from(opts.mem_mib)) {
+        // Set aside from the budget when the session was sized.
+        (_, Some(ev)) => match sess.snap_mib() {
             None => {
                 memory_skipped(
                     "not enough session memory for snapshots",
@@ -1073,7 +1139,7 @@ fn boot_and_attach(
     // The guest helper's requests (its shutdown checkpoint) are answered
     // from the bridge too, so the hooks run whenever either is on.
     let guest_handle = guest.as_ref().map(evidence::guest::GuestChannel::handle);
-    let fc_pid = fc.child_mut().id();
+    let fc_pid = fc.pid();
     let mut hooks = if memory_hooks.is_some() || guest_handle.is_some() {
         Some(evidence::guest::hooks::GuestHooks::new(
             memory_hooks,
@@ -1295,9 +1361,9 @@ fn boot_and_attach(
             Err(e) => note(format!("could not read the scratch disk: {e}")),
         }
     }
-    if let (Some(ev), Some(cap)) = (evidence, capture.take()) {
-        finish_capture(ev, cap, &netdev.guest().addr, notes);
-    }
+    // The disk comparison runs before the capture is summarised: the
+    // capture holds whatever the guest chose to send, so however that goes,
+    // filesystem.json is already written.
     if let (Some(ev), Some(before)) = (evidence, baseline.as_ref()) {
         disk_step("Comparing guest disk", notes, |n| {
             if stopped.is_err() {
@@ -1305,6 +1371,9 @@ fn boot_and_attach(
             }
             compare_disk(ev, &rootfs_path, before, n)
         });
+    }
+    if let (Some(ev), Some(cap)) = (evidence, capture.take()) {
+        finish_capture(ev, cap, &netdev.guest().addr, notes);
     }
     // Fail closed: if Firecracker may still be running, the tap is removed
     // but its isolation rules stay, and the error lists them.
@@ -1569,8 +1638,9 @@ fn finish_capture(
             "the kernel dropped {drops} packets before tcpdump read them"
         ));
     }
-    let guest = guest_addr.split('/').next().unwrap_or(guest_addr);
-    let mut parser = evidence::dns::PcapParser::new(guest);
+    // With its prefix: the parser tells the host's end of the subnet from
+    // a source address the guest made up.
+    let mut parser = evidence::dns::PcapParser::new(guest_addr);
     let files = evidence::pcap::rotated_files(ev.dir());
     if let Some(n) = evidence::pcap::rollover_note(&files) {
         add(n);
@@ -1602,26 +1672,25 @@ fn finish_capture(
         if let Err(e) = ev.adopt(f) {
             add(format!("could not make {} private: {e}", f.display()));
         }
-        match ev.read(f) {
-            Ok(bytes) => {
-                if i == 0 {
-                    let cutoff = evidence::dns::packet_span(&bytes).map(|(first, _, _)| first);
-                    lost.extend(feed_head(
-                        ev,
-                        &head_path,
-                        head_exists,
-                        cutoff,
-                        wrapped,
-                        &mut parser,
-                    ));
-                    fed_head = true;
-                }
-                parser.feed(&bytes)
+        // Each rotation is up to 512 MB: read it in pieces, never whole.
+        let mut fed = || {
+            if i == 0 {
+                let cutoff = evidence::dns::first_packet_from(open_capture(ev, f)?)?;
+                lost.extend(feed_head(
+                    ev,
+                    &head_path,
+                    head_exists,
+                    cutoff,
+                    wrapped,
+                    &mut parser,
+                ));
+                fed_head = true;
             }
-            Err(e) => {
-                add(format!("could not read {}: {e}", f.display()));
-                lost.push(format!("{} could not be read", f.display()));
-            }
+            parser.feed_from(open_capture(ev, f)?, None)
+        };
+        if let Err(e) = fed() {
+            add(format!("could not read {}: {e}", f.display()));
+            lost.push(format!("{} could not be read", f.display()));
         }
     }
     if !fed_head {
@@ -1635,26 +1704,35 @@ fn finish_capture(
             &mut parser,
         ));
     }
-    let lost = (!lost.is_empty()).then(|| lost.join("; "));
     let mut summary = parser.finish();
+    // The parser's own reason: a record cap was reached.
+    lost.extend(summary.lost.take());
+    let lost = (!lost.is_empty()).then(|| lost.join("; "));
     if let Some(why) = &lost {
         add(format!("network evidence incomplete: {why}"));
     }
     summary.lost = lost;
-    for (name, body) in [
-        ("dns.json", evidence::dns::dns_json(&summary)),
-        (
-            "connections.json",
-            evidence::dns::connections_json(&summary),
-        ),
-    ] {
+    type WriteJson = fn(&evidence::dns::PcapSummary, io::BufWriter<fs::File>) -> io::Result<()>;
+    let outputs: [(&str, WriteJson); 2] = [
+        ("dns.json", |s, w| evidence::dns::write_dns_json(s, w)),
+        ("connections.json", |s, w| {
+            evidence::dns::write_connections_json(s, w)
+        }),
+    ];
+    for (name, write) in outputs {
+        // Streamed into the file: no second copy of the records in memory.
         let written = ev
             .create_file(name)
-            .and_then(|mut f| io::Write::write_all(&mut f, body.as_bytes()));
+            .and_then(|f| write(&summary, io::BufWriter::new(f)));
         if let Err(e) = written {
             add(format!("could not write {name}: {e}"));
         }
     }
+}
+
+/// A capture file opened for reading in pieces.
+fn open_capture(ev: &evidence::Evidence, path: &Path) -> io::Result<io::BufReader<fs::File>> {
+    Ok(io::BufReader::with_capacity(1 << 20, ev.open(path)?))
 }
 
 /// Feeds the head capture's packets from before `cutoff` (the oldest
@@ -1675,12 +1753,15 @@ fn feed_head(
     if !exists {
         return wrapped.then(|| format!("there is no {HEAD_FILE}"));
     }
-    let bytes = match ev.read(head) {
-        Ok(b) => b,
+    // Two passes, each in pieces: the packets before the cutoff, then the
+    // span of the whole file.
+    let read = open_capture(ev, head)
+        .and_then(|r| parser.feed_from(r, cutoff))
+        .and_then(|()| evidence::dns::packet_span_from(open_capture(ev, head)?));
+    let span = match read {
+        Ok(span) => span,
         Err(e) => return wrapped.then(|| format!("{HEAD_FILE} could not be read: {e}")),
     };
-    parser.feed_before(&bytes, cutoff);
-    let span = evidence::dns::packet_span(&bytes);
     let full = span.is_some_and(|(_, _, n)| n >= u64::from(HEAD_PACKETS));
     let reaches = match (span, cutoff) {
         (Some((_, last, _)), Some(c)) => last >= c,
@@ -1811,6 +1892,7 @@ mod tests {
             gid: firecracker::JAIL_GID,
             jailer_bin: PathBuf::from("/nonexistent"),
             firecracker_bin: PathBuf::from("/nonexistent"),
+            cgroup: Vec::new(),
         };
         let root = jail.chroot_root();
         fs::create_dir_all(&root).unwrap();
@@ -2171,5 +2253,64 @@ mod tests {
         assert_eq!((o.cpus, o.mem_mib, o.disk_gib), (4, 4096, 16));
         assert!(o.lived_in);
         assert_eq!(o.user.as_deref(), Some("alice"));
+    }
+
+    /// A pcap file of TCP SYNs from the guest 172.16.33.2 to 1.2.3.4, one
+    /// per (seconds, destination port).
+    fn syn_pcap(packets: &[(u32, u16)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for w in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65535, 1] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &(sec, port) in packets {
+            let mut f = vec![0x02, 0, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2, 0x08, 0x00];
+            f.extend_from_slice(&[0x45, 0, 0, 40, 0, 1, 0x40, 0, 64, 6, 0, 0]);
+            f.extend_from_slice(&[172, 16, 33, 2, 1, 2, 3, 4]);
+            f.extend_from_slice(&40000u16.to_be_bytes());
+            f.extend_from_slice(&port.to_be_bytes());
+            f.extend_from_slice(&[0; 8]);
+            f.extend_from_slice(&[0x50, 0x02, 0xff, 0xff, 0, 0, 0, 0]);
+            for w in [sec, 0, f.len() as u32, f.len() as u32] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&f);
+        }
+        out
+    }
+
+    /// The head capture is read through the evidence folder in pieces:
+    /// only its packets before the cutoff are fed, and its span still
+    /// covers the whole file.
+    #[test]
+    fn head_capture_is_streamed_up_to_the_cutoff() {
+        let base = std::env::temp_dir().join(format!("fg-head-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ev = evidence::Evidence::create(&evidence::EvidenceSpec {
+            dir: base.clone(),
+            name: "fuuin_x_2026-12-05_10-00-00".into(),
+            owner: None,
+        })
+        .unwrap();
+        let head = ev.dir().join(evidence::pcap::HEAD_FILE);
+        fs::write(&head, syn_pcap(&[(100, 1), (101, 2), (102, 3)])).unwrap();
+        let ring = ev.dir().join("capture.pcap0");
+        fs::write(&ring, syn_pcap(&[(101, 2)])).unwrap();
+        let cutoff = evidence::dns::first_packet_from(open_capture(&ev, &ring).unwrap()).unwrap();
+        assert_eq!(cutoff, Some(101_000_000));
+
+        let mut parser = evidence::dns::PcapParser::new("172.16.33.2/30");
+        let lost = feed_head(&ev, &head, true, cutoff, true, &mut parser);
+        assert_eq!(lost, None, "the head reaches past the cutoff");
+        let s = parser.finish();
+        let ports: Vec<u16> = s.connections.iter().map(|c| c.port).collect();
+        assert_eq!(ports, vec![1]);
+
+        // A missing head while the ring wrapped is a reason, not a panic.
+        let mut parser = evidence::dns::PcapParser::new("172.16.33.2/30");
+        let gone = ev.dir().join("missing.pcap");
+        let lost = feed_head(&ev, &gone, true, cutoff, true, &mut parser).unwrap();
+        assert!(lost.contains("could not be read"), "{lost}");
+        drop(ev);
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,0 +1,12 @@
+# Build images for `cross build` (the Linux release binaries in CI).
+# cross 0.2.5 would otherwise pull ghcr.io/cross-rs/<target>:0.2.5 by tag, and
+# a tag can be moved to a different image. These are the image index digests
+# that the 0.2.5 tags pointed to on 2026-12-05 (read from ghcr.io's registry
+# API), so a moved tag cannot change what builds the released binaries.
+# Update both together with the cross version in .github/workflows/ci.yml.
+
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl@sha256:702154f52b2d8091671aa2c84d5582d849f949977228c735ff8462f93cc0e1e4"
+
+[target.x86_64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-musl@sha256:77db671d8356a64ae72a3e1415e63f547f26d374fbe3c4762c1cd36c7eac7b99"

@@ -51,15 +51,71 @@ fn vm_path(name: &str) -> io::Result<String> {
 }
 
 /// Creates `dir` with mode 0700 if missing (its parents with the default
-/// mode). An existing `dir` is left as it is.
+/// mode), then refuses it unless [`check_owned_dir`] passes. An existing
+/// `dir` is otherwise left as it is.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)?;
     }
     match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
-        r => r,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        r => r?,
     }
+    check_owned_dir(dir)
+}
+
+fn untrusted(dir: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} {why}; another local user could replace what Fuuin saves there",
+            sanitize(&dir.display().to_string())
+        ),
+    )
+}
+
+/// Refuses a folder another local user could fill or swap, for example a
+/// `FUUIN_HOME` under /tmp that someone else created first. `dir` itself
+/// must be a real directory (not a symlink), owned by this user, with no
+/// group or other write bit. Every folder above it (after resolving
+/// symlinks) must be owned by this user or root, and must not be writable
+/// by others unless it has the sticky bit, as /tmp does. Group write on a
+/// parent is allowed: with per-user groups a home folder is often g+w and
+/// that group holds only its owner.
+pub fn check_owned_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let md = fs::symlink_metadata(dir)?;
+    if md.file_type().is_symlink() {
+        return Err(untrusted(dir, "is a symbolic link"));
+    }
+    if !md.is_dir() {
+        return Err(untrusted(dir, "is not a folder"));
+    }
+    if md.uid() != me {
+        return Err(untrusted(dir, &format!("is owned by uid {}", md.uid())));
+    }
+    if md.mode() & 0o022 != 0 {
+        return Err(untrusted(
+            dir,
+            &format!("is writable by other users (mode {:o})", md.mode() & 0o7777),
+        ));
+    }
+    let real = fs::canonicalize(dir)?;
+    for parent in real.ancestors().skip(1) {
+        let pm = fs::metadata(parent)?;
+        if pm.uid() != me && pm.uid() != 0 {
+            return Err(untrusted(parent, &format!("is owned by uid {}", pm.uid())));
+        }
+        if pm.mode() & 0o002 != 0 && pm.mode() & 0o1000 == 0 {
+            return Err(untrusted(
+                parent,
+                "is writable by every user and has no sticky bit",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Remembers whether the stream hit end-of-file, which the tar crate treats
@@ -226,6 +282,98 @@ fn promote(partial: &Path, name: &str, sessions: &Path) -> io::Result<PathBuf> {
     Ok(dest)
 }
 
+/// Renames `from` to `to` only if nothing exists at `to`, atomically where
+/// the platform allows it (macOS `RENAME_EXCL`, Linux `RENAME_NOREPLACE`).
+/// An existing `to` is an `AlreadyExists` error.
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let f = CString::new(from.as_os_str().as_bytes())?;
+        let t = CString::new(to.as_os_str().as_bytes())?;
+        // SAFETY: both pointers are NUL-terminated strings that outlive
+        // the call.
+        #[cfg(target_vendor = "apple")]
+        let r = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
+        // SAFETY: as above; AT_FDCWD resolves both paths as given.
+        #[cfg(target_os = "linux")]
+        let r = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                f.as_ptr(),
+                libc::AT_FDCWD,
+                t.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // A file system or kernel without the flag says EINVAL, ENOTSUP
+        // or ENOSYS; fall back to checking first, below.
+        if !matches!(
+            e.raw_os_error(),
+            Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::ENOSYS)
+        ) {
+            return Err(e);
+        }
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
+}
+
+/// Most names tried for a recovered session before giving up.
+const MAX_RECOVERY_NAMES: u32 = 1000;
+
+/// Moves `partial` to `<sessions>/<name>` without ever replacing an
+/// existing entry: when `<name>` is taken, the copy lands at the first free
+/// `<base>-N`, where `<base>` is `name` without its own `-N` suffix.
+/// Returns the final path. On any error `partial` is removed.
+fn promote_new(partial: &Path, name: &str, sessions: &Path) -> io::Result<PathBuf> {
+    let base = crate::home::session_base(name);
+    let candidates = std::iter::once(name.to_string())
+        .chain((2..MAX_RECOVERY_NAMES).map(|n| format!("{base}-{n}")));
+    for cand in candidates {
+        if !is_session_name(&cand) {
+            continue;
+        }
+        let dest = sessions.join(&cand);
+        match rename_noreplace(partial, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    || e.raw_os_error() == Some(libc::ENOTEMPTY) => {}
+            Err(e) => {
+                let _ = fs::remove_dir_all(partial);
+                return Err(e);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(partial);
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free folder name for {}", sanitize(name)),
+    ))
+}
+
+/// What to do when the local sessions folder already has the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    /// The VM copy replaces it. Only for the session this front just ran:
+    /// the front picked a name free on this machine, so a local folder of
+    /// that name can only be an earlier, partial save of the same session.
+    Replace,
+    /// The local folder is kept and the VM copy is saved beside it under
+    /// a `-N` name. For recovery, where the name comes from the VM and a
+    /// VM that is no longer trusted could name an earlier session to wipe
+    /// its evidence.
+    Keep,
+}
+
 /// Unpacks a tar stream of `<name>/` into `<sessions>/<name>`, replacing
 /// any existing folder of that name. Only regular files and directories
 /// under `<name>/` are accepted; files get mode 0600 and dirs 0700 whatever
@@ -301,10 +449,24 @@ impl ExportLock {
 }
 
 /// Streams `<VM_SESSIONS>/<name>` out of the VM into the local sessions
-/// folder, then deletes the VM copy. Another fuuin process exporting the
-/// same session, or a session that left the VM since it was listed, is an
-/// [`is_busy`] error.
+/// folder, then deletes the VM copy. A local folder of the same name is
+/// replaced, so this is only for the session this front just ran and
+/// named; recovery uses [`recover_session`]. Another fuuin process
+/// exporting the same session, or a session that left the VM since it was
+/// listed, is an [`is_busy`] error.
 pub fn export_session(name: &str) -> io::Result<PathBuf> {
+    export_with(name, Existing::Replace)
+}
+
+/// Like [`export_session`] for a session left in the VM by an earlier run,
+/// whose name the VM supplied. An existing local folder of that name is
+/// never touched: the VM copy is saved as `<name>-N` instead, and the
+/// returned path says where.
+pub fn recover_session(name: &str) -> io::Result<PathBuf> {
+    export_with(name, Existing::Keep)
+}
+
+fn export_with(name: &str, existing: Existing) -> io::Result<PathBuf> {
     check_name(name)?;
     let sessions = crate::home::sessions_dir()?;
     ensure_private_dir(&sessions)?;
@@ -315,13 +477,13 @@ pub fn export_session(name: &str) -> io::Result<PathBuf> {
         lock.remove();
         return Err(busy());
     }
-    let dest = export_locked(name, &sessions)?;
+    let dest = export_locked(name, &sessions, existing)?;
     lock.remove();
     Ok(dest)
 }
 
-/// [`export_session`] once the export lock is held.
-fn export_locked(name: &str, sessions: &Path) -> io::Result<PathBuf> {
+/// [`export_with`] once the export lock is held.
+fn export_locked(name: &str, sessions: &Path, existing: Existing) -> io::Result<PathBuf> {
     let mut child = lima::shell_stream(
         INSTANCE,
         &["sudo", "tar", "-cf", "-", "-C", VM_SESSIONS, name],
@@ -359,7 +521,10 @@ fn export_locked(name: &str, sessions: &Path) -> io::Result<PathBuf> {
             sanitize(&err_text)
         )));
     }
-    let dest = promote(&partial, name, sessions)?;
+    let dest = match existing {
+        Existing::Replace => promote(&partial, name, sessions)?,
+        Existing::Keep => promote_new(&partial, name, sessions)?,
+    };
     delete_in_vm(name)?;
     Ok(dest)
 }
@@ -430,13 +595,14 @@ fn parse_listing(out: &str) -> Vec<String> {
 }
 
 /// Exports every session folder still in the VM (from a run that ended
-/// before its export). A failed listing is one entry with an empty name.
+/// before its export), never over an existing local folder (see
+/// [`recover_session`]). A failed listing is one entry with an empty name.
 pub fn recover_unsaved() -> Vec<(String, io::Result<PathBuf>)> {
     match list_unsaved() {
         Ok(names) => names
             .into_iter()
             .map(|n| {
-                let r = export_session(&n);
+                let r = recover_session(&n);
                 (n, r)
             })
             .collect(),
@@ -587,6 +753,120 @@ mod tests {
         unpack_session(&good_archive(None)[..], NAME, &s).unwrap();
         assert!(!s.join(format!("{NAME}.partial")).exists());
         fs::remove_dir_all(&s).unwrap();
+    }
+
+    /// Unpacks the good archive the way recovery does.
+    fn recover_into(s: &Path, name: &str) -> io::Result<PathBuf> {
+        let mut b = tar::Builder::new(Vec::new());
+        b.append(&dir_header(&format!("{name}/")), io::empty())
+            .unwrap();
+        b.append(&file_header(&format!("{name}/new"), 3), &b"new"[..])
+            .unwrap();
+        let a = b.into_inner().unwrap();
+        let partial = unpack_partial(&a[..], name, s, MAX_EXPORT_BYTES)?;
+        promote_new(&partial, name, s)
+    }
+
+    #[test]
+    fn recovery_never_replaces_an_existing_session() {
+        let s = scratch("recover-keep");
+        // A free name is used as it is.
+        assert_eq!(recover_into(&s, NAME).unwrap(), s.join(NAME));
+        fs::write(s.join(NAME).join("real"), b"real").unwrap();
+        // The same name again: the local folder stays, the copy goes beside it.
+        let second = recover_into(&s, NAME).unwrap();
+        assert_eq!(second, s.join(format!("{NAME}-2")));
+        assert_eq!(fs::read(s.join(NAME).join("real")).unwrap(), b"real");
+        assert_eq!(fs::read(second.join("new")).unwrap(), b"new");
+        // An empty folder, a plain file or a symlink at the name is not
+        // replaced either.
+        fs::create_dir(s.join(format!("{NAME}-3"))).unwrap();
+        fs::write(s.join(format!("{NAME}-4")), b"file").unwrap();
+        std::os::unix::fs::symlink("/nonexistent", s.join(format!("{NAME}-5"))).unwrap();
+        assert_eq!(recover_into(&s, NAME).unwrap(), s.join(format!("{NAME}-6")));
+        assert!(
+            fs::read_dir(s.join(format!("{NAME}-3")))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert_eq!(fs::read(s.join(format!("{NAME}-4"))).unwrap(), b"file");
+        assert!(
+            fs::symlink_metadata(s.join(format!("{NAME}-5")))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // A VM name that already has a suffix numbers from its base, so the
+        // result is still a session name.
+        let suffixed = format!("{NAME}-2");
+        let got = recover_into(&s, &suffixed).unwrap();
+        assert_eq!(got, s.join(format!("{NAME}-7")));
+        assert!(crate::home::is_session_name(&format!("{NAME}-7")));
+        // Nothing partial is left behind.
+        assert!(!s.join(format!("{NAME}.partial")).exists());
+        assert!(!s.join(format!("{suffixed}.partial")).exists());
+        fs::remove_dir_all(s.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_any_existing_target() {
+        let s = scratch("noreplace");
+        let from = s.join("from");
+        fs::create_dir(&from).unwrap();
+        let to = s.join("to");
+        fs::create_dir(&to).unwrap();
+        let e = rename_noreplace(&from, &to).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert!(from.is_dir());
+        let free = s.join("free");
+        rename_noreplace(&from, &free).unwrap();
+        assert!(free.is_dir() && !from.exists());
+        fs::remove_dir_all(s.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn owned_dir_check_refuses_shared_or_foreign_folders() {
+        let s = scratch("owned");
+        let mine = s.join("mine");
+        ensure_private_dir(&mine).unwrap();
+        assert_eq!(
+            fs::metadata(&mine).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Group or other write on the folder itself is refused, even an
+        // existing one.
+        for mode in [0o770, 0o707, 0o777, 0o720] {
+            fs::set_permissions(&mine, fs::Permissions::from_mode(mode)).unwrap();
+            let e = ensure_private_dir(&mine).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
+            assert!(e.to_string().contains("writable by other users"), "{e}");
+        }
+        // Read and search for others is fine: only writes let them swap
+        // evidence.
+        fs::set_permissions(&mine, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&mine).unwrap();
+        // A symlink to a good folder is refused.
+        let link = s.join("link");
+        std::os::unix::fs::symlink(&mine, &link).unwrap();
+        let e = ensure_private_dir(&link).unwrap_err();
+        assert!(e.to_string().contains("symbolic link"), "{e}");
+        // A plain file is refused.
+        let file = s.join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(ensure_private_dir(&file).is_err());
+        // A world-writable parent without the sticky bit is refused; with
+        // the sticky bit (like /tmp) it is fine.
+        let open = s.join("open");
+        fs::create_dir(&open).unwrap();
+        let inner = open.join("sessions");
+        ensure_private_dir(&inner).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        let e = ensure_private_dir(&inner).unwrap_err();
+        assert!(e.to_string().contains("no sticky bit"), "{e}");
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
+        ensure_private_dir(&inner).unwrap();
+        fs::remove_dir_all(s.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -7,7 +7,10 @@
 //! native Linux there is no Lima layer: the same steps run locally (sample
 //! staged in `/dev/shm`, password in a 0600 `/dev/shm` file) and the front
 //! re-executes the installed runner under `sudo` on the same machine. The
-//! password never appears on any command line or in `sudo`'s environment.
+//! password never appears on the runner's command line or in `sudo`'s
+//! environment. Only the discouraged `--root-password` flag puts it on this
+//! front's own command line, for as long as the front runs; the prompt and
+//! `--root-password-file` keep it off every command line.
 
 use std::fs;
 use std::io::{self, IsTerminal};
@@ -351,20 +354,21 @@ fn choose_net(given: Option<NetChoice>) -> Result<NetChoice, ()> {
         .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --net or --no-net."))
 }
 
-/// `--root-password`, else a hidden prompt asked twice.
+/// `--root-password` or `--root-password-file`, else a hidden prompt asked
+/// twice.
 fn choose_password(given: Option<&str>) -> Result<String, ()> {
     const RULE: &str = "Use a non-empty password on a single line.";
     if let Some(p) = given {
         if rootfs::valid_password(p) {
             return Ok(p.to_string());
         }
-        error_panel("--root-password is empty or spans lines", RULE);
+        error_panel("the given root password is empty or spans lines", RULE);
         return Err(());
     }
     if !io::stdin().is_terminal() {
         error_panel(
             "no root password and no terminal to ask on",
-            "Pass --root-password, or run from a terminal.",
+            "Pass --root-password-file, or run from a terminal.",
         );
         return Err(());
     }
@@ -379,7 +383,7 @@ fn choose_password(given: Option<&str>) -> Result<String, ()> {
             }
         })
         .interact()
-        .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --root-password."))
+        .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --root-password-file."))
 }
 
 /// Where the runner writes the session's evidence.
@@ -456,10 +460,10 @@ fn prepare_sessions_dir() -> Result<PathBuf, ()> {
     export::ensure_private_dir(&dir).map_err(|e| {
         error_panel(
             format!(
-                "could not create {}: {e}",
+                "could not use {}: {e}",
                 sanitize(&dir.display().to_string())
             ),
-            "Check the permissions of the folder, or set FUUIN_HOME.",
+            PRIVATE_DIR_HINT,
         )
     })?;
     Ok(dir)
@@ -482,17 +486,23 @@ fn prepare_cache_dir() -> Result<PathBuf, ()> {
         home.as_deref(),
         Some(&fuuin_home),
     );
-    fs::create_dir_all(&dir).map_err(|e| {
+    // Same owner and mode rules as the sessions folder: the root runner
+    // reads guest images from here.
+    export::ensure_private_dir(&dir).map_err(|e| {
         error_panel(
             format!(
-                "could not create {}: {e}",
+                "could not use {}: {e}",
                 sanitize(&dir.display().to_string())
             ),
-            "Check the permissions of the folder, or set FUUIN_HOME.",
+            PRIVATE_DIR_HINT,
         )
     })?;
     Ok(dir)
 }
+
+/// What to do when a Fuuin folder cannot be created or is not private.
+const PRIVATE_DIR_HINT: &str = "Use a folder you own that only you can write to (chmod go-w), \
+     or set FUUIN_HOME to one.";
 
 /// This session's folder name: from the sample's file name and the local
 /// time, with a `-N` suffix if a folder of that name already exists.
@@ -518,13 +528,34 @@ fn new_session_name(sample: &Path, sessions: &Path) -> Result<String, ()> {
     }
 }
 
+/// The note for a recovered session `name` saved at `dest`. When the name
+/// was already taken locally the existing folder was kept, and the note
+/// says so: the VM named a session this machine already has, which a
+/// normal run never does.
+fn recovered_text(name: &str, dest: &Path) -> String {
+    let saved = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if saved == name {
+        format!("Recovered 1 unsaved session: {}", sanitize(name))
+    } else {
+        format!(
+            "Recovered 1 unsaved session as {}: a local session named {} already exists and was \
+             left untouched. Compare the two before trusting the recovered copy.",
+            sanitize(&saved),
+            sanitize(name)
+        )
+    }
+}
+
 /// Exports every session folder left in the VM by an earlier run, with one
 /// note per folder.
 fn recover_with_notes() {
-    for (name, r) in export::recover_unsaved() {
-        let name = sanitize(&name);
+    for (raw, r) in export::recover_unsaved() {
+        let name = sanitize(&raw);
         match r {
-            Ok(_) => note(format!("Recovered 1 unsaved session: {name}")),
+            Ok(dest) => note(recovered_text(&raw, &dest)),
             Err(e) if export::is_busy(&e) => {
                 note(format!("Skipped {name}: another fuuin is saving it."))
             }
@@ -1143,12 +1174,12 @@ fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
     let req = &req;
     let net = q.net(req.net)?;
     if net == NetChoice::On {
+        // The runner inserts its own FORWARD rules above UFW's chains, so the
+        // session's traffic passes whatever UFW's forward policy is. Never
+        // ask for the global policy to be opened: that would outlive the
+        // session and route for every interface on the host.
         if crate::distro::ufw_state_on_host() == crate::distro::UfwState::Drop {
-            error_panel(
-                "UFW blocks forwarding, so the sandbox cannot reach the internet",
-                crate::doctor::UFW_HINT,
-            );
-            return Err(());
+            note(crate::doctor::UFW_DROP_NOTE);
         }
         let forwarding_off = fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
             .map(|v| v.trim() == "0")
@@ -1719,6 +1750,19 @@ mod tests {
         // Other failures keep the old ending.
         let e = ended_of(&Ok(ExitStatus::from_raw(1 << 8)), None, None);
         assert!(matches!(e, Ended::Failed { .. }));
+    }
+
+    #[test]
+    fn recovered_note_says_when_the_local_folder_was_kept() {
+        let name = "fuuin_x_2026-11-21_10-00-00";
+        let same = recovered_text(name, &Path::new("/s").join(name));
+        assert_eq!(same, format!("Recovered 1 unsaved session: {name}"));
+        let beside = recovered_text(name, &Path::new("/s").join(format!("{name}-2")));
+        assert!(beside.contains(&format!("as {name}-2")), "{beside}");
+        assert!(
+            beside.contains("already exists and was left untouched"),
+            "{beside}"
+        );
     }
 
     #[test]

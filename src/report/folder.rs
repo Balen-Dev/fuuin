@@ -445,9 +445,13 @@ impl GuestFile {
                 parts.push(if self.stream == "ksym" {
                     "capped; later text was dropped".to_string()
                 } else {
+                    // The runner keeps the first lines and the newest ones
+                    // past the cap; what came between is gone.
                     match self.sent(g).as_u64() {
-                        Some(n) => format!("capped at {n} lines; later lines were dropped"),
-                        None => "capped; later lines were dropped".to_string(),
+                        Some(n) => format!(
+                            "capped: {n} lines kept from the start and the end, lines between were dropped"
+                        ),
+                        None => "capped: lines between the start and the end were dropped".to_string(),
                     }
                 });
             }
@@ -1099,7 +1103,7 @@ mod tests {
         assert_eq!(
             status(&f, PROCESSES_FILE).note,
             Some(format!(
-                "1 unreadable line; 1 truncated line; capped at 15 lines; later lines were dropped; 2 lines dropped in the guest; the helper died at {at}"
+                "1 unreadable line; 1 truncated line; capped: 15 lines kept from the start and the end, lines between were dropped; 2 lines dropped in the guest; the helper died at {at}"
             ))
         );
         assert_eq!(
@@ -1306,7 +1310,7 @@ mod tests {
         assert_eq!(
             status(&f, SYSCALLS_FILE).note,
             Some(format!(
-                "1 truncated line; capped at 12 lines; later lines were dropped; 1 syscall event lost in the guest (ring 1, incomplete 0, audit backlog 0); 1 line never arrived; the helper went silent at {at}"
+                "1 truncated line; capped: 12 lines kept from the start and the end, lines between were dropped; 1 syscall event lost in the guest (ring 1, incomplete 0, audit backlog 0); 1 line never arrived; the helper went silent at {at}"
             ))
         );
         assert_eq!(
@@ -1441,7 +1445,7 @@ mod tests {
         let note = status(&f, PROCESSES_FILE).note.unwrap();
         assert!(
             note.starts_with(
-                "1 unreadable line; 1 truncated line; capped; later lines were dropped; "
+                "1 unreadable line; 1 truncated line; capped: lines between the start and the end were dropped; "
             ),
             "{note}"
         );

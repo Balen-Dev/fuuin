@@ -12,6 +12,12 @@
 //! the text the guest displayed on the row instead: after the last prompt
 //! marker (`$ ` or `# `) if one is shown, else all of it since the line's
 //! first keystroke. A hidden prompt displays nothing, so nothing is kept.
+//!
+//! The guest draws that row, so such a command is only what the guest
+//! claims was run: it is logged with [`Source::Shown`] and never decides
+//! anything. Whether a line is a shutdown command (which runs the
+//! shutdown memory check early) and whether the session ended after one
+//! are decided only from bytes the analyst typed ([`Source::Typed`]).
 
 use super::Evidence;
 use crate::clock::{now_secs, rfc3339_utc};
@@ -32,10 +38,21 @@ const PENDING_MAX: usize = 16;
 /// Longest CSI parameter string parsed in guest output.
 const CSI_MAX: usize = 32;
 
+/// Where a logged command's text came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// The analyst typed exactly this text, and the guest echoed it.
+    Typed,
+    /// Taken from the row the guest drew (an edited line): the guest chose
+    /// it, so it is the guest's claim, not proof of what the analyst ran.
+    Shown,
+}
+
 /// One entry of `commands.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Logged {
-    Command(String),
+    Command { text: String, source: Source },
     Event(&'static str),
 }
 
@@ -43,6 +60,7 @@ pub enum Logged {
 struct CmdLine<'a> {
     t: String,
     cmd: &'a str,
+    source: Source,
 }
 
 #[derive(Serialize)]
@@ -55,7 +73,11 @@ struct EventLine {
 pub fn to_jsonl_line(t: i64, l: &Logged) -> String {
     let t = rfc3339_utc(t);
     let r = match l {
-        Logged::Command(cmd) => serde_json::to_string(&CmdLine { t, cmd }),
+        Logged::Command { text, source } => serde_json::to_string(&CmdLine {
+            t,
+            cmd: text,
+            source: *source,
+        }),
         Logged::Event(event) => serde_json::to_string(&EventLine { t, event }),
     };
     // Serializing a struct of strings cannot fail.
@@ -86,8 +108,9 @@ pub fn is_shutdown_command(cmd: &str) -> bool {
 enum Pending {
     /// Kept if the row ends with this typed text.
     Typed(Vec<u8>),
-    /// Edited line: the row's displayed text is the command.
-    Shown,
+    /// Edited line: the row's displayed text is the command. Holds the
+    /// typed bytes, so a row showing exactly them still counts as typed.
+    Shown(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,10 +193,24 @@ impl Recorder {
         &self.logged
     }
 
-    /// The most recent logged command.
+    /// The most recent logged command, typed or shown.
     pub fn last_command(&self) -> Option<&str> {
+        self.last().map(|(c, _)| c)
+    }
+
+    /// The most recent logged command if the analyst typed it
+    /// ([`Source::Typed`]); `None` when there is none or the most recent
+    /// one was taken from a row the guest drew. An earlier typed command
+    /// does not stand in for a later shown one, so a guest cannot have an
+    /// old typed `poweroff` explain a shutdown it chose later.
+    pub fn last_typed_command(&self) -> Option<&str> {
+        self.last()
+            .and_then(|(c, s)| (s == Source::Typed).then_some(c))
+    }
+
+    fn last(&self) -> Option<(&str, Source)> {
         self.logged.iter().rev().find_map(|(_, l)| match l {
-            Logged::Command(c) => Some(c.as_str()),
+            Logged::Command { text, source } => Some((text.as_str(), *source)),
             Logged::Event(_) => None,
         })
     }
@@ -210,29 +247,37 @@ impl Recorder {
 
     /// Whether the line typed so far is a shutdown command
     /// ([`is_shutdown_command`]), asked just before its Enter is forwarded.
-    /// An edited line (history recall, completion) is decided from the
-    /// text the row shows, and only when no earlier line is waiting for
-    /// its echo. Any other line is decided from the typed bytes alone (not
-    /// blank, under [`LINE_MAX`], decoded lossily), without waiting for the
-    /// guest's echo or for earlier lines: a `poweroff` sent with its Enter
-    /// in one write reaches here before the guest has echoed it.
+    /// Decided from the typed bytes alone (not blank, under [`LINE_MAX`],
+    /// decoded lossily), without waiting for the guest's echo or for
+    /// earlier lines: a `poweroff` sent with its Enter in one write reaches
+    /// here before the guest has echoed it.
     ///
-    /// So a shutdown command typed at a hidden prompt (as a password) also
+    /// The guest draws the row, so the row never makes a line a shutdown
+    /// command: otherwise a root guest could answer an arrow key or TAB by
+    /// drawing `# poweroff` and have the shutdown memory check run, and
+    /// count as final, at a moment it chose. An edited line (history
+    /// recall, completion) counts only when the analyst typed the whole
+    /// shutdown command and the row shows exactly that, so a recalled `ls`
+    /// over a typed `poweroff` is not one. A recalled or completed shutdown
+    /// is therefore not seen here: the guest goes down without the early
+    /// check, and that is reported rather than trusted.
+    ///
+    /// A shutdown command typed at a hidden prompt (as a password) also
     /// counts here and runs the shutdown hook early; [`Self::end_line`]
     /// still logs only what the guest echoed.
     pub fn current_line_is_shutdown(&self) -> bool {
         if !self.in_line {
             return false;
         }
-        if self.edited {
-            return self.pending.is_empty()
-                && shown(&self.row).is_some_and(|c| is_shutdown_command(&c));
-        }
         let typed = &self.line;
         if typed.iter().all(|c| c.is_ascii_whitespace()) || typed.len() >= LINE_MAX {
             return false;
         }
-        is_shutdown_command(&String::from_utf8_lossy(typed))
+        let text = String::from_utf8_lossy(typed);
+        if !is_shutdown_command(&text) {
+            return false;
+        }
+        !self.edited || shown(&self.row).as_deref() == Some(text.trim())
     }
 
     /// Nothing more will be echoed: settles every line still waiting for
@@ -247,7 +292,7 @@ impl Recorder {
     fn settle(&mut self, t: i64, p: &Pending) {
         let l = match p {
             Pending::Typed(typed) => echoed(&self.row, typed).then(|| command(typed)),
-            Pending::Shown => shown(&self.row).map(Logged::Command),
+            Pending::Shown(typed) => shown(&self.row).map(|text| shown_command(text, typed)),
         };
         if let Some(l) = l {
             self.logged.push((t, l));
@@ -380,12 +425,12 @@ impl Recorder {
             // What the guest showed when Enter was pressed is the command;
             // an empty row may still be waiting for its echo.
             if self.pending.is_empty()
-                && let Some(cmd) = shown(&self.row)
+                && let Some(text) = shown(&self.row)
             {
-                self.logged.push((t, Logged::Command(cmd)));
+                self.logged.push((t, shown_command(text, &typed)));
                 return;
             }
-            Pending::Shown
+            Pending::Shown(typed)
         } else {
             if typed.iter().all(|c| c.is_ascii_whitespace()) || typed.len() >= LINE_MAX {
                 return;
@@ -492,7 +537,22 @@ fn shown(row: &[u8]) -> Option<String> {
 }
 
 fn command(typed: &[u8]) -> Logged {
-    Logged::Command(String::from_utf8_lossy(typed).into_owned())
+    Logged::Command {
+        text: String::from_utf8_lossy(typed).into_owned(),
+        source: Source::Typed,
+    }
+}
+
+/// The command for an edited line whose row shows `text`: typed when the
+/// analyst typed exactly that text (the guest can only have echoed it),
+/// else shown, as the guest drew it.
+fn shown_command(text: String, typed: &[u8]) -> Logged {
+    let source = if String::from_utf8_lossy(typed).trim() == text {
+        Source::Typed
+    } else {
+        Source::Shown
+    };
+    Logged::Command { text, source }
 }
 
 /// The session's console transcript files, fed by the console bridge.
@@ -550,9 +610,11 @@ impl Transcript {
         })
     }
 
-    /// The most recent command the analyst ran, if any.
+    /// The most recent command, only if the analyst typed it
+    /// ([`Recorder::last_typed_command`]). It decides whether a guest
+    /// shutdown was expected, so a command the guest drew never counts.
     pub fn last_command(&self) -> Option<String> {
-        self.rec.last_command().map(String::from)
+        self.rec.last_typed_command().map(String::from)
     }
 
     /// Settles lines still waiting for their echo (the console has ended).
@@ -655,6 +717,20 @@ mod tests {
     use super::*;
     use crate::sandbox::runner::console::ConsoleEvent;
 
+    fn typed(text: &str) -> Logged {
+        Logged::Command {
+            text: text.into(),
+            source: Source::Typed,
+        }
+    }
+
+    fn shown_by_guest(text: &str) -> Logged {
+        Logged::Command {
+            text: text.into(),
+            source: Source::Shown,
+        }
+    }
+
     #[test]
     fn console_log_stops_at_the_cap_and_keeps_counting() {
         use crate::sandbox::runner::evidence::EvidenceSpec;
@@ -721,15 +797,13 @@ mod tests {
         r.output(b"ls -la");
         r.input(b"\r");
         r.output(b"\r\ntotal 0\r\n");
-        assert_eq!(
-            r.commands(),
-            &[(1_795_269_731, Logged::Command("ls -la".into()))]
-        );
+        assert_eq!(r.commands(), &[(1_795_269_731, typed("ls -la"))]);
         assert_eq!(
             to_jsonl_line(1_795_269_731, &r.commands()[0].1),
-            r#"{"t":"2026-11-21T14:02:11Z","cmd":"ls -la"}"#
+            r#"{"t":"2026-11-21T14:02:11Z","cmd":"ls -la","source":"typed"}"#
         );
         assert_eq!(r.last_command(), Some("ls -la"));
+        assert_eq!(r.last_typed_command(), Some("ls -la"));
         assert!(r.console_text().contains("web-07:~$ ls -la\ntotal 0\n"));
     }
 
@@ -751,7 +825,7 @@ mod tests {
         r.output(b"lx\x08 \x08s");
         r.input(b"\n");
         r.output(b"\r\n");
-        assert_eq!(r.commands()[0].1, Logged::Command("ls".into()));
+        assert_eq!(r.commands()[0].1, typed("ls"));
         r.event(ConsoleEvent::Interrupt);
         r.event(ConsoleEvent::Detached);
         assert_eq!(r.commands()[1].1, Logged::Event("interrupt"));
@@ -768,6 +842,9 @@ mod tests {
         r.input(b"\r");
         r.output(b"\r\n");
         assert_eq!(r.last_command(), Some("poweroff"));
+        // Logged as the guest showed it, not as typed.
+        assert_eq!(r.commands()[0].1, shown_by_guest("poweroff"));
+        assert_eq!(r.last_typed_command(), None);
     }
 
     #[test]
@@ -777,6 +854,65 @@ mod tests {
         r.output(b"poweroff");
         r.input(b"\r");
         assert_eq!(r.last_command(), Some("poweroff"));
+        assert_eq!(r.last_typed_command(), None);
+        assert_eq!(
+            to_jsonl_line(1_795_269_731, &r.commands()[0].1),
+            r#"{"t":"2026-11-21T14:02:11Z","cmd":"poweroff","source":"shown"}"#
+        );
+    }
+
+    #[test]
+    fn edited_line_showing_exactly_what_was_typed_is_typed() {
+        // Typed in full, cursor moved left and back: the row shows the
+        // typed text, which the guest can only have echoed.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"poweroff");
+        r.output(b"poweroff");
+        r.input(b"\x1b[D\x1b[C");
+        r.output(b"\x08f");
+        assert!(r.current_line_is_shutdown());
+        r.input(b"\r");
+        assert_eq!(r.commands()[0].1, typed("poweroff"));
+        assert_eq!(r.last_typed_command(), Some("poweroff"));
+    }
+
+    #[test]
+    fn guest_drawn_shutdown_on_an_edited_line_is_never_trusted() {
+        // The analyst types `ls` and presses TAB. The guest answers by
+        // drawing `# poweroff` in concealed text, which the analyst does
+        // not see but the row model reads.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"ls\t");
+        r.output(b"\x1b[8m\r# poweroff\x1b[0m");
+        assert!(!r.current_line_is_shutdown());
+        r.input(b"\r");
+        r.output(b"\r\n");
+        assert_eq!(r.commands()[0].1, shown_by_guest("poweroff"));
+        assert_eq!(r.last_typed_command(), None);
+        // An older typed shutdown does not explain a later guest-drawn one.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"poweroff");
+        r.output(b"poweroff");
+        r.input(b"\r");
+        r.output(b"\r\nweb-07:~$ ");
+        assert_eq!(r.last_typed_command(), Some("poweroff"));
+        r.input(b"\x1b[A");
+        r.output(b"\r# reboot");
+        r.input(b"\r");
+        assert_eq!(r.last_typed_command(), None);
+        // A line settled later from the row (an earlier line was still
+        // waiting for its echo) is shown too.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"ls\r");
+        r.input(b"\t\r");
+        r.output(b"ls\r\n# halt");
+        r.finish();
+        assert_eq!(r.commands()[1].1, shown_by_guest("halt"));
+        assert_eq!(r.last_typed_command(), None);
     }
 
     #[test]
@@ -845,10 +981,10 @@ mod tests {
         assert!(!r.current_line_is_shutdown());
         r.input(b"\r");
         r.output(b"\r\nfile\r\nroot@web-07:~# ");
-        // Recalled: the row shown after the marker.
+        // Recalled: the guest drew it, so it does not count.
         r.input(b"\x1b[A");
         r.output(b"\rroot@web-07:~# sudo poweroff\x1b[K");
-        assert!(r.current_line_is_shutdown());
+        assert!(!r.current_line_is_shutdown());
         r.input(b"\r");
         r.output(b"\r\n");
         assert!(!r.current_line_is_shutdown());
@@ -888,14 +1024,15 @@ mod tests {
     }
 
     #[test]
-    fn edited_line_is_decided_from_the_row() {
-        // Typed `ls`, then recalled `poweroff` from history: the row decides.
+    fn edited_line_needs_the_typed_shutdown_and_a_matching_row() {
+        // Typed `ls`, then recalled `poweroff` from history: the row alone
+        // is the guest's word, so it is not a shutdown line.
         let mut r = Recorder::new();
         r.output(b"web-07:~$ ");
         r.input(b"ls");
         r.input(b"\x1b[A");
         r.output(b"\rweb-07:~$ poweroff\x1b[K");
-        assert!(r.current_line_is_shutdown());
+        assert!(!r.current_line_is_shutdown());
         // Typed `poweroff`, then recalled `ls`: not a shutdown line,
         // although the typed bytes alone would be.
         let mut r = Recorder::new();

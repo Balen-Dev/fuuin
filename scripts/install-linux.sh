@@ -10,8 +10,11 @@
 # Usage: scripts/install-linux.sh [--release [--version X.Y.Z]] [--dry-run] [--no-doctor] [--no-wsl-harden]
 #
 # --release downloads over public HTTPS with curl (no login). Without
-# --version it installs the version in the Cargo.toml next to this script, or
-# the latest release when the script is used on its own.
+# --version it installs the version in the Cargo.toml next to this script.
+# Used on its own (no Cargo.toml), it needs --version: it never falls back to
+# whatever the latest release is. With the GitHub CLI (gh) installed and
+# logged in, the binary's build provenance attestation is verified before it
+# is installed. Without gh, only the release's own SHA256SUMS is checked.
 #
 # The Firecracker pin below matches the one in lima/fuuin.yaml (v1.18.0).
 set -euo pipefail
@@ -49,13 +52,37 @@ fc_sha256() {
 # Release asset name of the prebuilt fuuin for an arch.
 release_asset() { echo "fuuin-linux-$1"; }
 
-# Download base URL for a release version; empty means the latest release.
+# Download base URL for a release version. A version is required: the
+# latest release is whatever was published last, so installing it without
+# naming it would install a root-run binary nobody chose.
 release_base_url() {
-  if [ -n "$1" ]; then
-    echo "https://github.com/${RELEASE_REPO}/releases/download/v$1"
-  else
-    echo "https://github.com/${RELEASE_REPO}/releases/latest/download"
-  fi
+  [ -n "$1" ] || return 1
+  echo "https://github.com/${RELEASE_REPO}/releases/download/v$1"
+}
+
+# A release version as the tags use it (X.Y.Z, with an optional pre-release
+# or build suffix). It ends up in a URL and in the tag ref given to gh, so
+# nothing else passes.
+valid_version() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]
+}
+
+# The version in the URL that github.com/<repo>/releases/latest redirects to
+# (".../releases/tag/vX.Y.Z"). Empty when it does not look like a release tag.
+version_from_tag_url() {
+  local url="${1%$'\r'}" v
+  v="${url##*/releases/tag/v}"
+  if [ "$v" != "$url" ] && valid_version "$v"; then echo "$v"; fi
+}
+
+# The latest release's version, only to tell the user what to pass to
+# --version. Best effort: empty when it cannot be resolved.
+latest_release_version() {
+  local url
+  url="$(curl --silent --show-error --proto '=https' --tlsv1.2 --connect-timeout 20 \
+    --output /dev/null --write-out '%{redirect_url}' \
+    "https://github.com/${RELEASE_REPO}/releases/latest" 2>/dev/null)" || return 0
+  version_from_tag_url "$url"
 }
 
 # Fetches a URL to a file over HTTPS only (redirects included), failing on
@@ -148,7 +175,7 @@ check_kvm() {
   fi
   if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     if is_wsl; then
-      die "/dev/kvm is not readable and writable by $(id -un). WSL2 distros usually have no kvm group and no udev: run sudo chmod 666 /dev/kvm, and to keep it across restarts add command = chmod 666 /dev/kvm under [boot] in /etc/wsl.conf. Then rerun."
+      die "/dev/kvm is not readable and writable by $(id -un). WSL2 distros usually have no kvm group and no udev, so make one rather than opening /dev/kvm to every user: sudo groupadd -f kvm, sudo usermod -aG kvm \"$(id -un)\", sudo chgrp kvm /dev/kvm and sudo chmod 660 /dev/kvm, then open a new shell. To keep it across restarts add command = chgrp kvm /dev/kvm && chmod 660 /dev/kvm under [boot] in /etc/wsl.conf. Then rerun."
     fi
     die "/dev/kvm is not readable and writable by $(id -un). Join the kvm group: sudo usermod -aG kvm \"$(id -un)\" then log out and in again, and rerun."
   fi
@@ -278,23 +305,66 @@ install_fuuin_source() {
   as_root install -m 0755 "$root/target/release/fuuin" "$BIN_DIR/fuuin"
 }
 
+# gh is installed and logged in (gh attestation verify calls the GitHub API).
+gh_ready() {
+  command -v gh >/dev/null && gh auth status >/dev/null 2>&1
+}
+
+# Checks the downloaded binary against its build provenance attestation: it
+# must have been built by this repository's release.yml for tag v<version>.
+# SHA256SUMS comes from the same release as the binary, so anyone able to
+# edit the release can replace both and still pass the checksum. The
+# attestation is signed through Sigstore with the workflow's identity, which
+# release write access cannot forge. Without gh the check cannot run, so the
+# script says so plainly instead of passing in silence.
+verify_release_attestation() {
+  local file="$1" version="$2" name
+  name="$(basename "$file")"
+  if gh_ready; then
+    say "Verifying the build provenance of $name (gh attestation verify)"
+    gh attestation verify "$file" --repo "$RELEASE_REPO" \
+      --signer-workflow "$RELEASE_REPO/.github/workflows/release.yml" \
+      --source-ref "refs/tags/v$version" >/dev/null ||
+      die "$name v$version failed build provenance verification, so it was not installed. Either it was not built by the ${RELEASE_REPO} release workflow for tag v$version, or the release predates attestations (v0.6.0 and earlier have none), or gh is too old for these flags. Build from source instead (run without --release)."
+  else
+    echo "warning: gh (the GitHub CLI) is not installed or not logged in, so the build provenance of $name was NOT verified." >&2
+    echo "warning: only the SHA256SUMS published in the same release was checked. That catches a damaged download, not a release whose files were replaced." >&2
+    echo "warning: to verify, install gh, run 'gh auth login' and rerun, or build from source (run without --release)." >&2
+  fi
+}
+
 install_fuuin_release() {
   local arch="$1" version="$2" asset tmp base
   asset="$(release_asset "$arch")"
-  base="$(release_base_url "$version")"
+  base="$(release_base_url "$version")" || die "no release version given, pass --version X.Y.Z"
   make_tmp
   tmp="$TMP"
-  say "Downloading fuuin ${version:+v$version }${version:-(latest release) }($arch) from $base"
+  say "Downloading fuuin v$version ($arch) from $base"
   fetch "$base/$asset" "$tmp/$asset" || die "could not download $asset from $base (the release must exist and the repository must be public)"
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "could not download SHA256SUMS from $base"
   (cd "$tmp" && grep -F "  $asset" SHA256SUMS | sha256sum -c - >/dev/null) || die "checksum mismatch or missing entry for $asset in SHA256SUMS"
+  verify_release_attestation "$tmp/$asset" "$version"
+  say "fuuin v$version: sha256 $(sha256sum "$tmp/$asset" | cut -d' ' -f1)"
   as_root install -m 0755 "$tmp/$asset" "$BIN_DIR/fuuin"
+}
+
+# Stops a --release install that has no version to install. When the latest
+# release can be looked up, its version is printed so the user can pass it
+# on purpose.
+require_release_version() {
+  local version="$1" latest
+  [ -z "$version" ] || return 0
+  latest="$(latest_release_version)"
+  if [ -n "$latest" ]; then
+    die "--release needs a version and there is no Cargo.toml next to this script. The latest release is v$latest: rerun with --version $latest to install it."
+  fi
+  die "--release needs a version and there is no Cargo.toml next to this script. Rerun with --version X.Y.Z (see https://github.com/${RELEASE_REPO}/releases)."
 }
 
 usage() {
   echo "Usage: $0 [--release [--version X.Y.Z]] [--dry-run] [--no-doctor] [--no-wsl-harden]"
   echo "  --release        download the prebuilt fuuin from the GitHub release instead of building"
-  echo "  --version X.Y.Z  release version for --release (default: the version in Cargo.toml, else the latest release)"
+  echo "  --version X.Y.Z  release version for --release (default: the version in Cargo.toml, required without one)"
   echo "  --dry-run        print the plan and change nothing"
   echo "  --no-doctor      skip the fuuin --doctor run at the end (CI runs it separately)"
   echo "  --no-wsl-harden  inside WSL2, leave /etc/wsl.conf as it is (Windows drives stay open to every Linux user)"
@@ -323,6 +393,10 @@ main() {
   if [ -z "$version" ] && [ -f "$root/Cargo.toml" ]; then
     version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n1)"
   fi
+  if [ "$release" -eq 1 ]; then
+    require_release_version "$version"
+    valid_version "$version" || die "not a release version: '$version' (expected X.Y.Z)"
+  fi
 
   if [ "$dry" -eq 1 ]; then
     say "dry run: nothing will be changed"
@@ -336,7 +410,7 @@ main() {
     say "install missing runner packages with ${mgr:-an unknown package manager}: $(pkg_install_hint "$mgr")"
     say "install firecracker + jailer $FC_VERSION (sha256 $(fc_sha256 "$arch")) to $BIN_DIR"
     if [ "$release" -eq 1 ]; then
-      say "download $(release_asset "$arch") from $(release_base_url "$version") and install to $BIN_DIR/fuuin"
+      say "download $(release_asset "$arch") v$version from $(release_base_url "$version"), check it against SHA256SUMS and its build provenance (gh attestation verify, when gh is logged in), and install to $BIN_DIR/fuuin"
     else
       say "cargo build --release in $root and install to $BIN_DIR/fuuin"
     fi
