@@ -45,6 +45,28 @@ eq "$(runner_packages apt)" "iptables iproute2 e2fsprogs tcpdump util-linux" "ap
 eq "$(runner_packages dnf)" "iptables iproute e2fsprogs tcpdump util-linux" "dnf packages"
 eq "$(pkg_install_hint pacman)" "sudo pacman -S iptables iproute2 e2fsprogs tcpdump util-linux" "pacman hint"
 
+# WSL hardening of /etc/wsl.conf (fake files only, never the real one).
+w="$osr/wsl"
+eq "$(wsl_conf_hardened "$w/missing")" "$(printf '\n[automount]\noptions = "umask=077"')" "wsl.conf absent"
+mkdir -p "$w"
+printf '[boot]\ncommand = chmod 666 /dev/kvm\n' >"$w/boot"
+eq "$(wsl_conf_hardened "$w/boot")" "$(printf '[boot]\ncommand = chmod 666 /dev/kvm\n\n[automount]\noptions = "umask=077"')" "section appended"
+printf '[automount]\nenabled = true\n[network]\nhostname = x\n' >"$w/noopts"
+eq "$(wsl_conf_hardened "$w/noopts")" "$(printf '[automount]\nenabled = true\noptions = "umask=077"\n[network]\nhostname = x')" "options added in section"
+printf '[automount]\noptions = "metadata,uid=1000,umask=22,fmask=11"\n' >"$w/open"
+eq "$(wsl_conf_hardened "$w/open")" "$(printf '[automount]\noptions = "metadata,uid=1000,umask=077"')" "open options closed"
+wsl_conf_is_hardened "$w/open" && { echo "FAIL: open wsl.conf counted as hardened" >&2; fails=$((fails + 1)); }
+wsl_conf_hardened "$w/open" >"$w/closed"
+wsl_conf_is_hardened "$w/closed" || { echo "FAIL: hardened wsl.conf not recognised" >&2; fails=$((fails + 1)); }
+printf '[automount]\noptions="metadata,umask=077"\n' >"$w/tight"
+wsl_conf_is_hardened "$w/tight" || { echo "FAIL: spacing changes the verdict" >&2; fails=$((fails + 1)); }
+printf '[automount] # Windows drives\r\nOptions = "metadata"\r\n' >"$w/crlf"
+eq "$(wsl_conf_hardened "$w/crlf")" "$(printf '[automount] # Windows drives\noptions = "metadata,umask=077"')" "CRLF, header comment and capital Options"
+wsl_conf_is_hardened "$w/missing" && { echo "FAIL: absent wsl.conf counted as hardened" >&2; fails=$((fails + 1)); }
+
+# The Lima template keeps the VM apart from the Mac (checked again at run time).
+grep -q "ignore: true" ../lima/fuuin.yaml || { echo "FAIL: lima/fuuin.yaml forwards ports to the Mac" >&2; fails=$((fails + 1)); }
+
 # The Lima VM installs tcpdump for new VMs.
 grep -q "util-linux tcpdump" ../lima/fuuin.yaml || { echo "FAIL: lima/fuuin.yaml does not install tcpdump" >&2; fails=$((fails + 1)); }
 

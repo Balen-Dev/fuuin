@@ -66,6 +66,169 @@ pub fn instance_state(name: &str) -> io::Result<LimaState> {
     Ok(parse_state(&String::from_utf8_lossy(&out.stdout), name))
 }
 
+/// Ways the effective config of instance `name` lets the VM reach the Mac,
+/// read from `limactl list --json` output. Lima merges
+/// `$LIMA_HOME/_config/default.yaml` and `override.yaml` into every
+/// instance, so `lima/fuuin.yaml` alone does not decide these settings.
+/// Empty when the VM is set up as `lima/fuuin.yaml` asks: no host folders,
+/// no extra networks, no agent or X11 forwarding, nothing copied to the Mac
+/// and no port forwarded from the VM to the Mac.
+pub(crate) fn isolation_problems(json_lines: &str, name: &str) -> Vec<String> {
+    use serde_json::Value;
+    let Some(cfg) = json_lines
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v.get("name").and_then(Value::as_str) == Some(name))
+        .map(|v| v.get("config").cloned().unwrap_or(Value::Null))
+    else {
+        return vec![format!("instance {name:?} not listed")];
+    };
+    if !cfg.is_object() {
+        return vec!["limactl did not report the instance's config".into()];
+    }
+    let non_empty = |key: &str| match cfg.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(_) => true,
+    };
+    let mut problems = Vec::new();
+    if non_empty("mounts") {
+        problems.push("host folders are mounted into the VM (mounts)".into());
+    }
+    if non_empty("networks") {
+        problems.push("extra networks are attached to the VM (networks)".into());
+    }
+    if non_empty("copyToHost") {
+        problems.push("files are copied from the VM to the Mac (copyToHost)".into());
+    }
+    for key in ["forwardAgent", "forwardX11", "forwardX11Trusted"] {
+        if cfg.pointer(&format!("/ssh/{key}")).and_then(Value::as_bool) != Some(false) {
+            problems.push(format!("ssh.{key} is not false"));
+        }
+    }
+    if cfg.get("plain").and_then(Value::as_bool) != Some(true) {
+        let rules = cfg.get("portForwards").and_then(Value::as_array);
+        let rules = rules.map(Vec::as_slice).unwrap_or_default();
+        if rules
+            .iter()
+            .any(|r| r.get("ignore").and_then(Value::as_bool) != Some(true))
+        {
+            problems.push("a port forward rule forwards VM ports to the Mac (portForwards)".into());
+        }
+        if !rules.iter().any(ignores_every_port) {
+            problems.push(
+                "no rule stops VM ports from being forwarded to the Mac (portForwards)".into(),
+            );
+        }
+    }
+    problems
+}
+
+/// True for a port forward rule that ignores every TCP and UDP port on every
+/// guest address, as `lima/fuuin.yaml` writes it.
+fn ignores_every_port(rule: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let range = rule.get("guestPortRange").and_then(Value::as_array);
+    let range: Option<Vec<u64>> = range.map(|r| r.iter().filter_map(Value::as_u64).collect());
+    rule.get("ignore").and_then(Value::as_bool) == Some(true)
+        && rule.get("guestIP").and_then(Value::as_str) == Some("0.0.0.0")
+        && rule.get("guestIPMustBeZero").and_then(Value::as_bool) != Some(true)
+        && rule.get("proto").and_then(Value::as_str) == Some("any")
+        && matches!(range.as_deref(), None | Some([1, 65535]))
+}
+
+/// Ask `limactl` how instance `name` is set up and return what lets it reach
+/// the Mac (see [`isolation_problems`]).
+pub fn isolation_check(name: &str) -> io::Result<Vec<String>> {
+    let out = limactl()?.args(["list", "--json"]).output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "limactl list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(isolation_problems(
+        &String::from_utf8_lossy(&out.stdout),
+        name,
+    ))
+}
+
+/// yq expression for `limactl edit --set` that writes the isolation settings
+/// of `lima/fuuin.yaml` into an instance made from an older template.
+pub const HARDEN_SET: &str = r#".mounts = [] | del(.networks) | del(.copyToHost) | .ssh.loadDotSSHPubKeys = false | .ssh.forwardAgent = false | .ssh.forwardX11 = false | .ssh.forwardX11Trusted = false | .portForwards = [{"guestIP": "0.0.0.0", "guestIPMustBeZero": false, "guestPortRange": [1, 65535], "proto": "any", "ignore": true}]"#;
+
+fn limactl_ok(args: &[&str]) -> io::Result<()> {
+    let out = limactl()?.args(args).output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "limactl {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+/// Bring instance `name` to the isolation settings of `lima/fuuin.yaml` when
+/// [`isolation_check`] finds it open to the Mac: stop it if running, rewrite
+/// its settings with [`HARDEN_SET`], and start it again if it was running.
+/// Returns what was found before (empty when nothing had to change) or an
+/// error naming what is still open, for example a mount that comes from a
+/// global `_config/override.yaml` the instance file cannot remove.
+pub fn harden(name: &str) -> io::Result<Vec<String>> {
+    let before = isolation_check(name)?;
+    if before.is_empty() {
+        return Ok(before);
+    }
+    let was_running = instance_state(name)? == LimaState::Running;
+    if was_running {
+        limactl_ok(&["stop", name])?;
+    }
+    let edited = limactl_ok(&["edit", "--tty=false", name, "--set", HARDEN_SET]);
+    if was_running {
+        // Start again even when the edit failed, so the VM is left as found.
+        start(name, false)?;
+    }
+    edited?;
+    let after = isolation_check(name)?;
+    if after.is_empty() {
+        return Ok(before);
+    }
+    let globals: Vec<String> = global_overrides()
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let hint = if globals.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (Lima merges {} into every instance; remove these settings there)",
+            globals.join(" and ")
+        )
+    };
+    Err(io::Error::other(format!(
+        "the Lima VM is still open to the Mac after the update: {}{hint}",
+        after.join(", ")
+    )))
+}
+
+/// Global Lima config files that are merged into every instance. Their
+/// settings reach the Fuuin VM too, so their presence is worth a look.
+pub fn global_overrides() -> Vec<std::path::PathBuf> {
+    let home = std::env::var_os("LIMA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".lima")));
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    ["default.yaml", "override.yaml"]
+        .iter()
+        .map(|f| home.join("_config").join(f))
+        .filter(|p| p.exists())
+        .collect()
+}
+
 /// Failure text for `limactl start`: the last 20 non-empty lines of the
 /// captured output, sanitized (Lima echoes VM serial output).
 pub(crate) fn start_failure_message(status: &str, captured: &str) -> String {
@@ -227,6 +390,123 @@ mod tests {
         assert_eq!(join_captured("out\n", "err"), "out\nerr");
         assert_eq!(join_captured("", "err"), "err");
         assert_eq!(join_captured("out", ""), "out\n");
+    }
+    fn listed(config: &str) -> String {
+        format!(
+            "{{\"name\":\"other\",\"config\":{{}}}}\n{{\"name\":\"fuuin\",\"config\":{config}}}\n"
+        )
+    }
+    const SSH_OFF: &str =
+        r#""ssh":{"forwardAgent":false,"forwardX11":false,"forwardX11Trusted":false}"#;
+    const IGNORE_ALL: &str = r#"{"guestIP":"0.0.0.0","guestIPMustBeZero":false,"guestPortRange":[1,65535],"hostIP":"127.0.0.1","proto":"any","ignore":true}"#;
+
+    #[test]
+    fn hardened_config_has_no_problems() {
+        let c =
+            format!(r#"{{"mounts":null,"networks":[],{SSH_OFF},"portForwards":[{IGNORE_ALL}]}}"#);
+        assert_eq!(
+            isolation_problems(&listed(&c), "fuuin"),
+            Vec::<String>::new()
+        );
+        let plain = format!(r#"{{{SSH_OFF},"plain":true}}"#);
+        assert_eq!(
+            isolation_problems(&listed(&plain), "fuuin"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn each_opening_to_the_mac_is_reported() {
+        // Lima's defaults: every port forwarded, nothing else.
+        let c = format!(r#"{{{SSH_OFF},"portForwards":null}}"#);
+        let p = isolation_problems(&listed(&c), "fuuin");
+        assert_eq!(p.len(), 1);
+        assert!(p[0].starts_with("no rule stops"));
+
+        // An override.yaml rule comes first and forwards a port.
+        let fwd = r#"{"guestPort":8080,"hostPort":8080}"#;
+        let c = format!(
+            r#"{{"mounts":[{{"location":"~","writable":true}}],"networks":[{{"lima":"shared"}}],"copyToHost":[{{"guest":"/x","host":"/y"}}],"ssh":{{"forwardAgent":true}},"portForwards":[{fwd},{IGNORE_ALL}]}}"#
+        );
+        let p = isolation_problems(&listed(&c), "fuuin").join("\n");
+        for want in [
+            "mounts",
+            "networks",
+            "copyToHost",
+            "ssh.forwardAgent",
+            "ssh.forwardX11 ",
+            "ssh.forwardX11Trusted",
+            "forwards VM ports",
+        ] {
+            assert!(p.contains(want), "{want} missing from {p}");
+        }
+        assert!(!p.contains("no rule stops"));
+
+        // A narrower ignore rule is not enough.
+        for narrow in [
+            IGNORE_ALL.replace("0.0.0.0", "127.0.0.1"),
+            IGNORE_ALL.replace("\"any\"", "\"tcp\""),
+            IGNORE_ALL.replace("65535", "1024"),
+            IGNORE_ALL.replace("\"guestIPMustBeZero\":false", "\"guestIPMustBeZero\":true"),
+        ] {
+            let c = format!(r#"{{{SSH_OFF},"portForwards":[{narrow}]}}"#);
+            let p = isolation_problems(&listed(&c), "fuuin");
+            assert_eq!(p.len(), 1, "{narrow}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn missing_instance_or_config_is_a_problem() {
+        assert_eq!(isolation_problems("", "fuuin").len(), 1);
+        assert_eq!(isolation_problems(r#"{"name":"fuuin"}"#, "fuuin").len(), 1);
+        // ssh settings absent mean Lima did not report them as off.
+        assert_eq!(
+            isolation_problems(
+                &listed(&format!(r#"{{"portForwards":[{IGNORE_ALL}]}}"#)),
+                "fuuin"
+            )
+            .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn shipped_template_passes_the_check() {
+        // lima/fuuin.yaml must carry every setting the check asks for.
+        let y = include_str!("../../lima/fuuin.yaml");
+        for want in [
+            "mounts: []",
+            "guestIP: \"0.0.0.0\"",
+            "guestIPMustBeZero: false",
+            "guestPortRange: [1, 65535]",
+            "proto: any",
+            "ignore: true",
+            "forwardAgent: false",
+            "forwardX11: false",
+            "forwardX11Trusted: false",
+        ] {
+            assert!(y.contains(want), "{want}");
+        }
+        assert!(!y.contains("\nnetworks:") && !y.contains("copyToHost"));
+    }
+
+    #[test]
+    fn harden_set_writes_what_the_check_asks_for() {
+        for want in [
+            ".mounts = []",
+            "del(.networks)",
+            "del(.copyToHost)",
+            ".ssh.forwardAgent = false",
+            ".ssh.forwardX11 = false",
+            ".ssh.forwardX11Trusted = false",
+            r#""guestIP": "0.0.0.0""#,
+            r#""guestIPMustBeZero": false"#,
+            r#""guestPortRange": [1, 65535]"#,
+            r#""proto": "any""#,
+            r#""ignore": true"#,
+        ] {
+            assert!(HARDEN_SET.contains(want), "{want}");
+        }
     }
     #[test]
     fn parses_empty() {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fuuin macOS installer: creates/starts the "fuuin" Lima VM (Firecracker host),
-# builds the Linux runner inside it, installs the runner's packages there
+# checks and fixes its isolation from the Mac, builds the Linux runner inside it, installs the runner's packages there
 # (tcpdump for existing VMs), builds the macOS CLI, and runs --doctor.
 # Idempotent: re-running on a running instance only rebuilds and reinstalls.
 set -euo pipefail
@@ -30,7 +30,12 @@ mem_gib=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 CPUS=$(( ncpu / 2 )); [ "$CPUS" -ge 2 ] || CPUS=2
 MEM_GIB=$(( mem_gib / 2 )); [ "$MEM_GIB" -ge 6 ] || MEM_GIB=6
 
-# 4. Instance
+# 4. Host binary first: it checks and fixes the VM's isolation settings below.
+echo "Building the macOS binary..."
+(cd "$ROOT" && cargo build --release)
+HOST_BIN="$ROOT/target/release/fuuin"
+
+# 5. Instance
 status="$(limactl list --format '{{.Status}}' "$INSTANCE" 2>/dev/null || true)"
 if [ -z "$status" ]; then
   echo "Creating Lima instance '$INSTANCE' (${CPUS} CPUs, ${MEM_GIB} GiB)..."
@@ -41,7 +46,16 @@ elif [ "$status" != "Running" ]; then
   limactl start "$INSTANCE"
 fi
 
-# 5. Build the runner inside the VM from a fresh copy of the source
+# 6. Isolation: no host folders, no port forwards to the Mac, no agent or X11
+# forwarding. Lima merges ~/.lima/_config/default.yaml and override.yaml into
+# every instance, and VMs made from an older lima/fuuin.yaml lack the port
+# forward rule, so the effective settings are read back from Lima and, when
+# they are open, rewritten (the VM restarts once). Fails when a global Lima
+# file keeps a setting open.
+echo "Checking the VM's isolation settings..."
+"$HOST_BIN" __harden-lima || die "the Lima VM could not be isolated from the Mac (see above)."
+
+# 7. Build the runner inside the VM from a fresh copy of the source
 echo "Copying source into the VM..."
 # limactl copy with a relative target ("$INSTANCE:fuuin-src/") can exit 0 and
 # copy nothing (limactl 2.2.1), so every path here is absolute.
@@ -71,11 +85,9 @@ echo "Installing the runner's packages in the VM..."
 limactl shell "$INSTANCE" -- sudo env DEBIAN_FRONTEND=noninteractive apt-get update
 limactl shell "$INSTANCE" -- sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tcpdump
 
-# 6. Host binary
-echo "Building the macOS binary..."
-(cd "$ROOT" && cargo build --release)
+# 8. Host binary
 mkdir -p "$HOME/.local/bin"
-install -m 0755 "$ROOT/target/release/fuuin" "$HOME/.local/bin/fuuin"
+install -m 0755 "$HOST_BIN" "$HOME/.local/bin/fuuin"
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) echo "note: $HOME/.local/bin is not on your PATH; add it to your shell profile." ;;
@@ -83,5 +95,5 @@ esac
 
 echo "Install took $(( SECONDS - START_TS ))s."
 
-# 7. Verify
+# 9. Verify
 "$HOME/.local/bin/fuuin" --doctor

@@ -29,6 +29,7 @@ fn main() -> std::process::ExitCode {
             println!("{}", fuuin::fuuin_version());
             std::process::ExitCode::SUCCESS
         }
+        Mode::HardenLima => fuuin::sandbox::front::run_harden_lima(),
         Mode::Menu if guided => guided::run(Start::Menu),
         Mode::Menu => cli::missing_mode_error().exit(),
         Mode::Check { file, vt_key, .. } if guided => guided::run(Start::Check { file, vt_key }),

@@ -243,6 +243,12 @@ impl KernelMap {
         &self.syms
     }
 
+    /// A code symbol starts exactly at physical address `gpa`.
+    pub fn is_symbol_start(&self, gpa: u64) -> bool {
+        self.phys_to_virt(gpa)
+            .is_some_and(|va| self.syms.binary_search_by_key(&va, |s| s.0).is_ok())
+    }
+
     /// The code symbol at or before `va` and the offset into it.
     pub fn nearest_symbol(&self, va: u64) -> Option<(&str, u64)> {
         self.virt_to_phys(va)?;

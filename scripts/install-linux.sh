@@ -7,7 +7,7 @@
 # Idempotent: packages whose tools are present are not reinstalled, and pinned
 # binaries already present at the right version are kept.
 #
-# Usage: scripts/install-linux.sh [--release [--version X.Y.Z]] [--dry-run] [--no-doctor]
+# Usage: scripts/install-linux.sh [--release [--version X.Y.Z]] [--dry-run] [--no-doctor] [--no-wsl-harden]
 #
 # --release downloads over public HTTPS with curl (no login). Without
 # --version it installs the version in the Cargo.toml next to this script, or
@@ -154,6 +154,77 @@ check_kvm() {
   fi
 }
 
+# /etc/wsl.conf content ($1, or nothing when the file is absent) with every
+# Windows drive mount closed to other Linux users: the [automount] options
+# keep what they had except umask, fmask and dmask, and end in umask=077.
+# The section is added when missing. Without this, drvfs mounts are open to
+# every user in the distro, the jailer's user among them.
+wsl_conf_hardened() {
+  local f="${1:-/dev/null}"
+  [ -e "$f" ] || f=/dev/null
+  awk '
+    function fix(v,   n, i, a, k, out) {
+      gsub(/^"|"$/, "", v)
+      n = split(v, a, ",")
+      out = ""
+      for (i = 1; i <= n; i++) {
+        k = a[i]
+        gsub(/^[ \t]+|[ \t]+$/, "", k)
+        if (k == "" || k ~ /^(umask|fmask|dmask)=/) continue
+        out = out (out == "" ? "" : ",") k
+      }
+      return out (out == "" ? "" : ",") "umask=077"
+    }
+    { sub(/\r$/, "") }
+    /^[ \t]*\[/ {
+      if (insec && !done) { print "options = \"umask=077\""; done = 1 }
+      insec = (tolower($0) ~ /^[ \t]*\[automount\][ \t]*([#;].*)?$/)
+      print
+      next
+    }
+    insec && tolower($0) ~ /^[ \t]*options[ \t]*=/ {
+      v = $0
+      sub(/^[^=]*=[ \t]*/, "", v)
+      sub(/[ \t]+$/, "", v)
+      print "options = \"" fix(v) "\""
+      done = 1
+      next
+    }
+    { print }
+    END {
+      if (insec && !done) { print "options = \"umask=077\""; done = 1 }
+      if (!done) { print ""; print "[automount]"; print "options = \"umask=077\"" }
+    }
+  ' "$f"
+}
+
+# True when wsl.conf ($1) already closes the Windows drives as above
+# (spacing aside).
+wsl_conf_is_hardened() {
+  local f="$1" cur
+  [ -e "$f" ] || return 1
+  cur="$(tr -d ' \t\r' <"$f")"
+  [ "$cur" = "$(wsl_conf_hardened "$f" | tr -d ' \t\r')" ]
+}
+
+# Inside WSL2, close the Windows drives to other Linux users in
+# /etc/wsl.conf (a copy of the old file is kept as wsl.conf.fuuin-bak). The
+# new mount options apply after `wsl --shutdown` from Windows.
+harden_wsl() {
+  local conf="${FUUIN_WSL_CONF:-/etc/wsl.conf}" tmp
+  if wsl_conf_is_hardened "$conf"; then
+    say "Windows drives already closed to other users in $conf"
+    return
+  fi
+  make_tmp
+  tmp="$TMP/wsl.conf"
+  wsl_conf_hardened "$conf" >"$tmp"
+  if [ -e "$conf" ]; then as_root cp -p "$conf" "$conf.fuuin-bak"; fi
+  as_root install -m 0644 "$tmp" "$conf"
+  say "Closed the Windows drives to other Linux users in $conf (old file: $conf.fuuin-bak)"
+  echo "note: run wsl --shutdown from Windows and open the distro again for this to take effect; fuuin --doctor checks it."
+}
+
 install_packages() {
   local mgr missing pkgs
   missing="$(missing_runner_tools | tr '\n' ' ')"
@@ -221,15 +292,16 @@ install_fuuin_release() {
 }
 
 usage() {
-  echo "Usage: $0 [--release [--version X.Y.Z]] [--dry-run] [--no-doctor]"
+  echo "Usage: $0 [--release [--version X.Y.Z]] [--dry-run] [--no-doctor] [--no-wsl-harden]"
   echo "  --release        download the prebuilt fuuin from the GitHub release instead of building"
   echo "  --version X.Y.Z  release version for --release (default: the version in Cargo.toml, else the latest release)"
   echo "  --dry-run        print the plan and change nothing"
   echo "  --no-doctor      skip the fuuin --doctor run at the end (CI runs it separately)"
+  echo "  --no-wsl-harden  inside WSL2, leave /etc/wsl.conf as it is (Windows drives stay open to every Linux user)"
 }
 
 main() {
-  local root release=0 dry=0 version="" arch doctor=1
+  local root release=0 dry=0 version="" arch doctor=1 wsl_harden=1
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -237,6 +309,7 @@ main() {
       --version) shift; version="${1:-}"; [ -n "$version" ] || die "--version needs a value" ;;
       --dry-run) dry=1 ;;
       --no-doctor) doctor=0 ;;
+      --no-wsl-harden) wsl_harden=0 ;;
       -h | --help) usage; exit 0 ;;
       *) usage >&2; die "unknown argument: $1" ;;
     esac
@@ -255,6 +328,9 @@ main() {
     say "dry run: nothing will be changed"
     say "arch: $arch"
     say "check /dev/kvm is present and accessible"
+    if is_wsl && [ "$wsl_harden" -eq 1 ]; then
+      say "close the Windows drives to other Linux users in /etc/wsl.conf (umask=077 under [automount])"
+    fi
     local mgr
     mgr="$(pkg_manager)"
     say "install missing runner packages with ${mgr:-an unknown package manager}: $(pkg_install_hint "$mgr")"
@@ -274,6 +350,7 @@ main() {
   if [ "$(id -u)" -ne 0 ]; then command -v sudo >/dev/null || die "sudo is required to install into $BIN_DIR."; fi
 
   install_packages
+  if is_wsl && [ "$wsl_harden" -eq 1 ]; then harden_wsl; fi
   install_firecracker "$arch"
   if [ "$release" -eq 1 ]; then
     install_fuuin_release "$arch" "$version"

@@ -694,6 +694,28 @@ fn phase<T>(label: &str, what_to_do: &str, f: impl FnOnce() -> io::Result<T>) ->
     }
 }
 
+/// `fuuin __harden-lima`: bring the Lima VM to the isolation settings of
+/// lima/fuuin.yaml, restarting it when a setting has to change.
+pub fn run_harden_lima() -> std::process::ExitCode {
+    match lima::harden(INSTANCE) {
+        Ok(before) if before.is_empty() => {
+            println!("Lima VM \"{INSTANCE}\": isolation settings already in place");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(before) => {
+            println!(
+                "Lima VM \"{INSTANCE}\": isolation settings updated (was: {})",
+                crate::ui::report::sanitize(&before.join(", "))
+            );
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {}", crate::ui::report::sanitize(&e.to_string()));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<SandboxOutcome, ()> {
     let asset_dir = std::env::var_os("FUUIN_ASSET_DIR").map(|d| d.to_string_lossy().into_owned());
     let dev_rootfs =
@@ -739,6 +761,29 @@ fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
                 format!("the Lima VM \"fuuin\" is in state {s:?}"),
                 "Check `limactl list`; `limactl stop fuuin` and try again, \
                  or rerun scripts/install-macos.sh.",
+            );
+            return Err(());
+        }
+    }
+    // Lima merges global config into every instance, and VMs made from an
+    // older lima/fuuin.yaml lack the port forward rule, so the settings that
+    // keep the VM apart from the Mac are read back from Lima every time.
+    match lima::isolation_check(INSTANCE) {
+        Ok(p) if p.is_empty() => {}
+        Ok(p) => {
+            error_panel(
+                format!(
+                    "the Lima VM \"fuuin\" is open to the Mac: {}",
+                    crate::ui::report::sanitize(&p.join(", "))
+                ),
+                "Rerun scripts/install-macos.sh, which updates the VM's settings.",
+            );
+            return Err(());
+        }
+        Err(e) => {
+            error_panel(
+                format!("could not read the Lima VM's settings: {e}"),
+                "Check `limactl list --json`, or rerun scripts/install-macos.sh.",
             );
             return Err(());
         }
@@ -1085,6 +1130,13 @@ fn stage_sample_in(base: &Path, sample: &Path, name: &str) -> io::Result<(PathBu
 /// re-exec the installed runner under `sudo` on this host.
 fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<SandboxOutcome, ()> {
     let sample = prepare_sample(req)?;
+    let open = crate::doctor::open_windows_drives();
+    if !open.is_empty() {
+        note(format!(
+            "WSL2: {} open to every Linux user, so code that escaped the sandbox could reach your Windows files; scripts/install-linux.sh closes them",
+            open.join(", ")
+        ));
+    }
     let sessions = prepare_sessions_dir()?;
     let cache = prepare_cache_dir()?;
     let (req, res) = settle(req, q)?;

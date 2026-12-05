@@ -39,9 +39,10 @@ Each sandbox run leaves one folder with these files:
 | `console.log` | text | The full console transcript as your terminal showed it (with `--verbose`, the boot log too), up to 256 MiB; `meta.json` notes anything cut. |
 | `commands.jsonl` | JSON Lines | Each command you typed that the guest echoed back, with a UTC timestamp, plus `interrupt` and `detached` events. Input typed at a hidden prompt (a password for `su`) is never written. |
 | `capture.pcap0` … `capture.pcap3` | pcap | Every packet on the guest's network interface, with or without `--net`: with `--no-net` the attempts are the evidence. A ring of four 512 MB files: `capture.pcap0` first, then `capture.pcap1`, ...; once all four are full the oldest is overwritten (and `meta.json` notes it). Open them with Wireshark or `tcpdump -r`. |
+| `capture-head.pcap` | pcap | The first 100,000 IPv4 packets other than bulk TCP data (UDP, ICMP and every other protocol, DNS over TCP, and TCP packets with SYN, FIN or RST), never overwritten. A sample that floods the ring to push its first lookups out of it cannot erase them here. Its packets from before the ring's oldest packet are added to `dns.json` and `connections.json`. |
 | `tcpdump.log` | text | `tcpdump`'s own messages. |
-| `dns.json` | JSON | DNS queries found in the capture: name, type, status and answers. |
-| `connections.json` | JSON | Every destination the guest tried to reach (protocol, address, port, packets, bytes) and whether it ever answered. |
+| `dns.json` | JSON | DNS queries found in the capture: name, type, status and answers. `complete` is `false` (with `lost` saying why) when some packets may never have been read: the ring filled all four files (so bulk TCP data from before its oldest packet may be gone), `capture-head.pcap` filled up before the ring's oldest packet, a capture stopped early or a file could not be read, or the kernel dropped packets. |
+| `connections.json` | JSON | Every destination the guest tried to reach (protocol, address, port, packets, bytes) and whether it ever answered. `complete` and `lost` as in `dns.json`. |
 | `filesystem.json` | JSON | Files added, modified and deleted on the guest's disk, with a summary; added files carry a SHA-256. |
 | `processes.jsonl` | JSON Lines | Guest-reported: every process start and exit in the guest, and uid changes, as the guest helper saw them. See [Guest-reported evidence](#guest-reported-evidence). |
 | `file_events.jsonl` | JSON Lines | Guest-reported: every file created, written, renamed, deleted or changed in attributes in the guest, with the process that did it when the kernel says. |
@@ -152,12 +153,12 @@ The memory check looks for a sample that patched the guest kernel (a rootkit hoo
 - Green (`kernel unchanged`): kernel code and read-only data match login. Pages written in user space are counted but are not findings.
 - Yellow:
   - `Memory check skipped: ...`: the check could not give a verdict (for example no free room for the snapshot).
-  - `kernel self-patch at <symbol>+<offset> (N sites)`: the only changes in kernel code look like the kernel's own patching (jump labels, static keys): one aligned instruction flipped between a NOP and an unconditional branch whose target is inside kernel code. It is an instruction pattern, not a list of known patch sites, so it is shown, not passed as green.
+  - `kernel self-patch at <symbol>+<offset> (N sites)`: the only changes in kernel code are the kernel's own patching, at the sites the pinned kernel image lists. A jump label site (static keys, both architectures) may only flip between a NOP and a jump to that site's own target. A static call site or trampoline (x86_64) may only hold a NOP, a padded `ret`, `xor %eax,%eax`, or a call or jump to the start of a kernel function. Fuuin finds the sites in the image itself (the `__jump_table` array, and on x86_64 the static call list in the vmlinux symbol table) and records how many in `patch_sites`. The same change anywhere else is red. It is still shown, not passed as green: a guest with kernel write could flip a static key or retarget a static call to another function.
   - `kernel unchanged since <checkpoint> · an earlier snapshot was lost`: no change was found, but an earlier checkpoint failed after the guest was paused, so pages written before it may never have been compared (`tracking_gap` in `memory.json`).
   - No symbol map: changes inside the kernel image span are reported without regions.
 - Red (`kernel code modified at <symbol>+<offset>`): kernel code or read-only data differs from login in any other way, including a branch flipped to a target outside kernel code or a branch retargeted to another branch.
 
-**A missed final check.** If the guest shuts down before the final checkpoint can run, `final_check` says `missed: the guest shut down before the final check`, and the earlier checkpoints stand. A session killed before then keeps that value on disk.
+**A missed final check.** If the guest shuts down before the final checkpoint can run, `final_check` says `missed: the guest shut down before the final check`, and the earlier checkpoints stand. A session killed before then keeps that value on disk. A final check that was skipped (for example for lack of snapshot space) in a session that ended normally makes the "Final memory check was missed" sign noted, and any checkpoint skipped after the last compared one makes "Kernel code was changed" noted rather than clear.
 
 **`memory.json`**:
 
@@ -166,12 +167,13 @@ The memory check looks for a sample that patched the guest kernel (a rootkit hoo
 | `mode` | `end`, `every=N` or `off`. |
 | `symbols` | The kernel symbol map used, or `null` when there was none. |
 | `final_check` | `done`, or the `missed: ...` reason (also when the final checkpoint was skipped). |
-| `tracking_gap` | `true` when a checkpoint after login failed once the guest was paused (other than for lack of space): its pages may never have been analysed, so later "unchanged" lines are yellow. |
+| `tracking_gap` | `true` when a checkpoint after login failed once the guest was paused (running out of snapshot space included, which a guest can force): its pages may never have been analysed, so later "unchanged" lines are yellow and the "Kernel code was changed" sign is noted, not clear. |
+| `patch_sites` | How many jump label and static call sites the self-patch class was checked against (`{"jump_labels": N, "static_calls": N}`), or `null` when the image's sites were not found and a self-patch is only an instruction pattern. |
 | `skipped` | Present only when the check did not run at all (for example on a piped console): the reason, with no checkpoints. |
 | `checkpoints[].trigger` | `login`, `interval`, `detach`, `shutdown` (a typed shutdown command) or `guest_shutdown` (the guest helper asked, from init's shutdown path). |
 | `checkpoints[].pages` | Pages written since the previous checkpoint, by region. |
 | `checkpoints[].kernel_modified` | Kernel code or read-only data differs from login (self-patches excepted). |
-| `checkpoints[].findings[].class` | `modified` (red), or `self_patch` (yellow): a NOP/branch flip as above. |
+| `checkpoints[].findings[].class` | `modified` (red), or `self_patch` (yellow): a change at a listed patch site, as above. |
 | `checkpoints[].findings` | Every difference from login now (cumulative). |
 | `checkpoints[].restored` | Pages of the previous findings that are back to their login bytes. |
 | `checkpoints[].skipped` | Why the checkpoint did not run, or `null`. |
@@ -329,7 +331,16 @@ Nested virtualization is needed for the MicroVM, so Intel Macs and M1/M2 are not
 scripts/install-macos.sh
 ```
 
-This installs Lima if missing, creates a Lima VM named `fuuin` (Ubuntu 24.04, **no host mounts**, so the VM cannot see your files), installs pinned and checksum-verified Firecracker and jailer in it, builds the runner there, builds the macOS `fuuin` into `~/.local/bin`, and runs `fuuin --doctor`. It is safe to rerun. Rerunning it on an existing VM also installs `tcpdump` there, which session evidence needs (new VMs get it at creation).
+This installs Lima if missing, creates a Lima VM named `fuuin` (Ubuntu 24.04, **no host mounts**, so the VM cannot see your files), installs pinned and checksum-verified Firecracker and jailer in it, builds the runner there, builds the macOS `fuuin` into `~/.local/bin`, and runs `fuuin --doctor`. It is safe to rerun. Rerunning it on an existing VM also brings the VM's isolation settings up to date (see below) and installs `tcpdump` there, which session evidence needs (new VMs get it at creation).
+
+**How the Lima VM is kept apart from the Mac.** The VM is the second wall behind Firecracker, so it is set up to give code that escaped Firecracker as little as possible:
+
+- No folder of the Mac is mounted, no SSH agent or X11 display is forwarded, and nothing is copied from the VM to the Mac.
+- No port is forwarded. By default Lima forwards every TCP and UDP port opened in a VM to the Mac's `127.0.0.1`; `lima/fuuin.yaml` ignores all of them. `limactl shell` and `limactl copy` use Lima's SSH port, which these rules do not touch.
+- Lima merges `~/.lima/_config/default.yaml` and `override.yaml` into every instance, and a VM made from an older `lima/fuuin.yaml` keeps its old settings. So the installer reads the settings back from Lima (`fuuin __harden-lima`), rewrites them in the instance when they are open, restarting the VM once, and fails when a global Lima file keeps a setting open. Every sandbox run checks the same settings and refuses to start when one is open, and `fuuin --doctor` shows them as "Lima VM kept apart from the Mac".
+- Before every session the runner puts a rule first in the VM's firewall that drops every packet sent by the jailer's user (uid 60500), which Firecracker runs as. Firecracker needs no sockets of its own, so code that escaped Firecracker and the jailer cannot reach the internet, your LAN or the Mac's loopback (Lima's `192.168.5.2`). The same rule is set on Linux and WSL2 hosts.
+
+What this does not cover: code that becomes root in the VM after escaping can remove the firewall rule and reach services that listen only on the Mac's `127.0.0.1` through `192.168.5.2`. The port forward rules are applied by Lima on the Mac and stay in force.
 
 The Lima VM is the Linux host, not the sandbox. Fuuin starts it when needed and leaves it running between sessions. Stop it with:
 
@@ -364,6 +375,9 @@ On Windows, Fuuin runs inside a WSL2 distro as a Linux program, not as a Windows
 - Nested virtualization gives the distro its `/dev/kvm`. Windows 11 has it on by default. Windows 10 needs `nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown` from Windows and a fresh start of the distro.
 - `/dev/kvm` must exist inside the distro and be readable and writable by you. WSL2 distros usually have no `kvm` group and no udev, so run `sudo chmod 666 /dev/kvm`, and to keep it across restarts add `command = chmod 666 /dev/kvm` under `[boot]` in `/etc/wsl.conf`. `fuuin --doctor` detects WSL2 and prints these hints when `/dev/kvm` is missing or not accessible.
 - `scripts/install-linux.sh` is the install path, run inside the distro. It builds `fuuin`, installs Firecracker and jailer and the runner's packages, and runs `fuuin --doctor`.
+- WSL2 mounts the Windows drives (`/mnt/c` and so on) open to every user in the distro, so code that escaped Firecracker as the jailer's user could read and change your Windows files and start Windows programs from them. The installer closes them to other users: it sets `umask=077` in the `[automount]` options of `/etc/wsl.conf`, keeps your other options and saves the old file as `/etc/wsl.conf.fuuin-bak`. Run `wsl --shutdown` from Windows and open the distro again for it to take effect. `fuuin --doctor` checks the mounted drives ("Windows drives private to your user"). Pass `--no-wsl-harden` to leave `/etc/wsl.conf` alone.
+- Windows interop stays on, so you can still start Windows programs from the distro. Closing the drives keeps the jailer's user away from the program files on them, but interop itself is a way from the distro into Windows that Fuuin does not test. To close it for certain, set `enabled = false` under `[interop]` in `/etc/wsl.conf`.
+- WSL2 has no second VM of Fuuin's own, as Lima is on macOS. The distro is the Linux host, shared with whatever else you run in it, so treat it like a native Linux host and keep its own services off.
 - Swap is on by default in WSL2, so the swap caveat in the trust section applies: disable it with `swap=0` under `[wsl2]` in `.wslconfig`, or accept that session pages can reach the Windows swap file.
 - Mirrored networking mode (`networkingMode=mirrored` in `.wslconfig`) is untested. The default NAT mode is what the native Linux path expects.
 - Tested on 2026-11-30 on Windows 11 with an Ubuntu WSL2 distro in the default NAT mode: `scripts/verify-x86.sh` installed Fuuin, generated the same kernel symbol map as a native Linux host, and the end to end suite passed.

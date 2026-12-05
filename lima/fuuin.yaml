@@ -20,6 +20,24 @@ images:
 # Hard requirement: the VM must never see the user's files.
 mounts: []
 
+# Nothing listening in the VM is forwarded to the Mac. Lima forwards every
+# guest TCP and UDP listener to the Mac's 127.0.0.1 by default, which would
+# let code that escaped Firecracker take local ports on the Mac. limactl
+# shell and copy use the SSH port, which Lima sets up apart from these rules.
+portForwards:
+- guestIP: "0.0.0.0"
+  guestIPMustBeZero: false
+  guestPortRange: [1, 65535]
+  proto: any
+  ignore: true
+
+# No agent or display forwarding into the VM.
+ssh:
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+  forwardX11: false
+  forwardX11Trusted: false
+
 containerd:
   system: false
   user: false

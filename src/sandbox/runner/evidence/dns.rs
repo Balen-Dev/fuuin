@@ -42,6 +42,9 @@ pub struct Connection {
 pub struct PcapSummary {
     pub queries: Vec<DnsRecord>,
     pub connections: Vec<Connection>,
+    /// Why some captured packets were never read (the ring wrapped past
+    /// what the head capture kept); `None` when every packet was read.
+    pub lost: Option<String>,
 }
 
 /// Parses one capture file. See [`PcapParser`] for several rotated files.
@@ -63,7 +66,21 @@ pub fn dns_json(s: &PcapSummary) -> String {
             ..q.clone()
         })
         .collect();
-    pretty(&serde_json::json!({ "queries": queries }))
+    pretty(&with_completeness(
+        serde_json::json!({ "queries": queries }),
+        s,
+    ))
+}
+
+/// `complete` (and, when false, `lost`): whether every packet the guest
+/// sent was read. A guest can flood the ring until its first packets are
+/// overwritten, so an empty list only means "nothing" when this is true.
+fn with_completeness(mut v: serde_json::Value, s: &PcapSummary) -> serde_json::Value {
+    v["complete"] = serde_json::Value::Bool(s.lost.is_none());
+    if let Some(why) = &s.lost {
+        v["lost"] = serde_json::Value::String(sanitize(why));
+    }
+    v
 }
 
 /// `{"connections":[…]}`, pretty-printed, addresses sanitised.
@@ -77,7 +94,10 @@ pub fn connections_json(s: &PcapSummary) -> String {
             ..c.clone()
         })
         .collect();
-    pretty(&serde_json::json!({ "connections": connections }))
+    pretty(&with_completeness(
+        serde_json::json!({ "connections": connections }),
+        s,
+    ))
 }
 
 fn pretty(v: &serde_json::Value) -> String {
@@ -113,6 +133,42 @@ impl PcapParser {
 
     /// Reads one file; stops at the first truncated or oversized record.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.feed_before(bytes, None);
+    }
+
+    /// [`PcapParser::feed`], but only packets captured before `before_us`
+    /// (unix microseconds), if given.
+    pub fn feed_before(&mut self, bytes: &[u8], before_us: Option<i64>) {
+        records(bytes, |ts, data| {
+            if before_us.is_some_and(|b| ts >= b) {
+                return false;
+            }
+            let base = *self.base_us.get_or_insert(ts);
+            self.frame((ts - base) as f64 / 1e6, data);
+            true
+        });
+    }
+}
+
+/// First and last packet time (unix microseconds) and the packet count of
+/// one capture file; `None` for a file with no packet.
+pub fn packet_span(bytes: &[u8]) -> Option<(i64, i64, u64)> {
+    let mut span: Option<(i64, i64, u64)> = None;
+    records(bytes, |ts, _| {
+        span = Some(match span {
+            None => (ts, ts, 1),
+            Some((first, _, n)) => (first, ts, n + 1),
+        });
+        true
+    });
+    span
+}
+
+/// Calls `each(time_us, frame)` for every record of a pcap file, in order,
+/// until it returns false; stops at the first truncated or oversized
+/// record, or at once for a file that is not Ethernet pcap.
+fn records(bytes: &[u8], mut each: impl FnMut(i64, &[u8]) -> bool) {
+    {
         let Some(magic) = bytes.get(..4) else { return };
         let (big, nanos) = match magic {
             [0xd4, 0xc3, 0xb2, 0xa1] => (false, false),
@@ -143,18 +199,22 @@ impl PcapParser {
             };
             let frac_us = if nanos { frac / 1000 } else { frac };
             let ts = i64::from(sec) * 1_000_000 + i64::from(frac_us);
-            let base = *self.base_us.get_or_insert(ts);
-            self.frame((ts - base) as f64 / 1e6, data);
+            if !each(ts, data) {
+                return;
+            }
             at += 16 + data.len();
         }
     }
+}
 
+impl PcapParser {
     pub fn finish(self) -> PcapSummary {
         let mut connections = self.connections;
         connections.sort_by(|a, b| a.first.total_cmp(&b.first));
         PcapSummary {
             queries: self.queries,
             connections,
+            lost: None,
         }
     }
 
@@ -763,5 +823,42 @@ mod tests {
                 .unwrap()
                 .ends_with("evil.test")
         );
+    }
+
+    /// The head capture keeps a lookup the flooded ring lost: fed only up
+    /// to the ring's oldest packet, it adds the lookup without counting
+    /// the overlap twice.
+    #[test]
+    fn head_packets_before_the_ring_are_fed_once() {
+        let early = udp_dns(GUEST, RESOLVER, 40000, 53, &dns_query(7, "c2.example"));
+        let syn = tcp_syn(GUEST, [1, 2, 3, 4], 40001, 443);
+        let head = pcap(&[(0.0, early), (5.0, syn.clone())]);
+        let ring = pcap(&[(5.0, syn.clone()), (6.0, syn)]);
+        let (first, last, n) = packet_span(&ring).unwrap();
+        assert_eq!((last - first, n), (1_000_000, 2));
+        assert_eq!(packet_span(&pcap(&[])), None);
+
+        let mut p = PcapParser::new("172.16.33.2");
+        p.feed_before(&head, Some(first));
+        p.feed(&ring);
+        let s = p.finish();
+        assert_eq!(s.queries.len(), 1);
+        assert_eq!(s.queries[0].name, "c2.example");
+        let c = s.connections.iter().find(|c| c.port == 443).unwrap();
+        assert_eq!(c.packets, 2, "the SYN at 5.0 is read once");
+    }
+
+    #[test]
+    fn json_says_whether_every_packet_was_read() {
+        let mut s = parse_pcap(&example_file(), "172.16.33.2");
+        let v: serde_json::Value = serde_json::from_str(&dns_json(&s)).unwrap();
+        assert_eq!(v["complete"], true);
+        assert!(v.get("lost").is_none());
+        s.lost = Some("the capture ring wrapped".to_string());
+        for body in [dns_json(&s), connections_json(&s)] {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["complete"], false);
+            assert_eq!(v["lost"], "the capture ring wrapped");
+        }
     }
 }

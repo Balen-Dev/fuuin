@@ -77,6 +77,11 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
             ),
             check("Lima instance \"fuuin\"", check_instance, INSTALL_MAC),
             check(
+                "Lima VM kept apart from the Mac",
+                check_lima_isolation,
+                "rerun scripts/install-macos.sh, which updates the VM's settings (fuuin __harden-lima)",
+            ),
+            check(
                 "KVM inside Lima",
                 check_lima_kvm,
                 "the Lima config must enable nestedVirtualization (vz driver, macOS 15+); rerun scripts/install-macos.sh",
@@ -109,6 +114,11 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
                 "WSL2",
                 check_wsl,
                 "on Windows, Fuuin runs inside the WSL2 distro as a Linux program (see README, Windows 11)",
+            ),
+            check(
+                "Windows drives private to your user",
+                check_wsl_drives,
+                WSL_DRIVES_HINT,
             ),
             check(
                 "/dev/kvm present and accessible",
@@ -178,6 +188,68 @@ fn check_wsl() -> CheckResult {
     }
 }
 
+const WSL_DRIVES_HINT: &str = "rerun scripts/install-linux.sh, or put options = \"umask=077\" under [automount] in /etc/wsl.conf, then run wsl --shutdown from Windows and open the distro again";
+
+/// Mount points of Windows drives in `/proc/mounts` text: a source such as
+/// `C:\` (written `C:\134`), or a drvfs mount.
+pub fn windows_drive_mounts(mounts: &str) -> Vec<String> {
+    mounts
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (src, at, fstype, opts) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            let b = src.as_bytes();
+            let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            (drive || fstype == "drvfs" || opts.contains("aname=drvfs")).then(|| at.to_string())
+        })
+        .collect()
+}
+
+/// The drives in `drives` whose mount point other users can reach.
+fn open_drives(drives: &[String]) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    drives
+        .iter()
+        .filter(|d| {
+            std::fs::metadata(d)
+                .map(|m| m.permissions().mode() & 0o007 != 0)
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Inside WSL2, the Windows drives open to every Linux user; empty
+/// elsewhere.
+pub fn open_windows_drives() -> Vec<String> {
+    if !is_wsl() {
+        return Vec::new();
+    }
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    open_drives(&windows_drive_mounts(&mounts))
+}
+
+/// Inside WSL2 every Windows drive should be closed to other Linux users,
+/// the jailer's user among them: by default they are open to everyone, so
+/// code that escaped Firecracker could read and change the Windows user's
+/// files and run Windows programs from them.
+fn check_wsl_drives() -> CheckResult {
+    if !is_wsl() {
+        return CheckResult::Skip("not WSL".into());
+    }
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let drives = windows_drive_mounts(&mounts);
+    if drives.is_empty() {
+        return CheckResult::Pass("no Windows drives mounted".into());
+    }
+    let open = open_drives(&drives);
+    if open.is_empty() {
+        CheckResult::Pass(format!("{} closed to other users", drives.join(", ")))
+    } else {
+        CheckResult::Fail(format!("{} open to other users", open.join(", ")))
+    }
+}
+
 /// What to do about a missing or inaccessible `/dev/kvm`.
 pub fn kvm_hint(wsl: bool) -> String {
     if wsl {
@@ -223,6 +295,27 @@ fn check_limactl() -> CheckResult {
 
 fn instance() -> Result<LimaState, String> {
     lima::instance_state(INSTANCE).map_err(|e| e.to_string())
+}
+
+fn check_lima_isolation() -> CheckResult {
+    match instance() {
+        Ok(LimaState::Running | LimaState::Stopped) => {}
+        _ => return CheckResult::Skip("no instance".into()),
+    }
+    let globals = lima::global_overrides();
+    let note = if globals.is_empty() {
+        String::new()
+    } else {
+        let g: Vec<String> = globals.iter().map(|p| p.display().to_string()).collect();
+        format!("; Lima also merges {} into it", g.join(" and "))
+    };
+    match lima::isolation_check(INSTANCE) {
+        Ok(p) if p.is_empty() => CheckResult::Pass(format!(
+            "no mounts, no port forwards, no agent forwarding{note}"
+        )),
+        Ok(p) => CheckResult::Fail(format!("{}{note}", p.join(", "))),
+        Err(e) => CheckResult::Fail(e.to_string()),
+    }
 }
 
 fn check_instance() -> CheckResult {
@@ -503,6 +596,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_drives_are_found_in_proc_mounts() {
+        let m = "C:\\134 /mnt/c 9p rw,noatime,dirsync,aname=drvfs;path=C:\\;uid=1000 0 0\n\
+                 drvfs /mnt/d drvfs rw 0 0\n\
+                 none /mnt/wsl tmpfs rw 0 0\n\
+                 /dev/sdc / ext4 rw 0 0\n";
+        assert_eq!(windows_drive_mounts(m), ["/mnt/c", "/mnt/d"]);
+        assert!(windows_drive_mounts("").is_empty());
+    }
+
+    #[test]
     fn summarize_counts() {
         let r = [
             ("a", CheckResult::Pass("x".into())),
@@ -530,6 +633,7 @@ mod tests {
                 "macOS 15 or newer",
                 "limactl installed",
                 "Lima instance \"fuuin\"",
+                "Lima VM kept apart from the Mac",
                 "KVM inside Lima",
                 "Firecracker in Lima",
                 "jailer in Lima",
@@ -585,6 +689,7 @@ mod tests {
             [
                 "Host architecture",
                 "WSL2",
+                "Windows drives private to your user",
                 "/dev/kvm present and accessible",
                 "firecracker on PATH",
                 "jailer on PATH",

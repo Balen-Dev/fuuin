@@ -1433,8 +1433,9 @@ fn start_memory_check<'a>(
     cap_mib: u64,
     notes: &mut Vec<String>,
 ) -> evidence::memory::checkpoint::Checkpointer<'a> {
-    use evidence::memory::{checkpoint::Checkpointer, image, symbols};
-    let (image_load_gpa, image) = match image::flatten(&image) {
+    use evidence::memory::{checkpoint::Checkpointer, image, sites, sparse, symbols};
+    let file = image;
+    let (image_load_gpa, image) = match image::flatten(&file) {
         Ok(laid_out) => laid_out,
         Err(e) => {
             let msg = format!("kernel image not usable as the memory baseline: {e}");
@@ -1451,6 +1452,22 @@ fn start_memory_check<'a>(
             (None, None)
         }
     };
+    let patch_sites = if image.is_empty() {
+        None
+    } else {
+        match sites::PatchSites::find(sparse::HOST, &file, image_load_gpa, &image) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let msg = format!(
+                    "kernel patch sites not found, so kernel self-patches are judged by their shape alone: {e}"
+                );
+                note(crate::ui::report::sanitize(&msg));
+                notes.push(msg);
+                None
+            }
+        }
+    };
+    drop(file);
     let mut cp = Checkpointer::new(
         api,
         snap_dir,
@@ -1461,6 +1478,7 @@ fn start_memory_check<'a>(
         opts.memory_check,
     );
     cp.set_symbols(label);
+    cp.set_patch_sites(patch_sites);
     cp
 }
 
@@ -1525,13 +1543,31 @@ fn finish_capture(
         note(&n);
         notes.push(n);
     };
+    // Every reason some packets were never read: each makes the network
+    // evidence incomplete, so its signs cannot read Clear.
+    let mut lost: Vec<String> = Vec::new();
     match cap.try_wait() {
-        Ok(Some(status)) => add(format!("packet capture stopped early: {status}")),
+        Ok(Some(status)) => lost.push(format!("packet capture stopped early: {status}")),
         Ok(None) => {}
-        Err(e) => add(format!("packet capture stopped early: {e}")),
+        Err(e) => lost.push(format!("packet capture stopped early: {e}")),
     }
-    if let Err(e) = cap.stop() {
+    let head_error = cap.head_error().map(str::to_string);
+    if let Some(e) = &head_error {
+        add(format!("head packet capture unavailable: {e}"));
+    }
+    let (stopped, head_problem) = cap.stop();
+    if let Err(e) = stopped {
         add(format!("could not stop the packet capture: {e}"));
+    }
+    let log_path = ev.dir().join(evidence::pcap::LOG_FILE);
+    let drops = ev
+        .read(&log_path)
+        .map(|b| evidence::pcap::kernel_drops(&String::from_utf8_lossy(&b)))
+        .unwrap_or(0);
+    if drops > 0 {
+        lost.push(format!(
+            "the kernel dropped {drops} packets before tcpdump read them"
+        ));
     }
     let guest = guest_addr.split('/').next().unwrap_or(guest_addr);
     let mut parser = evidence::dns::PcapParser::new(guest);
@@ -1539,16 +1575,72 @@ fn finish_capture(
     if let Some(n) = evidence::pcap::rollover_note(&files) {
         add(n);
     }
-    for f in files {
-        if let Err(e) = ev.adopt(&f) {
-            add(format!("could not make {} private: {e}", f.display()));
-        }
-        match ev.read(&f) {
-            Ok(bytes) => parser.feed(&bytes),
-            Err(e) => add(format!("could not read {}: {e}", f.display())),
+    let head_path = ev.dir().join(evidence::pcap::HEAD_FILE);
+    let head_exists = fs::symlink_metadata(&head_path).is_ok_and(|m| m.is_file());
+    if head_exists && let Err(e) = ev.adopt(&head_path) {
+        add(format!(
+            "could not make {} private: {e}",
+            head_path.display()
+        ));
+    }
+    // The head capture supplies the packets captured before the ring's
+    // oldest surviving one. Once the ring may have wrapped, bulk TCP data
+    // from before that point is gone whatever the head holds.
+    let wrapped = evidence::pcap::ring_may_have_wrapped(&files);
+    if wrapped {
+        lost.push(
+            "the capture ring filled, so its oldest packets may have been overwritten; \
+             from before its oldest packet only the head capture (all but bulk TCP data) was read"
+                .to_string(),
+        );
+        if let Some(p) = &head_problem {
+            lost.push(p.clone());
         }
     }
-    let summary = parser.finish();
+    let mut fed_head = false;
+    for (i, f) in files.iter().enumerate() {
+        if let Err(e) = ev.adopt(f) {
+            add(format!("could not make {} private: {e}", f.display()));
+        }
+        match ev.read(f) {
+            Ok(bytes) => {
+                if i == 0 {
+                    let cutoff = evidence::dns::packet_span(&bytes).map(|(first, _, _)| first);
+                    lost.extend(feed_head(
+                        ev,
+                        &head_path,
+                        head_exists,
+                        cutoff,
+                        wrapped,
+                        &mut parser,
+                    ));
+                    fed_head = true;
+                }
+                parser.feed(&bytes)
+            }
+            Err(e) => {
+                add(format!("could not read {}: {e}", f.display()));
+                lost.push(format!("{} could not be read", f.display()));
+            }
+        }
+    }
+    if !fed_head {
+        // No ring file was read: the head capture is all there is.
+        lost.extend(feed_head(
+            ev,
+            &head_path,
+            head_exists,
+            None,
+            wrapped,
+            &mut parser,
+        ));
+    }
+    let lost = (!lost.is_empty()).then(|| lost.join("; "));
+    let mut summary = parser.finish();
+    if let Some(why) = &lost {
+        add(format!("network evidence incomplete: {why}"));
+    }
+    summary.lost = lost;
     for (name, body) in [
         ("dns.json", evidence::dns::dns_json(&summary)),
         (
@@ -1563,6 +1655,42 @@ fn finish_capture(
             add(format!("could not write {name}: {e}"));
         }
     }
+}
+
+/// Feeds the head capture's packets from before `cutoff` (the oldest
+/// packet left in the ring; `None` when the ring holds none, and then every
+/// head packet is fed). Returns why some packets were never read: the head
+/// capture is missing or unreadable while the ring `wrapped`, or it filled
+/// up before the ring's oldest packet, so the packets between the two are
+/// gone.
+fn feed_head(
+    ev: &evidence::Evidence,
+    head: &Path,
+    exists: bool,
+    cutoff: Option<i64>,
+    wrapped: bool,
+    parser: &mut evidence::dns::PcapParser,
+) -> Option<String> {
+    use evidence::pcap::{HEAD_FILE, HEAD_PACKETS};
+    if !exists {
+        return wrapped.then(|| format!("there is no {HEAD_FILE}"));
+    }
+    let bytes = match ev.read(head) {
+        Ok(b) => b,
+        Err(e) => return wrapped.then(|| format!("{HEAD_FILE} could not be read: {e}")),
+    };
+    parser.feed_before(&bytes, cutoff);
+    let span = evidence::dns::packet_span(&bytes);
+    let full = span.is_some_and(|(_, _, n)| n >= u64::from(HEAD_PACKETS));
+    let reaches = match (span, cutoff) {
+        (Some((_, last, _)), Some(c)) => last >= c,
+        _ => false,
+    };
+    (full && !reaches).then(|| {
+        format!(
+            "{HEAD_FILE} filled up ({HEAD_PACKETS} packets) before the ring's oldest packet; packets in between were never read"
+        )
+    })
 }
 
 /// A disk-evidence step: a failure is shown, becomes a note in

@@ -616,11 +616,64 @@ impl Drop for NetHandle {
     }
 }
 
+/// `iptables -S OUTPUT 1` line of the rule that drops every packet sent by
+/// the jailer's user `uid`.
+pub(crate) fn jail_output_rule(uid: u32) -> String {
+    format!("-A OUTPUT -m owner --uid-owner {uid} -j DROP")
+}
+
+/// Put [`jail_output_rule`] first in OUTPUT for IPv4, and for IPv6 when the
+/// host has it, unless it already is. Firecracker runs as the jailer's user
+/// and needs no sockets of its own (the tap and vsock do not pass through
+/// OUTPUT), so code that escaped Firecracker and the jailer cannot reach the
+/// internet, the LAN or the host's own services from there: on macOS that
+/// includes the Mac's loopback behind Lima's 192.168.5.2, on Windows the
+/// WSL2 NAT gateway. The rule is left in place after the session, like a
+/// host setting, and is checked again before every session.
+fn lock_jail_output() -> io::Result<()> {
+    let want = jail_output_rule(JAIL_UID);
+    let uid = JAIL_UID.to_string();
+    let ipv6 = Path::new("/proc/net/if_inet6").exists();
+    for tool in ["iptables", "ip6tables"] {
+        if tool == "ip6tables" && !ipv6 {
+            continue;
+        }
+        let first = || {
+            host_out(&[tool, "-w", "-S", "OUTPUT", "1"])
+                .map(|o| o.trim().to_string())
+                .unwrap_or_default()
+        };
+        if first() != want {
+            host(&argv(&[
+                tool,
+                "-w",
+                "-I",
+                "OUTPUT",
+                "1",
+                "-m",
+                "owner",
+                "--uid-owner",
+                &uid,
+                "-j",
+                "DROP",
+            ]))?;
+        }
+        let got = first();
+        if got != want {
+            return Err(io::Error::other(format!(
+                "{tool}: could not put the jailer's outbound drop rule first in OUTPUT (first rule is {got:?})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Creates the session's tap (owned by the jailer uid), addresses it, and
 /// adds the firewall rules for `choice`. On error everything already done
 /// is undone.
 pub fn setup_net(session_id: &str, choice: NetChoice) -> io::Result<NetHandle> {
     let backend = iptables_backend()?;
+    lock_jail_output()?;
     let tap = tap_name(session_id);
     if Path::new("/sys/class/net").join(&tap).exists() {
         return Err(io::Error::other(format!(
@@ -691,6 +744,14 @@ pub fn setup_net(session_id: &str, choice: NetChoice) -> io::Result<NetHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jail_output_rule_matches_iptables_s_output() {
+        assert_eq!(
+            jail_output_rule(60_500),
+            "-A OUTPUT -m owner --uid-owner 60500 -j DROP"
+        );
+    }
 
     fn parse_mac(m: &str) -> Vec<u8> {
         let parts: Vec<&str> = m.split(':').collect();

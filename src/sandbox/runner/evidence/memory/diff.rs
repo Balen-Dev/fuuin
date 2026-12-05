@@ -5,6 +5,7 @@
 //! pristine Image file. Findings are cumulative: every code/rodata page
 //! written since login is compared with its baseline page.
 
+use super::sites::{self, PatchSites, Site};
 use super::sparse::{Arch, HOST, PAGE};
 use super::symbols::{KernelMap, Region};
 use serde::Serialize;
@@ -218,6 +219,48 @@ pub fn is_self_patch_x86(old: &[u8], new: &[u8], at: Option<(&KernelMap, u64)>) 
     })
 }
 
+/// An arm64 change at a jump label site: both words are a NOP or the
+/// site's own `B` to its target, and they differ.
+fn a64_site_patch(old: &[u8], new: &[u8], gpa: u64, sites: &PatchSites) -> bool {
+    let (Some(o), Some(n)) = (word(old), word(new)) else {
+        return false;
+    };
+    let Some(Site::Jump(target)) = sites.at(gpa) else {
+        return false;
+    };
+    let ok = |w: u32| w == NOP || (is_b(w) && b_target(w, gpa) == Some(target));
+    o != n && ok(o) && ok(n)
+}
+
+/// A call or jump target that starts a kernel function. Without a map
+/// there is no way to tell, and any target passes.
+fn function_start(target: u64, map: Option<&KernelMap>) -> bool {
+    map.is_none_or(|m| m.region(target) == Region::Code && m.is_symbol_start(target))
+}
+
+/// One x86 instruction (`insn`, at `gpa`) in a form the kernel writes at
+/// `site`: a NOP or the jump to its target at a jump label; a NOP, a
+/// padded `ret`, `xor %eax,%eax`, or a call or jump to the start of a
+/// kernel function at a static call site or trampoline.
+fn x86_site_form(insn: &[u8], gpa: u64, site: Site, map: Option<&KernelMap>) -> bool {
+    match site {
+        Site::Jump(target) => {
+            insn == sites::NOP5
+                || insn == sites::NOP2
+                || sites::x86_jmp_to(insn, gpa as usize, target as usize)
+        }
+        Site::Call => match insn {
+            [0xe8 | 0xe9, a, b, c, d] => {
+                let rel = i64::from(i32::from_le_bytes([*a, *b, *c, *d]));
+                (gpa + 5)
+                    .checked_add_signed(rel)
+                    .is_some_and(|t| function_start(t, map))
+            }
+            i => i == sites::NOP5 || i == sites::RET5 || i == sites::XOR5,
+        },
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes.iter().take(HEX_BYTES) {
@@ -293,8 +336,25 @@ pub fn page_findings_for(
     map: Option<&KernelMap>,
     out: &mut Vec<(u64, Finding)>,
 ) {
+    page_findings_with(arch, gpa, old, new, map, None, out)
+}
+
+/// [`page_findings_for`] checked against the kernel's patch sites: with
+/// `sites`, only a change at a listed site, in a form the kernel writes
+/// there, is a self-patch. Without them the shape alone decides (see
+/// [`is_self_patch`] and [`is_self_patch_x86`]), and `memory.json` says the
+/// sites were not checked.
+pub fn page_findings_with(
+    arch: Arch,
+    gpa: u64,
+    old: &[u8; 4096],
+    new: &[u8; 4096],
+    map: Option<&KernelMap>,
+    sites: Option<&PatchSites>,
+    out: &mut Vec<(u64, Finding)>,
+) {
     if arch == Arch::X86_64 {
-        return page_findings_x86(gpa, old, new, map, out);
+        return page_findings_x86(gpa, old, new, map, sites, out);
     }
     // End of the last word already reported as a self-patch: a flip whose
     // middle byte is unchanged splits into two runs in the same word.
@@ -308,8 +368,11 @@ pub fn page_findings_for(
                 continue;
             }
             let all = (ws..we).step_by(4).all(|w| {
-                let at = map.map(|m| (m, gpa + w as u64));
-                is_self_patch(&old[w..w + 4], &new[w..w + 4], at)
+                let g = gpa + w as u64;
+                match sites {
+                    Some(st) => a64_site_patch(&old[w..w + 4], &new[w..w + 4], g, st),
+                    None => is_self_patch(&old[w..w + 4], &new[w..w + 4], map.map(|m| (m, g))),
+                }
             });
             if all {
                 for w in (ws..we).step_by(4) {
@@ -333,13 +396,18 @@ fn page_findings_x86(
     old: &[u8; 4096],
     new: &[u8; 4096],
     map: Option<&KernelMap>,
+    sites: Option<&PatchSites>,
     out: &mut Vec<(u64, Finding)>,
 ) {
     // End of the last instruction reported as a self-patch: a flip whose
     // middle bytes are unchanged splits into runs inside one instruction.
     let mut patched_end = 0;
     for (s, e) in runs(old, new) {
-        if s < patched_end {
+        // A run that starts inside an instruction already reported as a
+        // self-patch is checked from that instruction's end on, so bytes
+        // past it are never hidden behind it.
+        let s = s.max(patched_end);
+        if s >= e {
             continue;
         }
         let start = gpa + s as u64;
@@ -347,15 +415,39 @@ fn page_findings_x86(
         if patchable {
             // The instruction may start up to len - 1 bytes before the run
             // (a retargeted call keeps its opcode byte).
-            let window = [5usize, 2].into_iter().find_map(|len| {
-                (s.saturating_sub(len - 1)..=s)
-                    .filter(|&w| w >= patched_end && e <= w + len && w + len <= old.len())
-                    .find(|&w| {
-                        let at = map.map(|m| (m, gpa + w as u64));
-                        is_self_patch_x86(&old[w..w + len], &new[w..w + len], at)
+            let window = if let Some(st) = sites {
+                let lo = gpa + s.saturating_sub(4) as u64;
+                st.starting_in(lo, gpa + s as u64)
+                    .into_iter()
+                    .find_map(|(g, site)| {
+                        let w = (g - gpa) as usize;
+                        let lens: &[usize] = match site {
+                            Site::Jump(_) => &[5, 2],
+                            Site::Call => &[5],
+                        };
+                        lens.iter()
+                            .copied()
+                            .find(|&len| {
+                                w >= patched_end
+                                    && e <= w + len
+                                    && w + len <= old.len()
+                                    && old[w..w + len] != new[w..w + len]
+                                    && x86_site_form(&old[w..w + len], g, site, map)
+                                    && x86_site_form(&new[w..w + len], g, site, map)
+                            })
+                            .map(|len| (w, len))
                     })
-                    .map(|w| (w, len))
-            });
+            } else {
+                [5usize, 2].into_iter().find_map(|len| {
+                    (s.saturating_sub(len - 1)..=s)
+                        .filter(|&w| w >= patched_end && e <= w + len && w + len <= old.len())
+                        .find(|&w| {
+                            let at = map.map(|m| (m, gpa + w as u64));
+                            is_self_patch_x86(&old[w..w + len], &new[w..w + len], at)
+                        })
+                        .map(|w| (w, len))
+                })
+            };
             if let Some((w, len)) = window {
                 let g = gpa + w as u64;
                 let f = finding(g, Class::SelfPatch, &old[w..w + len], &new[w..w + len], map);
@@ -386,8 +478,13 @@ pub struct CompareResult {
 }
 
 /// Compare every written page with its baseline, for this host's guest.
-pub fn compare(baseline: &Baseline, state: &State, map: Option<&KernelMap>) -> CompareResult {
-    compare_for(HOST, baseline, state, map)
+pub fn compare(
+    baseline: &Baseline,
+    state: &State,
+    map: Option<&KernelMap>,
+    sites: Option<&PatchSites>,
+) -> CompareResult {
+    compare_with(HOST, baseline, state, map, sites)
 }
 
 /// [`compare`] with the self patch classifier of `arch`.
@@ -396,6 +493,17 @@ pub fn compare_for(
     baseline: &Baseline,
     state: &State,
     map: Option<&KernelMap>,
+) -> CompareResult {
+    compare_with(arch, baseline, state, map, None)
+}
+
+/// [`compare_for`] with the kernel's patch sites (see [`page_findings_with`]).
+pub fn compare_with(
+    arch: Arch,
+    baseline: &Baseline,
+    state: &State,
+    map: Option<&KernelMap>,
+    sites: Option<&PatchSites>,
 ) -> CompareResult {
     let mut found: Vec<(u64, Finding)> = Vec::new();
     let mut restored = Vec::new();
@@ -407,7 +515,7 @@ pub fn compare_for(
             restored.push(address(gpa, map));
             continue;
         }
-        page_findings_for(arch, gpa, base, cur, map, &mut found);
+        page_findings_with(arch, gpa, base, cur, map, sites, &mut found);
     }
     found.sort_by_key(|(gpa, _)| *gpa);
     let total = found.len();
@@ -938,6 +1046,145 @@ ffff800008011000 T bar\n";
                 data: 0,
                 other: 7
             }
+        );
+    }
+
+    fn classes(
+        arch: Arch,
+        old: &[u8; 4096],
+        new: &[u8; 4096],
+        sites: &PatchSites,
+    ) -> Vec<(u64, Class)> {
+        let m = map();
+        let mut out = Vec::new();
+        page_findings_with(arch, LOAD, old, new, Some(&m), Some(sites), &mut out);
+        out.into_iter().map(|(g, f)| (g - LOAD, f.class)).collect()
+    }
+
+    /// With the kernel's patch sites, a NOP/jump flip is a self-patch only
+    /// at a jump label site, and only towards that site's own target. The
+    /// same flip anywhere else, or to another target, is a modification.
+    #[test]
+    fn x86_sites_decide_jump_label_patches() {
+        // Jump label at +0x100 whose target is +0x200 (jmp rel32 0xfb).
+        let sites = PatchSites::from_parts(&[(LOAD + 0x100, LOAD + 0x200)], &[]);
+        let mut old = [0u8; 4096];
+        let mut new = [0u8; 4096];
+        old[0x100..0x105].copy_from_slice(&NOP5);
+        new[0x100..0x105].copy_from_slice(&jmp(0xfb));
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x100, Class::SelfPatch)]
+        );
+        // The same site jumping elsewhere.
+        new[0x100..0x105].copy_from_slice(&jmp(0x2fb));
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x100, Class::Modified)]
+        );
+        // NOP to `ret` at a site that is no static call: modified.
+        new[0x100..0x105].copy_from_slice(&RET5);
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x100, Class::Modified)]
+        );
+        // A function entry NOP turned into `ret`, with no site there.
+        let mut old = [0u8; 4096];
+        let mut new = [0u8; 4096];
+        old[0x30..0x35].copy_from_slice(&NOP5);
+        new[0x30..0x35].copy_from_slice(&RET5);
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x30, Class::Modified)]
+        );
+        // A call retargeted where no site is listed.
+        old[0x30..0x35].copy_from_slice(&call(0x100));
+        new[0x30..0x35].copy_from_slice(&call(0xfcb));
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x31, Class::Modified)]
+        );
+    }
+
+    #[test]
+    fn x86_sites_decide_static_call_patches() {
+        // Static call site at +0x50: `bar` starts at +0x1000, `foo` at +0x30.
+        let sites = PatchSites::from_parts(&[], &[LOAD + 0x50]);
+        let mut old = [0u8; 4096];
+        let mut new = [0u8; 4096];
+        old[0x50..0x55].copy_from_slice(&call(0x1000 - 0x55));
+        new[0x50..0x55].copy_from_slice(&call(0x30 - 0x55));
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x50, Class::SelfPatch)]
+        );
+        new[0x50..0x55].copy_from_slice(&RET5);
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x50, Class::SelfPatch)]
+        );
+        new[0x50..0x55].copy_from_slice(&sites::XOR5);
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x50, Class::SelfPatch)]
+        );
+        // Into the middle of a function: modified.
+        new[0x50..0x55].copy_from_slice(&call(0x34 - 0x55));
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x51, Class::Modified)]
+        );
+    }
+
+    #[test]
+    fn x86_bytes_past_a_site_patch_are_reported() {
+        // Jump label at +0x50 flipped from NOP5 to a jmp whose first rel32
+        // byte equals the NOP's, so the flip splits into two runs, and the
+        // second run goes on past the instruction into other code.
+        let rel: i32 = 0x0101_101f;
+        let target = LOAD + 0x55 + rel as u64;
+        let sites = PatchSites::from_parts(&[(LOAD + 0x50, target)], &[]);
+        let mut old = [0u8; 4096];
+        let mut new = [0u8; 4096];
+        old[0x50..0x55].copy_from_slice(&sites::NOP5);
+        new[0x50..0x55].copy_from_slice(&jmp(rel));
+        assert_eq!(new[0x51], old[0x51]);
+        new[0x55..0x60].fill(0x90);
+        assert_eq!(
+            classes(Arch::X86_64, &old, &new, &sites),
+            vec![(0x50, Class::SelfPatch), (0x55, Class::Modified)]
+        );
+    }
+
+    #[test]
+    fn arm64_sites_decide_jump_label_patches() {
+        // Jump label at +0x30 whose target is +0x70 (B with imm 0x10).
+        let sites = PatchSites::from_parts(&[(LOAD + 0x30, LOAD + 0x70)], &[]);
+        let mut old = [0u8; 4096];
+        let mut new = [0u8; 4096];
+        old[0x30..0x34].copy_from_slice(&NOP);
+        new[0x30..0x34].copy_from_slice(&B);
+        assert_eq!(
+            classes(Arch::Aarch64, &old, &new, &sites),
+            vec![(0x30, Class::SelfPatch)]
+        );
+        // Same flip one word later, where no site is.
+        let mut old = [0u8; 4096];
+        let mut new = [0u8; 4096];
+        old[0x34..0x38].copy_from_slice(&NOP);
+        new[0x34..0x38].copy_from_slice(&B);
+        assert_eq!(
+            classes(Arch::Aarch64, &old, &new, &sites),
+            vec![(0x34, Class::Modified)]
+        );
+        // At the site, but to another target.
+        let mut old = [0u8; 4096];
+        let mut new = [0u8; 4096];
+        old[0x30..0x34].copy_from_slice(&NOP);
+        new[0x30..0x34].copy_from_slice(&[0x08, 0x00, 0x00, 0x14]);
+        assert_eq!(
+            classes(Arch::Aarch64, &old, &new, &sites),
+            vec![(0x30, Class::Modified)]
         );
     }
 }

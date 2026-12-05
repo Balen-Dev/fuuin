@@ -97,6 +97,9 @@ pub enum Mode {
     /// `__kernel-symbols <out>`: produce the kernel map artifact.
     KernelSymbols(Vec<String>),
     Version,
+    /// `__harden-lima`: bring the macOS Lima VM to the isolation settings
+    /// of `lima/fuuin.yaml` (run by scripts/install-macos.sh).
+    HardenLima,
 }
 
 #[derive(Parser, Debug)]
@@ -195,6 +198,9 @@ enum Hidden {
     /// Internal: print the bare version
     #[command(name = "__version", hide = true)]
     Version,
+    /// Internal: apply the Lima VM isolation settings (macOS installer)
+    #[command(name = "__harden-lima", hide = true)]
+    HardenLima,
 }
 
 impl From<Cli> for Mode {
@@ -203,6 +209,7 @@ impl From<Cli> for Mode {
             Some(Hidden::RunSandbox { args }) => return Mode::RunSandbox(args),
             Some(Hidden::KernelSymbols { args }) => return Mode::KernelSymbols(args),
             Some(Hidden::Version) => return Mode::Version,
+            Some(Hidden::HardenLima) => return Mode::HardenLima,
             None => {}
         }
         if let Some(file) = c.check {
@@ -404,6 +411,7 @@ mod tests {
     fn doctor_and_hidden() {
         assert_eq!(p(&["--doctor"]).unwrap(), Mode::Doctor);
         assert_eq!(p(&["__version"]).unwrap(), Mode::Version);
+        assert_eq!(p(&["__harden-lima"]).unwrap(), Mode::HardenLima);
         assert_eq!(
             p(&["__run-sandbox", "a", "--b"]).unwrap(),
             Mode::RunSandbox(vec!["a".into(), "--b".into()])

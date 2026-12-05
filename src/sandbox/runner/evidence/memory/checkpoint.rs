@@ -9,6 +9,7 @@
 //! error path once it may have been paused.
 
 use super::diff::{self, Baseline, Class, Finding, PageCounts, State};
+use super::sites::{PatchSites, SitesSummary};
 use super::sparse::{self, PAGE};
 use super::symbols::{KernelMap, Region};
 use crate::cli::MemoryCheck;
@@ -105,6 +106,10 @@ pub struct MemoryJson {
     /// A post-login snapshot was lost after the guest was paused: its pages
     /// may never have been analysed.
     pub tracking_gap: bool,
+    /// The kernel's own patch sites the self-patch class was checked
+    /// against; `null` when they were not found, so a self-patch is only
+    /// an instruction pattern.
+    pub patch_sites: Option<SitesSummary>,
     /// Why the memory check did not run at all (set before boot).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
@@ -120,6 +125,7 @@ impl MemoryJson {
             symbols: None,
             final_check: FINAL_MISSED.to_string(),
             tracking_gap: false,
+            patch_sites: None,
             skipped: None,
             checkpoints: Vec::new(),
         }
@@ -167,6 +173,8 @@ pub struct Checkpointer<'a> {
     image_load_gpa: u64,
     image: Vec<u8>,
     map: Option<KernelMap>,
+    /// Where the kernel patches itself (see `sites`).
+    sites: Option<PatchSites>,
     baseline: Option<Baseline>,
     /// Why there is no baseline, once the login checkpoint failed.
     no_baseline: Option<String>,
@@ -199,9 +207,11 @@ struct Taken {
     snapshot: Result<(), String>,
     /// A resume that failed twice; reported apart from the analysis.
     resume_error: Option<String>,
-    /// The guest was paused and the snapshot then failed for a reason
-    /// other than a confirmed lack of space: Firecracker may have written
-    /// the diff and reset its dirty tracking anyway.
+    /// The guest was paused and the snapshot then failed, for any reason
+    /// (running out of space while writing included): Firecracker may have
+    /// written part of the diff and reset its dirty tracking anyway. A
+    /// guest that fills the snapshot space on purpose must not make later
+    /// checkpoints look gap-free.
     lost: bool,
 }
 
@@ -228,6 +238,7 @@ impl<'a> Checkpointer<'a> {
             image_load_gpa,
             image,
             map,
+            sites: None,
             baseline: None,
             no_baseline: None,
             state: State::default(),
@@ -261,6 +272,13 @@ impl<'a> Checkpointer<'a> {
     /// The log so far, as `memory.json` writes it.
     pub fn log(&self) -> &MemoryJson {
         &self.log
+    }
+
+    /// The kernel's patch sites (`None`: not found; self-patches are then
+    /// judged by their shape alone, and `memory.json` says so).
+    pub fn set_patch_sites(&mut self, sites: Option<PatchSites>) {
+        self.log.patch_sites = sites.as_ref().map(PatchSites::summary);
+        self.sites = sites;
     }
 
     /// The symbol map's identity for `memory.json` (`None`: no map).
@@ -312,7 +330,7 @@ impl<'a> Checkpointer<'a> {
             Err(e) => Err(format!("could not pause the guest: {e}")),
             Ok(()) => {
                 let r = self.api.snapshot_diff(SNAP_MEM, SNAP_STATE).map_err(|e| {
-                    lost = !is_no_space(&e);
+                    lost = true;
                     self.snapshot_error(&e)
                 });
                 // Still paused: the guest cannot reconnect before this.
@@ -494,7 +512,7 @@ impl<'a> Checkpointer<'a> {
         }
         self.state.pages.extend(kernel_pages);
         let base = self.baseline.as_ref().expect("checked above");
-        let r = diff::compare(base, &self.state, map);
+        let r = diff::compare(base, &self.state, map, self.sites.as_ref());
         let now_differing: BTreeSet<u64> = self
             .state
             .pages
@@ -1971,7 +1989,7 @@ mod tests {
     }
 
     #[test]
-    fn no_space_and_failed_pause_leave_no_gap() {
+    fn no_space_while_paused_is_a_gap_and_a_failed_pause_is_not() {
         let api = fake();
         let mut c = cp(&api, MIB);
         c.login(0);
@@ -1981,11 +1999,20 @@ mod tests {
         }
         let e = c.checkpoint("interval", 1, true);
         assert!(e.skipped.unwrap().contains("not enough session memory"));
-        api.space.set(None);
+        // The diff ran out of space while the guest was paused: what it held
+        // may never be analysed.
+        assert!(c.log().tracking_gap);
+        let e = c.checkpoint("interval", 2, true);
+        assert!(rail_line(&e, Look::Plain).contains("an earlier snapshot was lost"));
+
+        // A pause that fails leaves the dirty tracking alone: no gap.
+        let api = fake();
+        let mut c = cp(&api, MIB);
+        c.login(0);
         api.fail(Stage::Pause, 1);
-        assert!(c.checkpoint("interval", 2, true).skipped.is_some());
+        assert!(c.checkpoint("interval", 1, true).skipped.is_some());
         assert!(!c.log().tracking_gap);
-        let e = c.checkpoint("interval", 3, true);
+        let e = c.checkpoint("interval", 2, true);
         assert!(rail_line(&e, Look::Plain).starts_with("[ok] Memory check  kernel unchanged"));
     }
 
@@ -2053,7 +2080,8 @@ mod tests {
             "memory check is not supported on a piped console"
         );
         assert_eq!(v["checkpoints"], serde_json::json!([]));
-        assert_eq!(v.as_object().unwrap().len(), 6, "{v}");
+        assert!(v["patch_sites"].is_null());
+        assert_eq!(v.as_object().unwrap().len(), 7, "{v}");
         drop(ev);
         let _ = std::fs::remove_dir_all(&api.dir);
     }
