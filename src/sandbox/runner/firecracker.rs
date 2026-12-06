@@ -341,13 +341,25 @@ pub struct JailSpec {
     /// cgroup v2 limits for the jailer to set, as `<file>=<value>`
     /// ([`cgroup_limits`]).
     pub cgroup: Vec<String>,
+    /// The largest file, in bytes, Firecracker may write or extend
+    /// (`RLIMIT_FSIZE`), or `None` for no limit. [`Firecracker::launch_jailed`]
+    /// raises it to cover every disk image linked into the jail, so the
+    /// guest's own writes never reach it.
+    pub fsize: Option<u64>,
 }
 
 impl JailSpec {
     /// The jailer's arguments. `--new-pid-ns` puts Firecracker in its own
     /// PID namespace, so code that escapes it sees no other process (not
     /// even another session's Firecracker, which runs as the same uid) to
-    /// signal or trace. The `--cgroup` limits cap what it can pin.
+    /// signal or trace. The `--cgroup` limits cap what it can pin, and the
+    /// `--resource-limit` ones how many files it may hold open
+    /// ([`NO_FILE_LIMIT`]) and how large a file it may write
+    /// ([`JailSpec::fsize`]).
+    ///
+    /// Not used yet: `--netns` (the tap stays in the host's network
+    /// namespace; the uid 60500 firewall rule is what keeps an escaped
+    /// VMM off the network) and a `cpu.max` limit.
     pub fn jailer_args(&self) -> Vec<std::ffi::OsString> {
         let mut a: Vec<std::ffi::OsString> = vec![
             "--id".into(),
@@ -363,7 +375,13 @@ impl JailSpec {
             "--cgroup-version".into(),
             "2".into(),
             "--new-pid-ns".into(),
+            "--resource-limit".into(),
+            format!("no-file={NO_FILE_LIMIT}").into(),
         ];
+        if let Some(bytes) = self.fsize {
+            a.push("--resource-limit".into());
+            a.push(format!("fsize={bytes}").into());
+        }
         for c in &self.cgroup {
             a.push("--cgroup".into());
             a.push(c.into());
@@ -404,6 +422,20 @@ impl JailSpec {
     pub fn api_socket(&self) -> PathBuf {
         self.chroot_root().join(API_SOCK.trim_start_matches('/'))
     }
+}
+
+/// Open files the jailed Firecracker may hold (`RLIMIT_NOFILE`). It needs a
+/// few dozen (disk images, the tap, KVM and vCPU descriptors, eventfds,
+/// the API and vsock sockets, snapshot files); the jailer's own default
+/// is 2048.
+pub const NO_FILE_LIMIT: u32 = 1024;
+
+/// The `fsize` limit for a jail: `floor_bytes`, raised to the largest of
+/// `file_lens` (the images Firecracker writes into), so no write the
+/// guest makes to its own disks can ever exceed it. A write past the
+/// limit kills Firecracker with `SIGXFSZ`.
+pub fn fsize_limit(floor_bytes: u64, file_lens: impl IntoIterator<Item = u64>) -> u64 {
+    file_lens.into_iter().fold(floor_bytes, u64::max)
 }
 
 /// Room for Firecracker itself (its threads, page tables, KVM's own
@@ -501,9 +533,11 @@ pub fn cgroup_notes(sup: CgroupSupport) -> Vec<String> {
 }
 
 /// Who else `uid` or `gid` belongs to: users and groups NSS knows by
-/// those ids (local files, LDAP, SSSD, whatever `nsswitch.conf` lists),
-/// and processes that run with either id and are not Fuuin's own
-/// Firecracker. An account on the jail uid could signal Firecracker,
+/// those ids (local files, LDAP, SSSD, whatever `nsswitch.conf` lists;
+/// see [`nss_conflicts`]), and live processes that run with either id
+/// and are not Fuuin's own Firecracker. A zombie (another session's
+/// Firecracker that exited and is not reaped yet) can no longer act and
+/// is left out. An account on the jail uid could signal Firecracker,
 /// reach its chroot through `/proc/<pid>/root` and rewrite the guest's
 /// disk images, so the session refuses to start while any is found.
 pub fn jail_id_conflicts(uid: u32, gid: u32) -> io::Result<Vec<String>> {
@@ -512,7 +546,10 @@ pub fn jail_id_conflicts(uid: u32, gid: u32) -> io::Result<Vec<String>> {
         let Some((view, status)) = super::session::proc_view(&dir) else {
             continue;
         };
-        if !status_uses_ids(&status, uid, gid) || super::session::vouched_id_of(&view).is_some() {
+        if !status_uses_ids(&status, uid, gid)
+            || status_is_zombie(&status)
+            || super::session::vouched_id_of(&view).is_some()
+        {
             continue;
         }
         let pid = dir
@@ -529,15 +566,105 @@ pub fn jail_id_conflicts(uid: u32, gid: u32) -> io::Result<Vec<String>> {
 
 /// The user NSS knows as `uid` and the group it knows as `gid`, as
 /// [`jail_id_conflicts`] words them.
+///
+/// Asked through the host's own `getent` ([`getent_name`]): the release
+/// binaries are static musl builds, and musl's `getpwuid_r` reads only
+/// `/etc/passwd` and `/etc/group`, never the `sss` or `ldap` modules
+/// `nsswitch.conf` lists. The in-process lookup runs too, as an extra
+/// local check. Either failing is an error, so the check is never passed
+/// on a lookup that did not happen.
 pub fn nss_conflicts(uid: u32, gid: u32) -> io::Result<Vec<String>> {
+    let getent = getent_bin()?;
     let mut found = Vec::new();
+    let mut add = |line: String| {
+        if !found.contains(&line) {
+            found.push(line);
+        }
+    };
+    if let Some(name) = getent_name(Command::new(&getent), "passwd", uid)? {
+        add(format!("user {name} has uid {uid}"));
+    }
     if let Some(name) = nss_name(uid, NssKind::User)? {
-        found.push(format!("user {name} has uid {uid}"));
+        add(format!("user {name} has uid {uid}"));
+    }
+    if let Some(name) = getent_name(Command::new(&getent), "group", gid)? {
+        add(format!("group {name} has gid {gid}"));
     }
     if let Some(name) = nss_name(gid, NssKind::Group)? {
-        found.push(format!("group {name} has gid {gid}"));
+        add(format!("group {name} has gid {gid}"));
     }
     Ok(found)
+}
+
+/// `getent` in the runner's fixed system PATH
+/// ([`SYSTEM_PATH`](super::SYSTEM_PATH)); the inherited PATH is never
+/// searched. Missing is an error: without it the directory accounts
+/// cannot be asked about.
+fn getent_bin() -> io::Result<PathBuf> {
+    std::env::split_paths(super::SYSTEM_PATH)
+        .map(|d| d.join("getent"))
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "getent was not found in {}; it is needed to check the jail ids against \
+                 every account source nsswitch.conf lists (it comes with the C library)",
+                super::SYSTEM_PATH
+            ))
+        })
+}
+
+/// Runs `cmd` (getent) with `<db> <id>` appended and reads its answer
+/// ([`getent_outcome`]).
+pub fn getent_name(mut cmd: Command, db: &str, id: u32) -> io::Result<Option<String>> {
+    let out = cmd
+        .arg(db)
+        .arg(id.to_string())
+        .env_clear()
+        .env("PATH", super::SYSTEM_PATH)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| io::Error::other(format!("could not run getent {db} {id}: {e}")))?;
+    getent_outcome(out.status.code(), &out.stdout, db, id)
+}
+
+/// Reads `getent <db> <id>`'s exit code and output: 0 is an entry (its
+/// name, the first `:` field, without control characters), 2 is "not
+/// found", and anything else (an unknown database, a signal) is an error.
+pub fn getent_outcome(
+    code: Option<i32>,
+    stdout: &[u8],
+    db: &str,
+    id: u32,
+) -> io::Result<Option<String>> {
+    match code {
+        Some(0) => {
+            let text = String::from_utf8_lossy(stdout);
+            let name: String = text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            Ok(Some(if name.is_empty() {
+                format!("#{id}")
+            } else {
+                name
+            }))
+        }
+        Some(2) => Ok(None),
+        other => Err(io::Error::other(format!(
+            "getent {db} {id} failed ({}); the jail ids cannot be checked",
+            other.map_or("killed by a signal".to_string(), |c| format!(
+                "exit code {c}"
+            ))
+        ))),
+    }
 }
 
 /// Whether `/proc/<pid>/status` text shows `uid` among its uids, or `gid`
@@ -547,6 +674,23 @@ pub fn status_uses_ids(status: &str, uid: u32, gid: u32) -> bool {
     status_ids(status, "Uid").contains(&uid)
         || status_ids(status, "Gid").contains(&gid)
         || status_ids(status, "Groups").contains(&gid)
+}
+
+/// Whether `/proc/<pid>/status` text shows a zombie (`State: Z`) or a
+/// dead task (`State: X`) with no thread left: it runs no code and holds
+/// no files. A leader that called `pthread_exit` also shows `Z`, but its
+/// other threads still run, so `Threads:` must say 1 as well.
+pub fn status_is_zombie(status: &str) -> bool {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(str::trim_start)
+    };
+    field("State:")
+        .and_then(|s| s.chars().next())
+        .is_some_and(|c| c == 'Z' || c == 'X')
+        && field("Threads:").is_some_and(|t| t.trim() == "1")
 }
 
 /// The `Name:` of `/proc/<pid>/status` text, without control characters.
@@ -620,10 +764,20 @@ fn nss_outcome(rc: libc::c_int, name: Option<String>, id: u32) -> io::Result<Opt
     }
 }
 
+/// How long [`require_jail_ids_free`] waits before looking a second time.
+const JAIL_IDS_RECHECK: Duration = Duration::from_millis(250);
+
 /// Refuses (with what was found) when [`jail_id_conflicts`] finds anyone
-/// else on the jail uid or gid.
+/// else on the jail uid or gid twice in a row. The second look, a moment
+/// later, lets a passing state go by: another session's jailer between
+/// dropping to the jail ids and executing Firecracker. Anything that
+/// stays is still refused.
 pub fn require_jail_ids_free(uid: u32, gid: u32) -> io::Result<()> {
-    let found = jail_id_conflicts(uid, gid)?;
+    let mut found = jail_id_conflicts(uid, gid)?;
+    if !found.is_empty() {
+        std::thread::sleep(JAIL_IDS_RECHECK);
+        found = jail_id_conflicts(uid, gid)?;
+    }
     if found.is_empty() {
         Ok(())
     } else {
@@ -727,6 +881,8 @@ impl Firecracker {
     /// Lays out the chroot, starts the jailer, waits for the API socket, and
     /// configures machine, boot source, and drives. Does not start the VM.
     pub fn launch_jailed(jail: &JailSpec, vm: &VmConfig, io: ConsoleIo) -> io::Result<Firecracker> {
+        let mut jail = jail.clone();
+        let jail = &mut jail;
         let root = jail.chroot_root();
         fs::create_dir_all(&root)?;
         let mut links = vec![
@@ -753,6 +909,19 @@ impl Firecracker {
             })?;
             chown(&dst, Some(jail.uid), Some(jail.gid))?;
             fs::set_permissions(&dst, fs::Permissions::from_mode(mode))?;
+        }
+
+        // The guest writes its disks at any offset up to their size, so
+        // the file size limit always covers the largest of them.
+        if let Some(floor) = jail.fsize {
+            let mut lens = Vec::new();
+            for p in [Some(&vm.rootfs), vm.scratch_disk.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                lens.push(fs::metadata(p)?.len());
+            }
+            jail.fsize = Some(fsize_limit(floor, lens));
         }
 
         let log = root.join(LOG_NAME);
@@ -892,6 +1061,17 @@ impl Firecracker {
         }
     }
 
+    /// When no Firecracker was adopted, kills any the jailer may still
+    /// have started (it forks Firecracker, then exits or is killed), so a
+    /// stopped session never leaves a VM running that nothing tracks.
+    /// Call only once the jailer itself is reaped: it carries the same
+    /// `--id`.
+    fn sweep_unadopted(&self) {
+        if self.vmm.is_none() {
+            self.kill_orphans(std::process::id());
+        }
+    }
+
     /// The pid of Firecracker (the jailer's before it started it).
     pub fn pid(&self) -> u32 {
         match self.vmm {
@@ -964,12 +1144,29 @@ impl Firecracker {
     }
 
     /// Non-blocking exit check (of Firecracker once the jailer started it).
+    ///
+    /// A jailer that has exited 0 has started Firecracker, so its exit is
+    /// never taken for Firecracker's: the VMM is adopted first (or, when
+    /// its pid cannot be read, killed by [`Firecracker::adopt_vmm`]) and
+    /// waited for. Without that, a launch that gave up just as the jailer
+    /// finished would leave a running VM no one tracks.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self.exited.is_none() {
-            self.exited = match self.vmm {
-                Some(pid) => wait_pid(pid, false)?,
-                None => self.child.try_wait()?,
-            };
+        if self.exited.is_none() && self.vmm.is_none() {
+            match self.child.try_wait()? {
+                None => return Ok(None),
+                Some(st) if !st.success() => self.exited = Some(st),
+                Some(st) => {
+                    if self.adopt_vmm().is_err() {
+                        // Whatever carried this session's id was killed.
+                        self.exited = Some(st);
+                    }
+                }
+            }
+        }
+        if self.exited.is_none()
+            && let Some(pid) = self.vmm
+        {
+            self.exited = wait_pid(pid, false)?;
         }
         Ok(self.exited)
     }
@@ -995,6 +1192,7 @@ impl Firecracker {
         // The jailer itself is long gone once Firecracker runs; reap it if
         // it is not (a no-op when it already was).
         let _ = self.child.try_wait();
+        self.sweep_unadopted();
         Ok(())
     }
 
@@ -1018,6 +1216,7 @@ impl Firecracker {
             }
             self.kill()?;
         }
+        self.sweep_unadopted();
         // Jailer leaves <cgroupfs>/firecracker/<id> behind.
         let _ = fs::remove_dir(Path::new("/sys/fs/cgroup/firecracker").join(&self.jail.id));
         Ok(())
@@ -1436,6 +1635,7 @@ mod tests {
             jailer_bin: PathBuf::from("/usr/local/bin/jailer"),
             firecracker_bin: PathBuf::from("/usr/local/bin/firecracker"),
             cgroup,
+            fsize: Some(1 << 30),
         }
     }
 
@@ -1460,6 +1660,12 @@ mod tests {
         let sep = a.iter().position(|s| s == "--").unwrap();
         let (jailer, fc) = (&a[..sep], &a[sep + 1..]);
         assert!(jailer.contains(&"--new-pid-ns".to_string()), "{a:?}");
+        let limits: Vec<&str> = jailer
+            .windows(2)
+            .filter(|w| w[0] == "--resource-limit")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(limits, ["no-file=1024", "fsize=1073741824"]);
         assert!(
             jailer.windows(2).any(|w| w == ["--cgroup-version", "2"]),
             "{a:?}"
@@ -1492,8 +1698,15 @@ mod tests {
         assert!(!a.iter().any(|s| s == "--no-seccomp"));
 
         // No limits the host cannot take: no `--cgroup` at all.
-        let bare = strs(sample_jail(Vec::new()).jailer_args());
+        let mut no_fsize = sample_jail(Vec::new());
+        no_fsize.fsize = None;
+        let bare = strs(no_fsize.jailer_args());
         assert!(!bare.iter().any(|s| s == "--cgroup"));
+        assert!(!bare.iter().any(|s| s.starts_with("fsize=")));
+        assert!(
+            bare.windows(2)
+                .any(|w| w == ["--resource-limit", "no-file=1024"])
+        );
         assert!(bare.contains(&"--new-pid-ns".to_string()));
     }
 
@@ -1588,12 +1801,153 @@ mod tests {
         assert!(nss_outcome(libc::EIO, None, 1).is_err());
         assert!(nss_outcome(libc::ERANGE, None, 1).is_err());
         // Root is known to NSS everywhere; the jail ids are not on a
-        // stock machine.
+        // stock machine. Without getent (macOS) the check refuses rather
+        // than passing on the local files alone.
+        if getent_bin().is_ok() {
+            assert_eq!(
+                nss_conflicts(0, 0).unwrap().len(),
+                2,
+                "root user and group resolve, each once"
+            );
+        } else {
+            let e = nss_conflicts(0, 0).unwrap_err().to_string();
+            assert!(e.contains("getent was not found"), "{e}");
+        }
+    }
+
+    #[test]
+    fn getent_answers() {
+        let line = b"svc-ldap:*:60500:60500::/home/svc:/bin/sh\n";
         assert_eq!(
-            nss_conflicts(0, 0).unwrap().len(),
-            2,
-            "root user and group resolve"
+            getent_outcome(Some(0), line, "passwd", 60500).unwrap(),
+            Some("svc-ldap".into())
         );
+        assert_eq!(
+            getent_outcome(Some(0), b"fc\x1b[31m:x:60500:\n", "group", 60500).unwrap(),
+            Some("fc[31m".into())
+        );
+        assert_eq!(
+            getent_outcome(Some(0), b"", "group", 60500).unwrap(),
+            Some("#60500".into())
+        );
+        // 2 is "not found"; anything else is an error, never a pass.
+        assert_eq!(getent_outcome(Some(2), b"", "passwd", 1).unwrap(), None);
+        for bad in [Some(1), Some(3), Some(127), None] {
+            assert!(getent_outcome(bad, b"", "passwd", 1).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A stand-in for getent: `sh -c <script> getent`, so the script sees
+    /// the database and id as `$1` and `$2`.
+    fn fake_getent(script: &str) -> Command {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(script).arg("getent");
+        c
+    }
+
+    #[test]
+    fn getent_is_run_with_the_database_and_id() {
+        // An SSSD or LDAP account only getent can see.
+        let sssd = "[ \"$1 $2\" = \"passwd 60500\" ] && \
+                    { echo 'ad-user:*:60500:60500:AD:/home/ad:/bin/sh'; exit 0; }; exit 2";
+        assert_eq!(
+            getent_name(fake_getent(sssd), "passwd", 60500).unwrap(),
+            Some("ad-user".into())
+        );
+        assert_eq!(
+            getent_name(fake_getent(sssd), "group", 60500).unwrap(),
+            None
+        );
+        // The environment is the fixed system PATH only.
+        let env = "[ \"$PATH\" = '/usr/sbin:/usr/bin:/sbin:/bin' ] && exit 2; exit 9";
+        assert_eq!(getent_name(fake_getent(env), "passwd", 1).unwrap(), None);
+        // A broken lookup or a missing binary is an error.
+        assert!(getent_name(fake_getent("exit 1"), "passwd", 1).is_err());
+        assert!(getent_name(Command::new("/nonexistent/getent"), "passwd", 1).is_err());
+    }
+
+    #[test]
+    fn zombies_are_not_jail_id_users() {
+        let st = |state: &str, threads: u32| {
+            format!("Name:\tfirecracker\nState:\t{state}\nUid:\t60500\nThreads:\t{threads}\n")
+        };
+        assert!(status_is_zombie(&st("Z (zombie)", 1)));
+        assert!(status_is_zombie(&st("X (dead)", 1)));
+        assert!(!status_is_zombie(&st("S (sleeping)", 1)));
+        assert!(!status_is_zombie(&st("R (running)", 1)));
+        assert!(!status_is_zombie("Name:\tx\nUid:\t60500\n"));
+        // A leader that called pthread_exit: its other threads still run.
+        assert!(!status_is_zombie(&st("Z (zombie)", 3)));
+        assert!(!status_is_zombie("Name:\tx\nState:\tZ (zombie)\n"));
+    }
+
+    #[test]
+    fn fsize_covers_every_disk_image() {
+        assert_eq!(fsize_limit(100, []), 100);
+        assert_eq!(fsize_limit(100, [40, 250, 90]), 250);
+        assert_eq!(fsize_limit(300, [40, 250]), 300);
+    }
+
+    /// A `Firecracker` whose jailer is `jailer` (already spawned) and whose
+    /// chroot is under `base`, nothing adopted yet.
+    fn unadopted(jailer: Child, base: &Path) -> Firecracker {
+        let mut jail = sample_jail(Vec::new());
+        jail.chroot_base = base.to_path_buf();
+        jail.id = format!("t{}", std::process::id());
+        Firecracker {
+            child: jailer,
+            vmm: None,
+            jail,
+            exited: None,
+            vsock_error: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_jailer_is_not_taken_for_a_running_vm() {
+        let base = std::env::temp_dir().join(format!("fc-unadopted-{}", std::process::id()));
+        let jailer = Command::new("sh").args(["-c", "exit 4"]).spawn().unwrap();
+        let mut fc = unadopted(jailer, &base);
+        let st = loop {
+            if let Some(st) = fc.try_wait().unwrap() {
+                break st;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(st.code(), Some(4));
+        assert!(fc.vmm.is_none());
+        fc.stop(Duration::from_millis(10)).unwrap();
+    }
+
+    /// The jailer exits 0 after starting Firecracker; the launch gave up
+    /// before adopting it. Stopping must still find and kill it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_vm_started_after_the_launch_gave_up_is_still_stopped() {
+        let base = std::env::temp_dir().join(format!("fc-late-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // The stand-in Firecracker is this process's child, as the real
+        // one is once the jailer exits (the runner is its subreaper).
+        let vm = Command::new("sleep").arg("60").spawn().unwrap();
+        let vm_pid = vm.id() as libc::pid_t;
+        let jailer = Command::new("true").spawn().unwrap();
+        let mut fc = unadopted(jailer, &base);
+        fs::create_dir_all(fc.jail.chroot_root()).unwrap();
+        fs::write(fc.jail.pid_file(), format!("{vm_pid}\n")).unwrap();
+        // Before the change, the jailer's exit 0 read as Firecracker's.
+        while fc.vmm.is_none() {
+            assert!(fc.try_wait().unwrap().is_none(), "the VM still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fc.vmm, Some(vm_pid));
+        fc.stop(Duration::from_millis(10)).unwrap();
+        assert!(fc.exited.is_some_and(|s| !s.success()), "killed");
+        // Reaped: the pid is no longer this process's child.
+        // SAFETY: waitpid on a pid we spawned, writing only `status`.
+        let r = unsafe { libc::waitpid(vm_pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(r, -1);
+        drop(vm);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

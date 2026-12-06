@@ -13,7 +13,7 @@ use crate::ui::rail;
 
 use super::prompt::{Cancel, Item, Prompter, Validator};
 
-const PW_PROMPT: &str = "Root password for the sandbox (used for su inside it)";
+const PW_PROMPT: &str = crate::sandbox::front::ROOT_PASSWORD_PROMPT;
 const PW_CONFIRM: &str = "Repeat the password";
 const PW_RULE: &str = "Use a non-empty password on a single line.";
 const NET_NOTE: &str = "With network the sample can reach its servers and show more behaviour, \
@@ -265,7 +265,7 @@ impl SandboxQuestions for GuidedQuestions<'_> {
                 return Ok(g.to_string());
             }
             self.put(&rail::error(
-                "--root-password is empty or spans lines",
+                "the given root password is empty or spans lines",
                 PW_RULE,
             ));
         }
@@ -587,8 +587,8 @@ mod tests {
         assert_eq!(
             p.asked,
             vec![
-                "Root password for the sandbox (used for su inside it)",
-                "Root password for the sandbox (used for su inside it)",
+                "Root password for the sandbox (used for su inside it, and readable by the sample, so never reuse a real one)",
+                "Root password for the sandbox (used for su inside it, and readable by the sample, so never reuse a real one)",
             ]
         );
         let s = strip(&String::from_utf8(out).unwrap()).to_string();

@@ -610,7 +610,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::time::Duration;
 
-    const PW: &str = "Root password for the sandbox (used for su inside it)";
+    const PW: &str = "Root password for the sandbox (used for su inside it, and readable by the sample, so never reuse a real one)";
 
     #[derive(Default)]
     struct FakeActions {

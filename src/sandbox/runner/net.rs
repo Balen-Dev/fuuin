@@ -14,6 +14,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Guest-side network parameters, handed to the guest's init on the kernel
 /// command line (`net.addr=`, `net.gw=`, `net.dns=`).
@@ -125,16 +127,42 @@ pub(crate) fn parse_default_iface(routes: &str) -> Option<String> {
     })
 }
 
-/// First IPv4 nameserver in resolv.conf text that is not loopback.
-pub(crate) fn parse_nameserver(resolv: &str) -> Option<String> {
+/// First IPv4 nameserver in resolv.conf text that is not loopback and not
+/// one of the host's own addresses (`local`). A local one (WSL2's DNS
+/// tunnel at 10.255.255.254 on `lo`, a dnsmasq bound to a LAN address) is
+/// behind the raw table's drop of host-local destinations, so the guest
+/// would get no answers from it.
+pub(crate) fn parse_nameserver(resolv: &str, local: &[String]) -> Option<String> {
     resolv.lines().find_map(|l| {
         let mut w = l.split_whitespace();
         if w.next() != Some("nameserver") {
             return None;
         }
         let ip: std::net::Ipv4Addr = w.next()?.parse().ok()?;
-        (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
+        let s = ip.to_string();
+        (!ip.is_loopback() && !ip.is_unspecified() && !local.contains(&s)).then_some(s)
     })
+}
+
+/// Every IPv4 address in `ip -o -4 addr` output, without its prefix.
+pub(crate) fn local_ipv4s(ip_addr: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    for line in ip_addr.lines() {
+        let mut words = line.split_whitespace();
+        while let Some(w) = words.next() {
+            if w == "inet"
+                && let Some(a) = words.next()
+                && let Ok(ip) = a
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .parse::<std::net::Ipv4Addr>()
+            {
+                v.push(ip.to_string());
+            }
+        }
+    }
+    v
 }
 
 /// Guest parameters for subnet `172.16.<octet>.0/30`. With `On` the guest
@@ -196,10 +224,14 @@ pub(crate) fn guest_ip(subnet: &str) -> Option<String> {
 /// list, and the catch-all DROPs are added before the ACCEPTs they back up.
 ///
 /// The raw table's PREROUTING runs before conntrack, NAT and the filter
-/// table, and Docker and firewalld only ever add their own rules there, so
-/// the raw DROPs keep isolating the tap even if a dockerd restart re-inserts
-/// its jumps above the filter rules (its DNAT to published ports happens in
-/// nat PREROUTING, after raw). The filter rules stay as a second layer.
+/// table, and Docker only adds its own rules there, so the raw DROPs keep
+/// isolating the tap even if a dockerd restart re-inserts its jumps above
+/// the filter rules (its DNAT to published ports happens in nat PREROUTING,
+/// after raw). The filter rules stay as a second layer. A flush removes
+/// both layers at once: `firewall-cmd --reload` with firewalld's iptables
+/// backend flushes every built-in table, raw included, and so does a manual
+/// `iptables -F` or `iptables -t raw -F`. [`while_isolated`] checks the
+/// rules during the session and stops the VM when one is gone.
 ///
 /// `Off`: every packet from the tap is dropped in raw, and FORWARD both ways
 /// and INPUT are dropped in filter, for IPv4 and IPv6.
@@ -344,6 +376,17 @@ fn to_delete(rule: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The `iptables -C` form of a rule's add or delete command: it exits 0
+/// only while that exact rule is in its chain.
+pub(crate) fn to_check(rule: &[String]) -> Vec<String> {
+    rule.iter()
+        .map(|a| match a.as_str() {
+            "-A" | "-I" | "-D" => "-C".to_string(),
+            _ => a.clone(),
+        })
+        .collect()
+}
+
 /// The commands that remove [`rules_for`]'s rules, in reverse order.
 pub(crate) fn rules_cleanup_for(
     choice: NetChoice,
@@ -447,9 +490,95 @@ pub(crate) fn host_out(argv: &[&str]) -> io::Result<String> {
 /// The host's upstream nameserver: the first non-loopback one in
 /// `/etc/resolv.conf`, else in systemd-resolved's upstream list.
 fn host_nameserver() -> Option<String> {
+    let local = local_ipv4s(&host_out(&["ip", "-o", "-4", "addr", "show"]).unwrap_or_default());
     ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"]
         .iter()
-        .find_map(|p| parse_nameserver(&fs::read_to_string(p).ok()?))
+        .find_map(|p| parse_nameserver(&fs::read_to_string(p).ok()?, &local))
+}
+
+/// Whether `iptables -C` says the rule is gone: exit status 1 is "no such
+/// rule"; anything else (it is there, or the check itself failed) is not.
+fn rule_absent(rule: &[String]) -> bool {
+    let check = to_check(rule);
+    Command::new(&check[0])
+        .args(&check[1..])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .output()
+        .is_ok_and(|o| o.status.code() == Some(1))
+}
+
+/// How often [`while_isolated`] checks the session's firewall rules.
+pub(crate) const RULE_CHECK_EVERY: Duration = Duration::from_secs(3);
+
+/// Runs `check` every `every` until `done` is set. The first time it
+/// reports missing rules, it sets `stop` (the console bridge and the wait
+/// loop then end the session, which stops the VM) and returns them.
+pub(crate) fn watch_rules(
+    check: impl Fn() -> Vec<String>,
+    done: &AtomicBool,
+    stop: &AtomicBool,
+    every: Duration,
+) -> Option<Vec<String>> {
+    let slice = Duration::from_millis(50).min(every);
+    loop {
+        let start = Instant::now();
+        while start.elapsed() < every {
+            if done.load(Ordering::SeqCst) {
+                return None;
+            }
+            std::thread::sleep(slice);
+        }
+        if done.load(Ordering::SeqCst) {
+            return None;
+        }
+        let missing = check();
+        if !missing.is_empty() {
+            stop.store(true, Ordering::SeqCst);
+            return Some(missing);
+        }
+    }
+}
+
+/// The session note for rules found missing mid-session.
+pub(crate) fn isolation_lost_note(tap: &str, missing: &[String]) -> String {
+    format!(
+        "network isolation lost: {} firewall rule(s) for {tap} disappeared during the session \
+         (a firewall reload or flush), so the VM was killed at once and the final memory \
+         check was skipped. Evidence from the last few seconds before that was taken \
+         without isolation. First missing rule: {}",
+        missing.len(),
+        missing.first().map(String::as_str).unwrap_or("")
+    )
+}
+
+/// Runs `f` (the console bridge or the wait loop) while a second thread
+/// checks every [`RULE_CHECK_EVERY`] that each of `h`'s firewall rules is
+/// still in place. A missing rule sets `stop`, which ends the session and
+/// stops the VM; the second value is then the note saying isolation was
+/// lost. A check that cannot run counts as a missing rule (fail closed).
+pub fn while_isolated<T>(
+    h: &NetHandle,
+    stop: &AtomicBool,
+    f: impl FnOnce() -> T,
+) -> (T, Option<String>) {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let watcher = s.spawn(|| watch_rules(|| h.missing_rules(), &done, stop, RULE_CHECK_EVERY));
+        // Set even when `f` panics: the scope joins the watcher before the
+        // panic goes on, and the watcher only ends once `done` is set.
+        struct SetOnDrop<'a>(&'a AtomicBool);
+        impl Drop for SetOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let guard = SetOnDrop(&done);
+        let out = f();
+        drop(guard);
+        let lost = watcher.join().ok().flatten();
+        (out, lost.map(|m| isolation_lost_note(&h.tap, &m)))
+    })
 }
 
 /// Checks that `iptables` works and says which backend it drives.
@@ -596,6 +725,17 @@ impl NetHandle {
         self.backend
     }
 
+    /// The session's rules (in `iptables -C` form) that are no longer in
+    /// place, or whose check could not run.
+    pub fn missing_rules(&self) -> Vec<String> {
+        self.cleanup
+            .iter()
+            .map(|r| to_check(r))
+            .filter(|c| host(c).is_err())
+            .map(|c| c.join(" "))
+            .collect()
+    }
+
     /// Fail-closed teardown. Deletes the tap first; removes the firewall
     /// rules only once the tap is gone *and* `vm_stopped` says Firecracker
     /// is down. Otherwise the rules stay in place (they keep isolating
@@ -615,7 +755,11 @@ impl NetHandle {
             if vm_stopped && !self.tap_created {
                 let mut left = Vec::new();
                 for rule in std::mem::take(&mut self.cleanup) {
-                    if let Err(e) = host(&rule) {
+                    // A rule a firewall reload or flush already removed is
+                    // done, not a problem.
+                    if let Err(e) = host(&rule)
+                        && !rule_absent(&rule)
+                    {
                         problems.push(e.to_string());
                         left.push(rule);
                     }
@@ -1013,11 +1157,123 @@ mod tests {
     #[test]
     fn nameserver_parse_skips_loopback() {
         let stub = "# comment\nnameserver 127.0.0.53\noptions edns0\n";
-        assert_eq!(parse_nameserver(stub), None);
+        assert_eq!(parse_nameserver(stub, &[]), None);
         let up =
             "nameserver 127.0.0.53\nnameserver ::1\nnameserver 192.168.5.2\nnameserver 8.8.8.8\n";
-        assert_eq!(parse_nameserver(up).as_deref(), Some("192.168.5.2"));
-        assert_eq!(parse_nameserver("nameserver 1.2.3\n"), None);
+        assert_eq!(parse_nameserver(up, &[]).as_deref(), Some("192.168.5.2"));
+        assert_eq!(parse_nameserver("nameserver 1.2.3\n", &[]), None);
+    }
+
+    #[test]
+    fn nameserver_parse_skips_host_local_addresses() {
+        // WSL2 with DNS tunneling: the resolver sits on the host's `lo`.
+        let ip = "1: lo    inet 127.0.0.1/8 scope host lo\n\
+                  1: lo    inet 10.255.255.254/32 brd 10.255.255.254 scope global lo\n\
+                  2: eth0    inet 172.29.1.5/20 brd 172.29.15.255 scope global eth0\n";
+        let local = local_ipv4s(ip);
+        assert_eq!(local, vec!["127.0.0.1", "10.255.255.254", "172.29.1.5"]);
+        assert_eq!(
+            parse_nameserver("nameserver 10.255.255.254\n", &local),
+            None
+        );
+        let two = "nameserver 172.29.1.5\nnameserver 172.29.0.1\n";
+        assert_eq!(parse_nameserver(two, &local).as_deref(), Some("172.29.0.1"));
+        // With no usable one the guest falls back to 1.1.1.1.
+        let ns = parse_nameserver("nameserver 10.255.255.254\n", &local);
+        assert_eq!(guest_net(7, NetChoice::On, ns.as_deref()).dns, "1.1.1.1");
+    }
+
+    #[test]
+    fn check_form_of_add_and_delete_commands() {
+        let on = rules_for(NetChoice::On, "fc-abc", "172.16.9.0/30", "eth0", "1.1.1.1");
+        let off = rules_cleanup_for(NetChoice::Off, "fc-abc", "172.16.9.0/30", "", "");
+        for rule in on.iter().chain(&off) {
+            let c = to_check(rule);
+            assert_eq!(c.len(), rule.len());
+            assert_eq!(c.iter().filter(|a| *a == "-C").count(), 1, "{c:?}");
+            assert!(!c.iter().any(|a| a == "-I" || a == "-A" || a == "-D"));
+            assert_eq!(c[1], "-w");
+        }
+        let del = argv(&[
+            "iptables",
+            "-w",
+            "-t",
+            "raw",
+            "-D",
+            "PREROUTING",
+            "-i",
+            "t",
+            "-j",
+            "DROP",
+        ]);
+        let chk = argv(&[
+            "iptables",
+            "-w",
+            "-t",
+            "raw",
+            "-C",
+            "PREROUTING",
+            "-i",
+            "t",
+            "-j",
+            "DROP",
+        ]);
+        assert_eq!(to_check(&del), chk);
+    }
+
+    #[test]
+    fn watch_rules_stops_the_session_on_a_missing_rule() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = AtomicUsize::new(0);
+        let (done, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+        let check = || {
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Vec::new()
+            } else {
+                vec!["iptables -w -C INPUT -i fc-abc -j DROP".to_string()]
+            }
+        };
+        let got = watch_rules(check, &done, &stop, Duration::from_millis(1));
+        assert_eq!(got.map(|m| m.len()), Some(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn watch_rules_ends_quietly_when_the_session_does() {
+        let (done, stop) = (AtomicBool::new(true), AtomicBool::new(false));
+        let got = watch_rules(|| vec!["x".into()], &done, &stop, Duration::from_millis(1));
+        assert_eq!(got, None);
+        assert!(!stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn while_isolated_ends_with_the_session_and_no_note() {
+        // Never dropped: its teardown would touch the host's ip_forward.
+        let h = std::mem::ManuallyDrop::new(NetHandle {
+            tap: "fc-test00".into(),
+            mac: String::new(),
+            guest: guest_net(9, NetChoice::Off, None),
+            backend: "legacy",
+            tap_created: false,
+            cleanup: Vec::new(),
+            changed_forward: false,
+            note: None,
+            left_behind: false,
+        });
+        let stop = AtomicBool::new(false);
+        let (v, lost) = while_isolated(&h, &stop, || 42);
+        assert_eq!((v, lost), (42, None));
+        assert!(!stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn isolation_lost_note_names_the_tap_and_a_rule() {
+        let n = isolation_lost_note("fc-abc", &["iptables -w -C INPUT -i fc-abc -j DROP".into()]);
+        assert!(n.starts_with("network isolation lost: 1 firewall rule(s) for fc-abc"));
+        assert!(n.contains("the VM was killed at once"));
+        assert!(n.ends_with("iptables -w -C INPUT -i fc-abc -j DROP"));
+        assert!(!n.contains('\n'));
     }
 
     #[test]

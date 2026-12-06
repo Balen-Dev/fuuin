@@ -1,6 +1,9 @@
 //! Linux distribution detection, package names and install commands for the
 //! tools the sandbox runner needs, plus the UFW forward-policy reading.
 
+use std::ffi::OsStr;
+use std::path::PathBuf;
+
 /// The `ID` and `ID_LIKE` of `/etc/os-release`, lowercased.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Distro {
@@ -181,13 +184,37 @@ pub fn e2fsprogs_check(version_output: &str) -> Result<String, String> {
     }
 }
 
-/// [`e2fsprogs_check`] on this machine's `debugfs -V`.
+/// The first file named `tool` in the `:`-separated directories of
+/// `path`, as a shell would find it.
+pub fn find_tool(path: &OsStr, tool: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(tool))
+        .find(|p| p.is_file())
+}
+
+/// [`e2fsprogs_check`] on this machine's `debugfs -V`, with `debugfs`
+/// looked up in the runner's fixed
+/// [`SYSTEM_PATH`](crate::sandbox::runner::SYSTEM_PATH), so the doctor
+/// checks the same copy the runner will use, whatever the caller's PATH.
 pub fn e2fsprogs_on_host() -> Result<String, String> {
-    let out = std::process::Command::new("debugfs")
+    e2fsprogs_in(OsStr::new(crate::sandbox::runner::SYSTEM_PATH))
+}
+
+/// [`e2fsprogs_check`] on the `debugfs` found first in `path`, run with
+/// `path` as its PATH.
+pub fn e2fsprogs_in(path: &OsStr) -> Result<String, String> {
+    let debugfs = find_tool(path, "debugfs").ok_or_else(|| {
+        format!(
+            "debugfs is not in {} (the only directories the runner searches)",
+            path.to_string_lossy()
+        )
+    })?;
+    let out = std::process::Command::new(&debugfs)
         .arg("-V")
+        .env("PATH", path)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("debugfs -V could not run: {e}"))?;
+        .map_err(|e| format!("{} -V could not run: {e}", debugfs.display()))?;
     let mut text = String::from_utf8_lossy(&out.stderr).into_owned();
     text.push('\n');
     text.push_str(&String::from_utf8_lossy(&out.stdout));
@@ -320,6 +347,70 @@ mod tests {
         assert_eq!(parse_e2fsprogs_version("debugfs: not found\n"), None);
         assert!(e2fsprogs_check("").is_err());
         assert!(e2fsprogs_check("debugfs 2.0.0 (x)").is_ok());
+    }
+
+    /// `debugfs` is found and run only in the given directories, with them
+    /// as its PATH; the caller's PATH plays no part.
+    #[test]
+    fn e2fsprogs_is_checked_on_the_given_path_only() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        let base = std::env::temp_dir().join(format!("fuuin-e2fs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (old, new, wrong, empty) = (
+            base.join("old"),
+            base.join("new"),
+            base.join("wrong"),
+            base.join("empty"),
+        );
+        for d in [&old, &new, &wrong, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Each fake fails unless its PATH is exactly `path`.
+        let fake = |dir: &Path, path: &str, version: &str| {
+            let f = dir.join("debugfs");
+            std::fs::write(
+                &f,
+                format!(
+                    "#!/bin/sh\n[ \"$PATH\" = '{path}' ] || exit 1\necho 'debugfs {version} (x)' >&2\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let first_old = format!("{}:{}", old.display(), new.display());
+        let first_new = format!("{}:{}", new.display(), old.display());
+        let first_wrong = format!("{}:{}", wrong.display(), new.display());
+        fake(&old, &first_old, "1.46.5");
+        fake(&new, &first_new, "1.47.1");
+        fake(&wrong, "elsewhere", "1.47.1");
+        // A file just written can be busy for a moment while another
+        // test's child still holds its fd from before exec.
+        let check = |path: &str| {
+            for _ in 0..50 {
+                match e2fsprogs_in(OsStr::new(path)) {
+                    Err(e) if e.contains("busy") => {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
+                    }
+                    r => return r,
+                }
+            }
+            e2fsprogs_in(OsStr::new(path))
+        };
+        assert_eq!(
+            check(&first_old),
+            Err("e2fsprogs 1.46.5 is older than 1.47.0".into())
+        );
+        assert_eq!(check(&first_new), Ok("1.47.1".into()));
+        // Run with another PATH than the list it was found in, it fails.
+        assert!(check(&first_wrong).is_err());
+        assert_eq!(
+            find_tool(OsStr::new(&first_new), "debugfs"),
+            Some(new.join("debugfs"))
+        );
+        let none = e2fsprogs_in(empty.as_os_str()).unwrap_err();
+        assert!(none.contains("debugfs is not in"), "{none}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

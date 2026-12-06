@@ -295,17 +295,49 @@ fn read_secret_from(r: impl std::io::Read) -> std::io::Result<String> {
 /// read this way stays off this process's command line, where other local
 /// users can read it with `ps`, and out of shell history.
 fn read_secret(path: &std::path::Path, flag: &str) -> Result<String, clap::Error> {
-    let r = if path.as_os_str() == "-" {
-        read_secret_from(std::io::stdin().lock())
-    } else {
-        std::fs::File::open(path).and_then(read_secret_from)
-    };
-    r.map_err(|e| {
-        Cli::command().error(
+    use std::io::IsTerminal;
+    let stdin_tty = path.as_os_str() == "-" && std::io::stdin().is_terminal();
+    match read_secret_at(path, stdin_tty) {
+        Ok((secret, None)) => Ok(secret),
+        Ok((secret, Some(mode))) => {
+            eprintln!(
+                "warning: {flag} {}: other users can read this file (mode {mode:o}); \
+                 make it private with chmod 600",
+                crate::ui::report::sanitize(&path.display().to_string())
+            );
+            Ok(secret)
+        }
+        Err(e) => Err(Cli::command().error(
             clap::error::ErrorKind::Io,
             format!("{flag} {}: {e}", path.display()),
-        )
-    })
+        )),
+    }
+}
+
+/// The secret at `path` (`-` is stdin), and the file's mode when it is a
+/// regular file that its group or others can read. Stdin that is a
+/// terminal (`stdin_tty`) is refused: what is typed there is shown on the
+/// screen and kept in the scrollback.
+fn read_secret_at(
+    path: &std::path::Path,
+    stdin_tty: bool,
+) -> std::io::Result<(String, Option<u32>)> {
+    use std::os::unix::fs::PermissionsExt;
+    if path.as_os_str() == "-" {
+        if stdin_tty {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stdin is a terminal, which would show the secret as it is typed; \
+                 pipe it in, or name a private file instead of -",
+            ));
+        }
+        return Ok((read_secret_from(std::io::stdin().lock())?, None));
+    }
+    let f = std::fs::File::open(path)?;
+    let md = f.metadata()?;
+    let mode = md.permissions().mode() & 0o7777;
+    let shared = (md.is_file() && mode & 0o077 != 0).then_some(mode);
+    Ok((read_secret_from(f)?, shared))
 }
 
 /// Moves the secrets named by `--vt-key-file` and `--root-password-file`
@@ -416,6 +448,33 @@ mod tests {
         assert!(r(&[0xff, 0xfe]).is_err());
         assert!(r(&vec![b'a'; MAX_SECRET_BYTES as usize]).is_ok());
         assert!(r(&vec![b'a'; MAX_SECRET_BYTES as usize + 1]).is_err());
+    }
+
+    #[test]
+    fn secret_from_terminal_stdin_is_refused() {
+        let e = read_secret_at(std::path::Path::new("-"), true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("stdin is a terminal"), "{e}");
+    }
+
+    #[test]
+    fn secret_file_readable_by_others_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = secret_file("mode", b"pw\n");
+        for (mode, shared) in [
+            (0o600, None),
+            (0o400, None),
+            (0o644, Some(0o644)),
+            (0o640, Some(0o640)),
+            (0o604, Some(0o604)),
+        ] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            // A terminal on stdin does not matter for a named file.
+            let (s, got) = read_secret_at(&f, true).unwrap();
+            assert_eq!(s, "pw");
+            assert_eq!(got, shared, "{mode:o}");
+        }
+        std::fs::remove_file(&f).unwrap();
     }
 
     #[test]

@@ -142,6 +142,8 @@ pub struct Writer {
     gaps_dropped: u64,
     capped: Vec<&'static str>,
     capped_lines: u64,
+    /// `capped_lines` per stream.
+    capped_dropped: [u64; 4],
     bad_lines: u64,
     failed_lines: u64,
     error: Option<String>,
@@ -188,6 +190,7 @@ impl Writer {
             gaps_dropped: 0,
             capped: Vec::new(),
             capped_lines: 0,
+            capped_dropped: [0; 4],
             bad_lines: 0,
             failed_lines: 0,
             error: None,
@@ -340,7 +343,7 @@ impl Writer {
         let (max_lines, max_bytes) = (self.caps.tail_lines, self.caps.tail_bytes);
         let len = line.len() as u64;
         if max_lines == 0 || len > max_bytes {
-            self.capped_lines += 1;
+            self.drop_capped(s, 1);
             return;
         }
         let tail = &mut self.tails[s.index()];
@@ -354,7 +357,13 @@ impl Writer {
             tail.bytes -= old.len() as u64;
             dropped += 1;
         }
-        self.capped_lines += dropped;
+        self.drop_capped(s, dropped);
+    }
+
+    /// Counts `n` lines of `s` dropped for good past its cap.
+    fn drop_capped(&mut self, s: Stream, n: u64) {
+        self.capped_lines += n;
+        self.capped_dropped[s.index()] += n;
     }
 
     /// Appends each stream's tail after its head. Called once, when the
@@ -390,7 +399,7 @@ impl Writer {
 
     /// A `ksym` chunk past its cap: dropped and counted.
     fn cap(&mut self, s: Stream) -> Outcome {
-        self.capped_lines += 1;
+        self.drop_capped(s, 1);
         self.mark_capped(s);
         Outcome::Capped
     }
@@ -452,6 +461,12 @@ impl Writer {
     /// `ksym` text past its cap. Lines waiting in a tail are not counted.
     pub fn capped_lines(&self) -> u64 {
         self.capped_lines
+    }
+
+    /// [`Writer::capped_lines`] per stream. A capped stream with none
+    /// lost nothing: every line past its head fit in its tail.
+    pub fn capped_dropped(&self) -> Counts {
+        Counts::from_array(self.capped_dropped)
     }
 
     pub fn bad_lines(&self) -> u64 {
@@ -670,6 +685,7 @@ mod tests {
         assert_eq!(w.ksym_text(), "12345678");
         assert_eq!(w.capped(), ["ksym"]);
         assert_eq!(w.capped_lines(), 2);
+        assert_eq!(w.capped_dropped().ksym, 2);
         assert_eq!(w.last_n().ksym, 3);
         assert_eq!(Caps::default().ksym_bytes, 8 * 1024 * 1024);
     }
@@ -731,6 +747,14 @@ mod tests {
         }
         assert_eq!(w.capped(), ["proc"]);
         assert_eq!(w.capped_lines(), 5, "lines 3 to 7 were pushed out");
+        assert_eq!(
+            w.capped_dropped(),
+            Counts {
+                proc: 5,
+                ..Counts::default()
+            },
+            "counted against the stream that lost them"
+        );
         w.flush_tails();
         assert_eq!(ns_of(&t, PROCESSES_FILE), [1, 2, 8, 9, 10]);
         assert_eq!(w.counts().proc, 5);
@@ -953,6 +977,7 @@ mod tests {
         assert_eq!(w.capped(), ["sys"]);
         assert_eq!(w.counts().sys, 2);
         assert_eq!(w.capped_lines(), 0);
+        assert_eq!(w.capped_dropped(), Counts::default());
         // Capped lines still count as seen, and a jump is still a gap.
         assert_eq!(w.last_n().sys, 5);
         assert_eq!(

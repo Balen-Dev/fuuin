@@ -868,6 +868,25 @@ mod tests {
         let f = read_folder(&dir).unwrap();
         let data = data_object(&f, &build(&f, 0));
         assert_eq!(data["sample_ran_by"], json!([]));
+        // A command the guest drew on an edited row does not count; one
+        // the analyst typed does, and so does an old record without source.
+        fs::write(
+            dir.join("commands.jsonl"),
+            "{\"cmd\":\"# /sample\",\"source\":\"shown\"}\n",
+        )
+        .unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!([]));
+        for line in [
+            "{\"cmd\":\"/sample\",\"source\":\"typed\"}\n",
+            "{\"cmd\":\"/sample\"}\n",
+        ] {
+            fs::write(dir.join("commands.jsonl"), line).unwrap();
+            let f = read_folder(&dir).unwrap();
+            let data = data_object(&f, &build(&f, 0));
+            assert_eq!(data["sample_ran_by"], json!(["transcript"]), "{line}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

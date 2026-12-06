@@ -247,6 +247,8 @@ pub struct GuestSummary {
     /// Streams whose file hit its cap.
     pub capped: Vec<&'static str>,
     pub capped_lines: u64,
+    /// `capped_lines` per stream: what each capped stream lost for good.
+    pub capped_dropped: Counts,
     pub bad_lines: u64,
     /// Connections closed for too many bad lines.
     pub bad_line_closes: u64,
@@ -465,6 +467,7 @@ impl GuestSummary {
             },
             "syscall_loss": { "ring": ring, "incomplete": incomplete, "audit_lost": audit_lost },
             "capped": self.capped,
+            "capped_dropped": self.capped_dropped,
             "bad_lines": self.bad_lines,
             "gaps": self.gaps,
             "rejected": self.rejected,
@@ -686,6 +689,10 @@ mod tests {
                 to: 3,
             }],
             capped: vec!["file"],
+            capped_dropped: Counts {
+                file: 7,
+                ..Counts::default()
+            },
             bad_lines: 2,
             ended_connected: true,
             last_close: Some(T0 + 100),
@@ -726,6 +733,10 @@ mod tests {
             serde_json::json!({"proc": 1, "file": 4, "ksym": 0, "syscalls": 0})
         );
         assert_eq!(j["capped"], serde_json::json!(["file"]));
+        assert_eq!(
+            j["capped_dropped"],
+            serde_json::json!({"proc": 0, "file": 7, "sys": 0, "ksym": 0})
+        );
         assert_eq!(j["bad_lines"], 2);
         assert_eq!(
             j["gaps"],

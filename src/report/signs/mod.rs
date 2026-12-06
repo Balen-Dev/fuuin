@@ -151,12 +151,17 @@ pub fn sample_ran(f: &Folder) -> bool {
 /// Which evidence showed the sample run: `"transcript"` when a typed
 /// command ran or listed it, `"processes"` when the guest helper saw a
 /// sample-tree process start. Empty when neither did.
+///
+/// A command logged with `"source": "shown"` was read from a row the guest
+/// drew, so it does not count: a guest can draw `/sample` on any edited
+/// line. Older records without `source` still count.
 pub fn sample_ran_by(f: &Folder) -> Vec<&'static str> {
     let name = f.meta.sample.name.as_str();
     let typed = f.commands.iter().flatten().any(|line| {
-        line["cmd"]
-            .as_str()
-            .is_some_and(|cmd| cmd.contains("/sample") || (!name.is_empty() && cmd.contains(name)))
+        line["source"] != "shown"
+            && line["cmd"].as_str().is_some_and(|cmd| {
+                cmd.contains("/sample") || (!name.is_empty() && cmd.contains(name))
+            })
     });
     let seen = f
         .processes
@@ -362,21 +367,24 @@ fn kernel_modified(f: &Folder) -> Sign {
     sign(status).detail(detail).note(note)
 }
 
-/// Restored pages over every compared checkpoint, and the trigger of the
-/// first checkpoint that listed one; `None` when none did.
+/// Distinct restored pages over every compared checkpoint (a page put
+/// back at several checkpoints counts once), and the trigger of the first
+/// checkpoint that listed one; `None` when none did.
 fn restored_pages(f: &Folder) -> Option<(usize, String)> {
     let mem = f.memory.as_ref()?;
-    let mut n = 0;
+    let mut pages = std::collections::BTreeSet::new();
     let mut first = None;
     for c in mem["checkpoints"].as_array()? {
-        let k = c["restored"].as_array().map_or(0, Vec::len);
-        if k > 0 && c["skipped"].is_null() {
-            n += k;
-            first
-                .get_or_insert_with(|| c["trigger"].as_str().unwrap_or("a checkpoint").to_string());
+        let Some(list) = c["restored"].as_array() else {
+            continue;
+        };
+        if list.is_empty() || !c["skipped"].is_null() {
+            continue;
         }
+        pages.extend(list.iter().map(|a| a.as_str().unwrap_or_default()));
+        first.get_or_insert_with(|| c["trigger"].as_str().unwrap_or("a checkpoint").to_string());
     }
-    Some((n, first?))
+    Some((pages.len(), first?))
 }
 
 /// How many checkpoints after the last compared one were skipped, if any.
@@ -953,6 +961,25 @@ mod tests {
             "{:?}",
             km.note
         );
+        // A page put back at two checkpoints is one page, first seen at the
+        // earlier one.
+        edit(&dir, "memory.json", |v| {
+            let mut earlier = v["checkpoints"][1].clone();
+            earlier["trigger"] = json!("interval");
+            earlier["restored"] = json!(["0x1000"]);
+            v["checkpoints"].as_array_mut().unwrap().insert(1, earlier);
+        });
+        let s = signs_of(&dir);
+        assert!(
+            by_id(&s, "kernel_modified").note.as_deref().unwrap().starts_with(
+                "2 pages of kernel code or rodata were written and put back to the login bytes (first seen at interval)"
+            ),
+            "{:?}",
+            by_id(&s, "kernel_modified").note
+        );
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"].as_array_mut().unwrap().remove(1);
+        });
         // Still Fired when the kernel is modified now.
         edit(&dir, "memory.json", |v| {
             v["checkpoints"][1]["kernel_modified"] = json!(true);

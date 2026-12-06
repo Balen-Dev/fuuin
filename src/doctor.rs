@@ -51,7 +51,7 @@ pub const UFW_HINT: &str = "nothing to change in UFW: Fuuin adds its own forward
 pub const UFW_DROP_NOTE: &str = "UFW's forward policy is DROP. Fuuin adds its own rules for this session above UFW's, so only the guest's traffic is forwarded; UFW's policy is left as it is.";
 
 /// The fix for an e2fsprogs older than [`crate::distro::E2FSPROGS_MIN`].
-const E2FSPROGS_HINT: &str = "upgrade e2fsprogs to 1.47.0 or newer (Ubuntu 24.04 or later ships it); until then the disk comparison is refused and filesystem.json is left out";
+const E2FSPROGS_HINT: &str = "upgrade e2fsprogs to 1.47.0 or newer in /usr/sbin, /usr/bin, /sbin or /bin, the only directories the runner searches (Ubuntu 24.04 or later ships it); until then the disk comparison is refused and filesystem.json is left out";
 /// The fix when another account or process uses the jail ids.
 const JAIL_IDS_HINT: &str = "Firecracker runs as uid/gid 60500 and the sandbox refuses to start while a user, group (local, LDAP or SSSD) or other process has either id; remove or renumber it";
 
@@ -111,7 +111,7 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
             check(
                 "Tools in Lima",
                 check_lima_tools,
-                "in the VM run: sudo apt install iproute2 iptables e2fsprogs tcpdump util-linux",
+                "in the VM run: sudo apt install iproute2 iptables e2fsprogs tcpdump util-linux (the runner only looks in /usr/sbin, /usr/bin, /sbin and /bin)",
             ),
             check(
                 "e2fsprogs 1.47.0 or newer in Lima",
@@ -151,7 +151,7 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
             check(
                 "Required tools",
                 check_required_tools,
-                "install the packages listed above with your package manager",
+                "install the packages listed above with your package manager; the runner only looks in /usr/sbin, /usr/bin, /sbin and /bin",
             ),
             check("e2fsprogs 1.47.0 or newer", check_e2fsprogs, E2FSPROGS_HINT),
             check(
@@ -430,12 +430,24 @@ fn tools_result(missing: &[crate::distro::Pkg], distro: &crate::distro::Distro) 
     CheckResult::Fail(msg)
 }
 
+/// Whether `tool` is in the runner's fixed
+/// [`SYSTEM_PATH`](crate::sandbox::runner::SYSTEM_PATH). The runner pins
+/// PATH to it, so a tool found only in the user's own PATH (such as
+/// /usr/local/bin) would pass here and still be missing in a session.
 fn on_path(tool: &str) -> bool {
-    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    dirs.extend(["/usr/sbin", "/sbin"].map(std::path::PathBuf::from));
-    dirs.iter().any(|d| d.join(tool).is_file())
+    crate::distro::find_tool(
+        std::ffi::OsStr::new(crate::sandbox::runner::SYSTEM_PATH),
+        tool,
+    )
+    .is_some()
+}
+
+/// `script` for `sh -c` in the VM, run with the runner's fixed PATH.
+fn with_system_path(script: &str) -> String {
+    format!(
+        "PATH={}; export PATH; {script}",
+        crate::sandbox::runner::SYSTEM_PATH
+    )
 }
 
 fn check_required_tools() -> CheckResult {
@@ -459,7 +471,7 @@ fn check_e2fsprogs() -> CheckResult {
 }
 
 fn check_lima_e2fsprogs() -> CheckResult {
-    match in_vm(&["sh", "-c", "debugfs -V 2>&1"]) {
+    match in_vm(&["sh", "-c", &with_system_path("debugfs -V 2>&1")]) {
         Err(r) => r,
         Ok(o) => e2fsprogs_result(crate::distro::e2fsprogs_check(&String::from_utf8_lossy(
             &o.stdout,
@@ -495,7 +507,7 @@ fn check_lima_tools() -> CheckResult {
         "for c in {}; do command -v $c >/dev/null || echo $c; done",
         names.join(" ")
     );
-    let out = match in_vm(&["sh", "-c", &script]) {
+    let out = match in_vm(&["sh", "-c", &with_system_path(&script)]) {
         Err(r) => return r,
         Ok(o) => o,
     };
@@ -593,12 +605,15 @@ fn jail_ids_result(found: &[String]) -> CheckResult {
     }
 }
 
-/// Processes in `/proc/<pid>/status` texts that run with the jail uid or
-/// gid and are not named like Fuuin's own.
+/// Live processes in `/proc/<pid>/status` texts that run with the jail uid
+/// or gid and are not named like Fuuin's own. Zombies are left out, as
+/// the runner leaves them out: they can no longer act.
 fn foreign_jail_procs(statuses: impl Iterator<Item = (String, String)>) -> Vec<String> {
-    use crate::sandbox::runner::firecracker::{JAIL_GID, JAIL_UID, status_name, status_uses_ids};
+    use crate::sandbox::runner::firecracker::{
+        JAIL_GID, JAIL_UID, status_is_zombie, status_name, status_uses_ids,
+    };
     statuses
-        .filter(|(_, s)| status_uses_ids(s, JAIL_UID, JAIL_GID))
+        .filter(|(_, s)| status_uses_ids(s, JAIL_UID, JAIL_GID) && !status_is_zombie(s))
         .filter(|(_, s)| !OWN_JAIL_PROCS.contains(&status_name(s).as_str()))
         .map(|(pid, s)| format!("process {pid} ({}) runs as it", status_name(&s)))
         .collect()
@@ -824,6 +839,20 @@ mod tests {
         );
     }
 
+    /// The doctor looks for tools only where the runner does: its fixed
+    /// PATH, never the user's own.
+    #[test]
+    fn tools_are_looked_up_on_the_runner_path() {
+        let sys = crate::sandbox::runner::SYSTEM_PATH;
+        // /bin/sh is in the fixed list on every supported host.
+        assert!(on_path("sh"));
+        assert!(!on_path("fuuin-no-such-tool"));
+        // The VM scripts set the same PATH before they look anything up.
+        let script = with_system_path("debugfs -V 2>&1");
+        assert_eq!(script, format!("PATH={sys}; export PATH; debugfs -V 2>&1"));
+        assert!(!sys.contains("local"));
+    }
+
     #[test]
     fn jail_id_conflicts_in_the_lima_vm() {
         let clean = "P\nG\nS\n    0     0     0     0 systemd\n  501   501   501   501 bash\n60500 60500 60500 60500 firecracker\n";
@@ -863,12 +892,24 @@ mod tests {
             ("20".to_string(), st("firecracker", 60500, 60500, "")),
             ("30".to_string(), st("sleep", 60500, 1000, "")),
             ("40".to_string(), st("bash", 1000, 1000, "27 60500")),
+            (
+                "50".to_string(),
+                st("sleep", 60500, 60500, "")
+                    .replace("PPid:", "State:\tZ (zombie)\nThreads:\t1\nPPid:"),
+            ),
+            // A leader that called pthread_exit: Z, but its threads run on.
+            (
+                "60".to_string(),
+                st("sleep", 60500, 60500, "")
+                    .replace("PPid:", "State:\tZ (zombie)\nThreads:\t2\nPPid:"),
+            ),
         ];
         assert_eq!(
             foreign_jail_procs(procs.into_iter()),
             [
                 "process 30 (sleep) runs as it",
-                "process 40 (bash) runs as it"
+                "process 40 (bash) runs as it",
+                "process 60 (sleep) runs as it"
             ]
         );
     }

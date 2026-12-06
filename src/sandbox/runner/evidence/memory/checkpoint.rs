@@ -73,9 +73,11 @@ pub struct Entry {
     pub kernel_modified: bool,
     /// Every difference from the login state now (cumulative).
     pub findings: Vec<Finding>,
-    /// Kernel code/rodata pages back to their login bytes: in the previous
-    /// checkpoint's findings, or written since it (written and put back
-    /// between two checkpoints).
+    /// Kernel code/rodata pages put back: back to their login bytes after
+    /// differing at the previous checkpoint or being written since it, or
+    /// written since it and holding the same bytes as then (changed and
+    /// put back between two checkpoints, even on a page that still differs
+    /// from login).
     pub restored: Vec<String>,
     pub data_pages: Vec<DataPage>,
     pub skipped: Option<String>,
@@ -512,8 +514,17 @@ impl<'a> Checkpointer<'a> {
                 .collect();
         }
         let written: BTreeSet<u64> = kernel_pages.keys().copied().collect();
-        self.state.pages.extend(kernel_pages);
+        // Rewritten: written since the previous checkpoint yet holding the
+        // bytes it held then. The kernel writes its text only to patch it,
+        // so such a page was changed and put back, even when a lasting
+        // change elsewhere on it still differs from login.
         let base = self.baseline.as_ref().expect("checked above");
+        let rewritten: BTreeSet<u64> = kernel_pages
+            .iter()
+            .filter(|(g, p)| self.state.pages.get(*g).or_else(|| base.page(**g)) == Some(*p))
+            .map(|(g, _)| *g)
+            .collect();
+        self.state.pages.extend(kernel_pages);
         let r = diff::compare(base, &self.state, map, self.sites.as_ref());
         let now_differing: BTreeSet<u64> = self
             .state
@@ -526,11 +537,17 @@ impl<'a> Checkpointer<'a> {
         // the previous checkpoint or written since it. The second case is a
         // patch made and undone between two checkpoints: the comparison
         // alone never sees it, but the page was dirtied and holds its login
-        // bytes again, so kernel text was written and put back.
-        e.restored = self
+        // bytes again, so kernel text was written and put back. A rewritten
+        // page is the same trace on a page that still differs from login
+        // for another reason (a lasting self-patch, say).
+        let back: BTreeSet<u64> = self
             .differing
             .union(&written)
             .filter(|g| !now_differing.contains(g))
+            .copied()
+            .collect();
+        e.restored = back
+            .union(&rewritten)
             .map(|&g| diff::address(g, map))
             .collect();
         self.differing = now_differing;
@@ -1675,6 +1692,44 @@ mod tests {
             rail_line(&e, Look::Plain),
             "[warn] Memory check: kernel self-patch at bar+0x30 (1 site)"
         );
+    }
+
+    #[test]
+    fn a_patch_undone_on_a_self_patched_page_is_restored() {
+        // Page 1 keeps a lasting self-patch from the first checkpoint; at
+        // the second it is written again and holds the same bytes (a hook
+        // made and undone before the checkpoint), so it is listed although
+        // it still differs from login.
+        let (nop, branch): (&[u8], &[u8]) = match sparse::HOST {
+            sparse::Arch::Aarch64 => (&[0x1f, 0x20, 0x03, 0xd5], &[0x10, 0, 0, 0x14]),
+            sparse::Arch::X86_64 => (&[0x0f, 0x1f, 0x44, 0, 0], &[0xe9, 0x00, 0x01, 0, 0]),
+        };
+        let api = fake();
+        let mut img = image();
+        img[0x1030..0x1030 + nop.len()].copy_from_slice(nop);
+        let mut c = with(&api, 64 * MIB, img.clone(), map());
+        c.login(0);
+        let mut page = img[0x1000..0x2000].to_vec();
+        page[0x30..0x30 + branch.len()].copy_from_slice(branch);
+        api.queue(LOAD + 0x1000, page.clone());
+        let e = c.checkpoint("interval", 1, true);
+        assert!(!e.kernel_modified);
+        assert_eq!(e.self_patch_sites, 1);
+        assert!(e.restored.is_empty(), "a new change is not put back");
+
+        api.queue(LOAD + 0x1000, page.clone());
+        let e = c.checkpoint("interval", 2, true);
+        assert!(!e.kernel_modified);
+        assert_eq!(e.self_patch_sites, 1);
+        assert_eq!(e.restored, vec![format!("{:#x}", VA + 0x1000)]);
+
+        // Written with different bytes again: a new change, not put back.
+        let mut other = page.clone();
+        other[0x80] ^= 0xff;
+        api.queue(LOAD + 0x1000, other);
+        let e = c.checkpoint("interval", 3, true);
+        assert!(e.kernel_modified);
+        assert!(e.restored.is_empty(), "{:?}", e.restored);
     }
 
     fn evidence(api: &FakeApi) -> Evidence {

@@ -174,7 +174,7 @@ fn key_notice() {
             "Get a free key: go to virustotal.com, create an account, then open".to_string(),
             "your profile and copy the API key.".to_string(),
             "Then supply it with either:".to_string(),
-            "  --vt-key KEY".to_string(),
+            "  --vt-key-file FILE (a file only you can read)".to_string(),
             "  env FUUIN_VT_API_KEY=KEY".to_string(),
         ],
     );

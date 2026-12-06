@@ -354,6 +354,12 @@ fn choose_net(given: Option<NetChoice>) -> Result<NetChoice, ()> {
         .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --net or --no-net."))
 }
 
+/// The question for the guest root password, here and in guided mode. It
+/// warns that the sample can read the password, so a reused real one
+/// would leak.
+pub const ROOT_PASSWORD_PROMPT: &str = "Root password for the sandbox (used for su inside it, \
+     and readable by the sample, so never reuse a real one)";
+
 /// `--root-password` or `--root-password-file`, else a hidden prompt asked
 /// twice.
 fn choose_password(given: Option<&str>) -> Result<String, ()> {
@@ -373,7 +379,7 @@ fn choose_password(given: Option<&str>) -> Result<String, ()> {
         return Err(());
     }
     dialoguer::Password::new()
-        .with_prompt("Root password for the sandbox (used for su inside it)")
+        .with_prompt(ROOT_PASSWORD_PROMPT)
         .with_confirmation("Repeat the password", "The passwords did not match.")
         .validate_with(|p: &String| {
             if rootfs::valid_password(p) {
@@ -603,9 +609,26 @@ fn save_vm_evidence(name: &str) -> Option<PathBuf> {
     }
 }
 
-/// `sudo` flag that keeps the analyst's plain-output choice for the runner.
-const PRESERVE_ENV: &str =
-    "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME";
+/// `sudo` flag that keeps the analyst's plain-output choice, and the
+/// front's terminal encoding decision, for the runner.
+const PRESERVE_ENV: &str = "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME,FUUIN_TERM_UTF8";
+
+/// `FUUIN_TERM_UTF8=1` or `=0`: whether the analyst's terminal decodes
+/// UTF-8, from this unprivileged process's locale. The runner cannot tell
+/// on its own: `limactl shell` does not carry the Mac's locale, and `sudo`
+/// may drop `LANG` or have PAM set the system default instead.
+fn term_utf8_assignment(utf8: bool) -> String {
+    format!(
+        "{}={}",
+        crate::sandbox::runner::console::TERM_UTF8_ENV,
+        u8::from(utf8)
+    )
+}
+
+/// Whether this process's locale says the terminal decodes UTF-8.
+fn front_term_utf8() -> bool {
+    crate::sandbox::runner::console::locale_is_utf8(|k| std::env::var(k).ok())
+}
 
 /// Why a `FUUIN_ASSET_DIR` the front cannot pass into the VM is refused.
 const ASSET_DIR_ERROR: &str =
@@ -635,14 +658,16 @@ fn plain_asset_dir(dir: &str) -> bool {
 /// `FUUIN_ASSET_DIR` is passed on when it is a plain absolute path, before
 /// `sudo` keeps them, as is `FUUIN_DEV_ROOTFS_SHA256` when it is 64
 /// lowercase hex. Any other value of either is an error: the command line is
-/// interpreted by a remote shell.
+/// interpreted by a remote shell. The terminal encoding decision
+/// ([`term_utf8_assignment`]) is always passed.
 fn vm_runner_prefix(
+    term_utf8: bool,
     no_color: bool,
     plain: Option<&str>,
     asset_dir: Option<&str>,
     dev_rootfs_sha256: Option<&str>,
 ) -> Result<Vec<String>, &'static str> {
-    let mut env: Vec<String> = Vec::new();
+    let mut env: Vec<String> = vec![term_utf8_assignment(term_utf8)];
     if no_color {
         env.push("NO_COLOR=1".into());
     }
@@ -661,11 +686,8 @@ fn vm_runner_prefix(
         }
         env.push(format!("FUUIN_DEV_ROOTFS_SHA256={hash}"));
     }
-    let mut v: Vec<String> = Vec::new();
-    if !env.is_empty() {
-        v.push("env".into());
-        v.extend(env);
-    }
+    let mut v: Vec<String> = vec!["env".into()];
+    v.extend(env);
     v.extend(["sudo".to_string(), PRESERVE_ENV.to_string()]);
     Ok(v)
 }
@@ -752,6 +774,7 @@ fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
     let dev_rootfs =
         std::env::var_os("FUUIN_DEV_ROOTFS_SHA256").map(|d| d.to_string_lossy().into_owned());
     let prefix = vm_runner_prefix(
+        front_term_utf8(),
         std::env::var_os("NO_COLOR").is_some(),
         std::env::var("FUUIN_PLAIN").ok().as_deref(),
         asset_dir.as_deref(),
@@ -1113,11 +1136,15 @@ fn finish(
     }
 }
 
-/// Full argv (starting with `sudo`) that runs the installed runner on this
-/// host. The environment is inherited, so the plain-output variables only
-/// need `sudo` to keep them.
-fn native_runner_argv(args: &[String]) -> Vec<String> {
+/// Full argv (starting with `env`, then `sudo`) that runs the installed
+/// runner on this host. The environment is inherited, so the plain-output
+/// variables only need `sudo` to keep them; the terminal encoding decision
+/// ([`term_utf8_assignment`]) is set explicitly, so a stray value in the
+/// analyst's environment does not stand in for it.
+fn native_runner_argv(term_utf8: bool, args: &[String]) -> Vec<String> {
     let mut v = vec![
+        "env".to_string(),
+        term_utf8_assignment(term_utf8),
         "sudo".to_string(),
         PRESERVE_ENV.to_string(),
         NATIVE_RUNNER.to_string(),
@@ -1245,7 +1272,7 @@ fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
         },
         Some(cache),
     );
-    let argv = native_runner_argv(&args);
+    let argv = native_runner_argv(front_term_utf8(), &args);
     if req.verbose {
         detach_note();
     }
@@ -1289,38 +1316,92 @@ mod tests {
     #[test]
     fn vm_runner_prefix_forwards_plain_choice() {
         assert_eq!(
-            vm_runner_prefix(false, None, None, None).unwrap(),
-            ["sudo", PRESERVE_ENV]
+            vm_runner_prefix(true, false, None, None, None).unwrap(),
+            ["env", "FUUIN_TERM_UTF8=1", "sudo", PRESERVE_ENV]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("1"), None, None).unwrap(),
-            ["env", "NO_COLOR=1", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
+            vm_runner_prefix(true, true, Some("1"), None, None).unwrap(),
+            [
+                "env",
+                "FUUIN_TERM_UTF8=1",
+                "NO_COLOR=1",
+                "FUUIN_PLAIN=1",
+                "sudo",
+                PRESERVE_ENV
+            ]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("$(evil)"), None, None).unwrap(),
-            ["env", "NO_COLOR=1", "sudo", PRESERVE_ENV]
+            vm_runner_prefix(true, true, Some("$(evil)"), None, None).unwrap(),
+            [
+                "env",
+                "FUUIN_TERM_UTF8=1",
+                "NO_COLOR=1",
+                "sudo",
+                PRESERVE_ENV
+            ]
         );
         assert_eq!(
-            vm_runner_prefix(false, Some("1"), None, None).unwrap(),
-            ["env", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
+            vm_runner_prefix(true, false, Some("1"), None, None).unwrap(),
+            [
+                "env",
+                "FUUIN_TERM_UTF8=1",
+                "FUUIN_PLAIN=1",
+                "sudo",
+                PRESERVE_ENV
+            ]
         );
+    }
+
+    #[test]
+    fn runner_gets_the_front_terminal_encoding() {
+        // The VM's or root's own locale (C.UTF-8 from pam_env, or none)
+        // never decides it: the front passes its own and sudo keeps it.
+        assert_eq!(
+            vm_runner_prefix(false, false, None, None, None).unwrap(),
+            ["env", "FUUIN_TERM_UTF8=0", "sudo", PRESERVE_ENV]
+        );
+        assert_eq!(
+            native_runner_argv(false, &[])[..3],
+            ["env", "FUUIN_TERM_UTF8=0", "sudo"]
+        );
+        assert!(PRESERVE_ENV.ends_with(",FUUIN_TERM_UTF8"));
+        assert_eq!(
+            crate::sandbox::runner::console::TERM_UTF8_ENV,
+            "FUUIN_TERM_UTF8"
+        );
+        // What the runner then decides, whatever its own locale says.
+        let lima = |k: &str| match k {
+            "FUUIN_TERM_UTF8" => Some("0".to_string()),
+            "LANG" => Some("C.UTF-8".to_string()),
+            _ => None,
+        };
+        assert!(!crate::sandbox::runner::console::terminal_is_utf8(lima));
     }
 
     #[test]
     fn vm_runner_prefix_forwards_a_plain_asset_dir() {
         assert_eq!(
-            vm_runner_prefix(false, None, Some("/home/u.guest/guest-assets_1"), None).unwrap(),
+            vm_runner_prefix(
+                true,
+                false,
+                None,
+                Some("/home/u.guest/guest-assets_1"),
+                None
+            )
+            .unwrap(),
             [
                 "env",
+                "FUUIN_TERM_UTF8=1",
                 "FUUIN_ASSET_DIR=/home/u.guest/guest-assets_1",
                 "sudo",
                 PRESERVE_ENV
             ]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("1"), Some("/a"), None).unwrap(),
+            vm_runner_prefix(true, true, Some("1"), Some("/a"), None).unwrap(),
             [
                 "env",
+                "FUUIN_TERM_UTF8=1",
                 "NO_COLOR=1",
                 "FUUIN_PLAIN=1",
                 "FUUIN_ASSET_DIR=/a",
@@ -1343,7 +1424,7 @@ mod tests {
             "/tmp/'a'",
             "/tmp/a\nb",
         ] {
-            let e = vm_runner_prefix(false, None, Some(bad), None).unwrap_err();
+            let e = vm_runner_prefix(true, false, None, Some(bad), None).unwrap_err();
             assert_eq!(e, ASSET_DIR_ERROR, "{bad:?}");
         }
     }
@@ -1352,9 +1433,10 @@ mod tests {
     fn dev_rootfs_sha256_is_passed_through() {
         let h = "0123456789abcdef".repeat(4);
         assert_eq!(
-            vm_runner_prefix(false, None, Some("/a"), Some(&h)).unwrap(),
+            vm_runner_prefix(true, false, None, Some("/a"), Some(&h)).unwrap(),
             [
                 "env",
+                "FUUIN_TERM_UTF8=1",
                 "FUUIN_ASSET_DIR=/a",
                 &format!("FUUIN_DEV_ROOTFS_SHA256={h}"),
                 "sudo",
@@ -1376,7 +1458,7 @@ mod tests {
             upper.as_str(),
             "a b",
         ] {
-            let e = vm_runner_prefix(false, None, Some("/a"), Some(bad)).unwrap_err();
+            let e = vm_runner_prefix(true, false, None, Some("/a"), Some(bad)).unwrap_err();
             assert_eq!(e, DEV_ROOTFS_ERROR, "{bad:?}");
         }
     }
@@ -1496,10 +1578,15 @@ mod tests {
 
     #[test]
     fn native_argv_runs_installed_runner_under_sudo() {
-        let a = native_runner_argv(&["--sample".into(), "/dev/shm/fuuin-stage-x/s".into()]);
+        let a = native_runner_argv(
+            true,
+            &["--sample".into(), "/dev/shm/fuuin-stage-x/s".into()],
+        );
         assert_eq!(
             a,
             [
+                "env",
+                "FUUIN_TERM_UTF8=1",
                 "sudo",
                 PRESERVE_ENV,
                 "/usr/local/bin/fuuin",
@@ -1510,7 +1597,7 @@ mod tests {
         );
         assert_eq!(
             PRESERVE_ENV,
-            "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME"
+            "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME,FUUIN_TERM_UTF8"
         );
     }
 

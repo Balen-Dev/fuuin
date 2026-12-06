@@ -383,10 +383,18 @@ impl PcapParser {
     }
 
     fn frame(&mut self, t: f64, f: &[u8]) {
-        if f.get(12..14) != Some(&[0x08, 0x00]) {
+        // Skip 802.1Q and 802.1ad tags: the host strips priority tags (VID 0)
+        // and routes what is inside as plain IPv4, and it keeps stripping
+        // while the next one is VID 0 too, so no fixed number of tags is
+        // enough. Each tag moves on 4 bytes, so the frame length bounds this.
+        let mut off = 12;
+        while matches!(f.get(off..off + 2), Some([0x81, 0x00] | [0x88, 0xa8])) {
+            off += 4;
+        }
+        if f.get(off..off + 2) != Some(&[0x08, 0x00]) {
             return;
         }
-        let Some(ip) = f.get(14..) else { return };
+        let Some(ip) = f.get(off + 2..) else { return };
         let (Some(&vihl), Some(len), Some(&proto), Some(src), Some(dst)) =
             (ip.first(), be16(ip, 2), ip.get(9), ip4(ip, 12), ip4(ip, 16))
         else {
@@ -1128,6 +1136,68 @@ mod tests {
         assert!(!p.spoofable(Ipv4Addr::new(172, 16, 33, 3)));
         assert!(!p.spoofable(Ipv4Addr::new(127, 0, 0, 1)));
         assert!(p.spoofable(Ipv4Addr::new(172, 16, 33, 6)));
+    }
+
+    /// Puts a VLAN tag with ethertype `tpid` and VLAN id `vid` after the MAC
+    /// addresses of `frame`.
+    fn tagged(tpid: u16, vid: u16, frame: Vec<u8>) -> Vec<u8> {
+        let mut f = frame[..12].to_vec();
+        f.extend_from_slice(&tpid.to_be_bytes());
+        f.extend_from_slice(&vid.to_be_bytes());
+        f.extend_from_slice(&frame[12..]);
+        f
+    }
+
+    /// Priority tagged (VID 0) frames are routed by the host as plain IPv4,
+    /// so their flows and DNS queries must not disappear from the evidence.
+    #[test]
+    fn vlan_tagged_frames_are_read() {
+        let c2 = [198, 51, 100, 9];
+        let stacked = tagged(
+            0x88a8,
+            0,
+            tagged(0x8100, 0, tcp_syn(GUEST, [1, 2, 3, 4], 40001, 443)),
+        );
+        let deep = (0..5).fold(tcp_syn(GUEST, [5, 6, 7, 8], 40002, 80), |f, _| {
+            tagged(0x8100, 0, f)
+        });
+        let file = pcap(&[
+            (0.0, tagged(0x8100, 0, tcp_syn(GUEST, c2, 40000, 443))),
+            (0.1, tcp_syn(c2, GUEST, 443, 40000)),
+            (
+                0.2,
+                tagged(
+                    0x8100,
+                    0,
+                    udp_dns(GUEST, RESOLVER, 5555, 53, &dns_query(7, "evil.example")),
+                ),
+            ),
+            (0.3, stacked),
+            (0.4, deep),
+            // A tag with nothing after it is skipped, not a panic.
+            (
+                0.5,
+                vec![0; 12].into_iter().chain([0x81, 0x00, 0]).collect(),
+            ),
+        ]);
+        let s = parse_pcap(&file, "172.16.33.2/30");
+        let dsts: Vec<_> = s
+            .connections
+            .iter()
+            .map(|c| (c.dst.as_str(), c.port))
+            .collect();
+        assert!(dsts.contains(&("198.51.100.9", 443)), "{dsts:?}");
+        assert!(dsts.contains(&("8.8.8.8", 53)), "{dsts:?}");
+        assert!(dsts.contains(&("1.2.3.4", 443)), "{dsts:?}");
+        assert!(dsts.contains(&("5.6.7.8", 80)), "{dsts:?}");
+        let c = s
+            .connections
+            .iter()
+            .find(|c| c.dst == "198.51.100.9")
+            .unwrap();
+        assert!(c.replied, "the untagged reply matches the tagged SYN");
+        assert_eq!(s.queries.len(), 1, "{:?}", s.queries);
+        assert_eq!(s.queries[0].name, "evil.example");
     }
 
     /// A flood of distinct queries keeps at most MAX_QUERIES records,

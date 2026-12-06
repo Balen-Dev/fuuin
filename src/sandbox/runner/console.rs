@@ -18,6 +18,7 @@
 use super::firecracker::Firecracker;
 use crate::ui::Look;
 use owo_colors::OwoColorize;
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,9 +31,16 @@ pub const DETACH_PRESSES: usize = 3;
 /// Window, from the first press, within which all presses must land.
 pub const DETACH_WINDOW: Duration = Duration::from_secs(2);
 
-/// Most bytes queued for the guest. Host input is still read past it (so
-/// the detach key is always seen), but other bytes are then dropped.
-const GUEST_QUEUE_MAX: usize = 64 * 1024;
+/// Most bytes queued for the guest. Host input is always read (so the
+/// detach key is always seen) and waits here while the guest reads its
+/// serial input, which is much slower than a terminal paste; the cap is
+/// large enough that a paste of a few MiB into a guest that is reading
+/// arrives whole. Past it the guest has stalled, and other bytes are
+/// dropped, so memory stays bounded.
+const GUEST_QUEUE_MAX: usize = 16 * 1024 * 1024;
+/// Most bytes handed to one write to the guest, so a full queue is never
+/// scanned or copied whole on each write.
+const GUEST_WRITE_MAX: usize = 4096;
 /// Poll timeout; bounds how late a stop flag or guest exit is noticed.
 const POLL_MS: libc::c_int = 100;
 
@@ -221,12 +229,13 @@ pub struct HostTerm {
 }
 
 impl HostTerm {
-    /// A fresh mark and the locale of this process.
+    /// A fresh mark and the analyst terminal's encoding
+    /// ([`terminal_is_utf8`]).
     pub fn detect() -> HostTerm {
         let hex = crate::persona::random_hex(8);
         HostTerm {
             mark: format!("{}-{}", &hex[..4], &hex[4..]),
-            utf8: locale_is_utf8(|k| std::env::var(k).ok()),
+            utf8: terminal_is_utf8(|k| std::env::var(k).ok()),
         }
     }
 
@@ -274,6 +283,23 @@ fn note_line(look: Look, msg: &str) -> Vec<u8> {
     let mut out = crlf(&crate::ui::render_note_look(look, msg));
     out.extend_from_slice(b"\r\n");
     out
+}
+
+/// Variable the unprivileged front sets to `1` or `0` from its own locale
+/// ([`locale_is_utf8`]) before `sudo` and `limactl shell`. Neither carries
+/// the analyst's locale reliably: `limactl shell` does not forward it, and
+/// `sudo` may drop `LANG` or have PAM replace it with the system default.
+pub const TERM_UTF8_ENV: &str = "FUUIN_TERM_UTF8";
+
+/// Whether the analyst's terminal decodes UTF-8: [`TERM_UTF8_ENV`] when the
+/// front set it to `1` or `0`, else this process's own locale (a runner
+/// started some other way).
+pub fn terminal_is_utf8(get: impl Fn(&str) -> Option<String>) -> bool {
+    match get(TERM_UTF8_ENV).as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => locale_is_utf8(get),
+    }
 }
 
 /// Whether the locale says the terminal decodes UTF-8: the first of
@@ -1092,7 +1118,7 @@ fn shuttle(
 
 /// Queues `n` copies of `b` for the guest, up to [`GUEST_QUEUE_MAX`];
 /// counts the rest in `dropped`.
-fn queue_capped(to_guest: &mut Vec<u8>, b: u8, n: usize, dropped: &mut u64) {
+fn queue_capped(to_guest: &mut VecDeque<u8>, b: u8, n: usize, dropped: &mut u64) {
     let room = GUEST_QUEUE_MAX.saturating_sub(to_guest.len());
     let kept = n.min(room);
     to_guest.extend(std::iter::repeat_n(b, kept));
@@ -1118,7 +1144,7 @@ fn shuttle_with(
 ) -> io::Result<ExitReason> {
     let look = boot.as_deref().map_or_else(crate::ui::look, |b| b.look);
     let mut detach = DetachDetector::new(DETACH_WINDOW);
-    let mut to_guest: Vec<u8> = Vec::new();
+    let mut to_guest: VecDeque<u8> = VecDeque::new();
     let mut shown: Vec<u8> = Vec::with_capacity(8192);
     let mut buf = [0u8; 4096];
     let mut host_open = true;
@@ -1292,7 +1318,10 @@ fn shuttle_with(
             // (so the sink has seen the line) and after the shutdown hook.
             // It is forwarded whatever the hook did.
             let mut shown_err = Ok(());
-            let len = match to_guest.iter().position(|&b| b == b'\r' || b == b'\n') {
+            // The front slice is never empty while the queue is not.
+            let (front, _) = to_guest.as_slices();
+            let chunk = &front[..front.len().min(GUEST_WRITE_MAX)];
+            let len = match chunk.iter().position(|&b| b == b'\r' || b == b'\n') {
                 Some(0) => {
                     if !hk.enter_checked {
                         hk.enter_checked = true;
@@ -1302,15 +1331,15 @@ fn shuttle_with(
                     1
                 }
                 Some(i) => i,
-                None => to_guest.len(),
+                None => chunk.len(),
             };
-            let sent = write_fd(fds.guest_in, &to_guest[..len]);
+            let sent = write_fd(fds.guest_in, &chunk[..len]);
             match sent {
                 Ok(n) => {
                     if let Some(s) = sink.as_deref_mut() {
-                        report_forwarded(s, &to_guest[..n]);
+                        report_forwarded(s, &chunk[..n]);
                     }
-                    if n > 0 && matches!(to_guest[0], b'\r' | b'\n') {
+                    if n > 0 && matches!(chunk[0], b'\r' | b'\n') {
                         hk.enter_checked = false;
                     }
                     to_guest.drain(..n);
@@ -2195,8 +2224,9 @@ mod tests {
             );
             let _ = tx.send((r.map_err(|e| e.to_string()), dropped));
         });
-        // A paste far larger than the queue, the guest pipe and its buffer.
-        let paste = vec![b'x'; 1024 * 1024];
+        // A paste larger than the queue, the guest pipe and its buffer.
+        let typed = GUEST_QUEUE_MAX as u64 + 1024 * 1024;
+        let paste = vec![b'x'; typed as usize];
         let writer = std::thread::spawn(move || {
             let mut rest = &paste[..];
             while !rest.is_empty() {
@@ -2216,7 +2246,6 @@ mod tests {
         // Every typed byte was forwarded, left in the queue (at most the
         // cap) or dropped and counted.
         let forwarded = read_avail(gin_r).len() as u64;
-        let typed = 1024 * 1024;
         assert!(dropped > 0);
         assert!(dropped <= typed - forwarded, "{dropped} {forwarded}");
         assert!(
@@ -2229,13 +2258,90 @@ mod tests {
     }
 
     #[test]
+    fn large_paste_into_a_slow_but_reading_guest_arrives_whole() {
+        let (fds, [hin_w, hout_r, gin_r, gout_w]) = pipes();
+        set_nonblocking(fds.guest_in).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            static STOP: AtomicBool = AtomicBool::new(false);
+            let mut filter = EscapeFilter::default();
+            let mut dropped = 0;
+            let r = shuttle_with(
+                fds,
+                &STOP,
+                None,
+                None,
+                None,
+                || Ok(false),
+                &mut filter,
+                &mut dropped,
+            );
+            let _ = tx.send((r.map_err(|e| e.to_string()), dropped));
+        });
+        // A 300 KB heredoc: many lines, far more than the guest pipe holds.
+        let mut paste = b"base64 -d > tool <<'EOF'\r".to_vec();
+        while paste.len() < 300 * 1024 {
+            paste.extend_from_slice(&[b'A'; 76]);
+            paste.push(b'\r');
+        }
+        paste.extend_from_slice(b"EOF\r");
+        let want = paste.len();
+        // The guest reads its serial input slowly, much slower than the
+        // host delivers the paste.
+        // It gives up after 3 s with nothing to read (bytes were lost).
+        set_nonblocking(gin_r).unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::with_capacity(want);
+            let mut b = [0u8; 1024];
+            let mut last = Instant::now();
+            while got.len() < want && last.elapsed() < Duration::from_secs(3) {
+                match read_fd(gin_r, &mut b) {
+                    Ok(Some(n @ 1..)) => {
+                        got.extend_from_slice(&b[..n]);
+                        last = Instant::now();
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            (got, gin_r)
+        });
+        let sent = paste.clone();
+        let writer = std::thread::spawn(move || {
+            let mut rest = &sent[..];
+            while !rest.is_empty() {
+                // SAFETY: writing from a valid buffer; `hin_w` is blocking.
+                let n = unsafe { libc::write(hin_w, rest.as_ptr().cast(), rest.len()) };
+                assert!(n > 0);
+                rest = &rest[n as usize..];
+            }
+            hin_w
+        });
+        let hin_w = writer.join().unwrap();
+        let (got, gin_r) = reader.join().unwrap();
+        write_fd(hin_w, b"\x1d\x1d\x1d").unwrap();
+        let (r, dropped) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the detach key was not seen");
+        assert_eq!(r.unwrap(), ExitReason::Detached);
+        assert_eq!(dropped, 0);
+        assert!(got == paste, "the paste arrived with holes");
+        let shown = String::from_utf8(read_avail(hout_r)).unwrap();
+        assert!(!shown.contains("not reading its console input"));
+        close_all(fds, [hin_w, hout_r, gin_r, gout_w]);
+    }
+
+    #[test]
     fn queue_cap_drops_and_counts() {
-        let mut q = vec![b'a'; GUEST_QUEUE_MAX - 2];
+        let mut q: VecDeque<u8> = std::iter::repeat_n(b'a', GUEST_QUEUE_MAX - 2).collect();
         let mut dropped = 0;
         queue_capped(&mut q, b'b', 1, &mut dropped);
         queue_capped(&mut q, DETACH_BYTE, 3, &mut dropped);
         assert_eq!(q.len(), GUEST_QUEUE_MAX);
-        assert_eq!(&q[GUEST_QUEUE_MAX - 2..], &[b'b', DETACH_BYTE]);
+        assert_eq!(
+            q.range(GUEST_QUEUE_MAX - 2..).copied().collect::<Vec<_>>(),
+            [b'b', DETACH_BYTE]
+        );
         assert_eq!(dropped, 2);
     }
 
@@ -2265,6 +2371,31 @@ mod tests {
             (&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")][..], true),
         ] {
             assert_eq!(locale_is_utf8(env(pairs)), want, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn front_decision_overrides_the_runner_locale() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        for (pairs, want) in [
+            // The Lima VM's C.UTF-8 under a Latin-1 terminal on the Mac.
+            (&[(TERM_UTF8_ENV, "0"), ("LANG", "C.UTF-8")][..], false),
+            // sudo dropped LANG under a UTF-8 terminal.
+            (&[(TERM_UTF8_ENV, "1")][..], true),
+            (&[(TERM_UTF8_ENV, "1"), ("LC_ALL", "C")][..], true),
+            // Absent or not 0/1: the runner's own locale.
+            (&[("LANG", "en_US.UTF-8")][..], true),
+            (&[(TERM_UTF8_ENV, "yes"), ("LANG", "C")][..], false),
+            (&[(TERM_UTF8_ENV, ""), ("LANG", "C.utf8")][..], true),
+        ] {
+            assert_eq!(terminal_is_utf8(env(pairs)), want, "{pairs:?}");
         }
     }
 

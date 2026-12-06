@@ -145,6 +145,10 @@ pub struct Recorder {
     /// Typed lines whose echo has not been seen yet, with their end time.
     pending: VecDeque<(i64, Pending)>,
     logged: Vec<(i64, Logged)>,
+    /// A line was entered after the last logged command and was never
+    /// logged (the guest did not echo it, or it was pushed out of
+    /// [`PENDING_MAX`]). Cleared when a command is logged.
+    unlogged: bool,
 }
 
 impl Default for Recorder {
@@ -170,6 +174,7 @@ impl Recorder {
             csi: Vec::new(),
             pending: VecDeque::new(),
             logged: Vec::new(),
+            unlogged: false,
         }
     }
 
@@ -203,7 +208,17 @@ impl Recorder {
     /// one was taken from a row the guest drew. An earlier typed command
     /// does not stand in for a later shown one, so a guest cannot have an
     /// old typed `poweroff` explain a shutdown it chose later.
+    ///
+    /// Nor does it stand in for a later line the guest never echoed: when
+    /// a line was entered after it and was not logged (or is still waiting
+    /// for its echo), this is `None`. Otherwise a guest could refuse a
+    /// typed `reboot`, stop echoing, and power off later as if expected.
+    /// A line typed at a hidden prompt counts the same way, as the guest
+    /// showed nothing that tells it apart.
     pub fn last_typed_command(&self) -> Option<&str> {
+        if self.unlogged || !self.pending.is_empty() {
+            return None;
+        }
         self.last()
             .and_then(|(c, s)| (s == Source::Typed).then_some(c))
     }
@@ -294,9 +309,16 @@ impl Recorder {
             Pending::Typed(typed) => echoed(&self.row, typed).then(|| command(typed)),
             Pending::Shown(typed) => shown(&self.row).map(|text| shown_command(text, typed)),
         };
-        if let Some(l) = l {
-            self.logged.push((t, l));
+        match l {
+            Some(l) => self.log_command(t, l),
+            None => self.unlogged = true,
         }
+    }
+
+    /// Logs a command entered at `t`; it is now the most recent line.
+    fn log_command(&mut self, t: i64, l: Logged) {
+        self.unlogged = false;
+        self.logged.push((t, l));
     }
 
     /// The first typed byte of a line: its echo starts here, so forget
@@ -427,7 +449,7 @@ impl Recorder {
             if self.pending.is_empty()
                 && let Some(text) = shown(&self.row)
             {
-                self.logged.push((t, shown_command(text, &typed)));
+                self.log_command(t, shown_command(text, &typed));
                 return;
             }
             Pending::Shown(typed)
@@ -436,13 +458,14 @@ impl Recorder {
                 return;
             }
             if self.pending.is_empty() && echoed(&self.row, &typed) {
-                self.logged.push((t, command(&typed)));
+                self.log_command(t, command(&typed));
                 return;
             }
             Pending::Typed(typed)
         };
         if self.pending.len() >= PENDING_MAX {
             self.pending.pop_front();
+            self.unlogged = true;
         }
         self.pending.push_back((t, p));
     }
@@ -912,6 +935,53 @@ mod tests {
         r.output(b"ls\r\n# halt");
         r.finish();
         assert_eq!(r.commands()[1].1, shown_by_guest("halt"));
+        assert_eq!(r.last_typed_command(), None);
+    }
+
+    #[test]
+    fn unechoed_later_line_stops_an_old_typed_shutdown_counting() {
+        // `sudo reboot` is echoed and logged. The guest refuses it, stops
+        // echoing, and the analyst's `ps` is never shown.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"sudo reboot");
+        r.output(b"sudo reboot");
+        r.input(b"\r");
+        r.output(b"\r\nreboot: failed to talk to init\r\nweb-07:~$ ");
+        assert_eq!(r.last_typed_command(), Some("sudo reboot"));
+        r.input(b"ps\r");
+        // Still waiting for its echo: the reboot is no longer the last line.
+        assert_eq!(r.last_typed_command(), None);
+        r.output(b"\r\n");
+        r.finish();
+        assert_eq!(r.last_command(), Some("sudo reboot"));
+        assert_eq!(r.last_typed_command(), None);
+        // A later echoed command is the last one again.
+        r.output(b"web-07:~$ ");
+        r.input(b"poweroff");
+        r.output(b"poweroff");
+        r.input(b"\r");
+        assert_eq!(r.last_typed_command(), Some("poweroff"));
+        // Blank lines are not commands and change nothing.
+        r.input(b"\r  \r");
+        r.finish();
+        assert_eq!(r.last_typed_command(), Some("poweroff"));
+    }
+
+    #[test]
+    fn unechoed_edited_line_also_counts() {
+        // A recalled line at a row the guest leaves blank is a line the
+        // analyst entered too.
+        let mut r = Recorder::new();
+        r.output(b"web-07:~$ ");
+        r.input(b"halt");
+        r.output(b"halt");
+        r.input(b"\r");
+        r.output(b"\r\n");
+        assert_eq!(r.last_typed_command(), Some("halt"));
+        r.input(b"\x1b[A\r");
+        r.output(b"\r\n");
+        r.finish();
         assert_eq!(r.last_typed_command(), None);
     }
 

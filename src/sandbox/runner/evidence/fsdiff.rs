@@ -9,9 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -248,6 +247,16 @@ pub fn parse_listing(output: &str, dir: &str) -> Option<Vec<Entry>> {
     Some(entries)
 }
 
+/// Whether the parsable listing of directory `ino` holds its own `.`
+/// entry. Every directory debugfs could read lists it, so a listing
+/// without it failed, whatever it printed.
+fn lists_self(section: &str, ino: u64) -> bool {
+    section
+        .lines()
+        .filter_map(parse_parsable)
+        .any(|(i, _, _, _, name, _)| i == ino && name == ".")
+}
+
 /// [`parse_listing`] for one directory's output with the echoed
 /// `debugfs:` command lines left in; an untrusted listing gives nothing.
 pub fn parse_ls(output: &str, dir: &str) -> Vec<Entry> {
@@ -398,6 +407,49 @@ fn apply_limits(cmd: &mut Command, l: ToolLimits) {
     }
 }
 
+/// Ends the disk comparison early when the runner is asked to stop.
+///
+/// The session may already have ended on a signal, so only a signal that
+/// arrives after the step started counts: the counter is compared with the
+/// value it had then. A stop is checked between batches and, every
+/// [`CANCEL_POLL`], while a child runs, which is then killed.
+#[derive(Debug, Clone, Copy)]
+pub struct Cancel {
+    count: fn() -> u64,
+    base: u64,
+}
+
+impl Cancel {
+    /// Stops on the runner's next SIGINT, SIGTERM or SIGHUP.
+    pub fn on_signal() -> Cancel {
+        Cancel::counting(crate::sandbox::runner::signal_count)
+    }
+
+    /// Stops once `count` returns something other than it does now.
+    fn counting(count: fn() -> u64) -> Cancel {
+        Cancel {
+            count,
+            base: count(),
+        }
+    }
+
+    /// Never stops.
+    #[cfg(test)]
+    fn never() -> Cancel {
+        Cancel::counting(|| 0)
+    }
+
+    fn requested(self) -> bool {
+        (self.count)() != self.base
+    }
+}
+
+/// Why a batch did not run, or was killed, after a stop request.
+const STOPPED: &str = "the runner was asked to stop";
+
+/// How often a running child checks for a stop request.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
+
 /// How a bounded child ended.
 #[derive(Debug)]
 enum Ended {
@@ -409,7 +461,8 @@ enum Ended {
 
 /// Runs `cmd` with `limits`, handing its stdout to `on_chunk` as it
 /// arrives (nothing is buffered here). The child is killed when `timeout`
-/// passes or `on_chunk` returns an error, which becomes the reason.
+/// passes, `cancel` is requested, or `on_chunk` returns an error, which
+/// becomes the reason.
 ///
 /// Only the child itself is killed: it stays in the runner's process group
 /// so a Ctrl-C at the terminal still reaches it. debugfs and e2fsck start
@@ -419,6 +472,7 @@ fn run_bounded(
     cmd: &mut Command,
     limits: ToolLimits,
     timeout: Duration,
+    cancel: Cancel,
     mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> io::Result<Ended> {
     apply_limits(cmd, limits);
@@ -431,19 +485,32 @@ fn run_bounded(
         .stderr(Stdio::piped())
         .spawn()?;
     let pid = child.id() as libc::pid_t;
-    // The watchdog kills the child once `timeout` passes. It is always
-    // stopped and joined before the child is reaped, so the pid it signals
-    // is still this child's (a zombie at worst), never a reused one.
+    // The watchdog kills the child once `timeout` passes or a stop is
+    // requested. It is always stopped and joined before the child is
+    // reaped, so the pid it signals is still this child's (a zombie at
+    // worst), never a reused one.
     let (done, wait) = mpsc::channel::<()>();
-    let fired = Arc::new(AtomicBool::new(false));
+    let fired: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let flag = fired.clone();
+    let end = Instant::now() + timeout;
     let watchdog = std::thread::spawn(move || {
-        if let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(timeout) {
-            flag.store(true, Ordering::SeqCst);
-            // SAFETY: plain kill(2) on our own unreaped child.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+        let why = loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break format!("it ran longer than {} s and was stopped", timeout.as_secs());
             }
+            match wait.recv_timeout(left.min(CANCEL_POLL)) {
+                Err(mpsc::RecvTimeoutError::Timeout) if cancel.requested() => {
+                    break STOPPED.to_string();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                _ => return,
+            }
+        };
+        *flag.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+        // SAFETY: plain kill(2) on our own unreaped child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
         }
     });
     // stderr is drained on its own thread so a chatty child cannot block
@@ -493,11 +560,8 @@ fn run_bounded(
     let _ = watchdog.join();
     let status = child.wait()?;
     let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
-    if fired.load(Ordering::SeqCst) {
-        return Ok(Ended::Cut(format!(
-            "it ran longer than {} s and was stopped",
-            timeout.as_secs()
-        )));
+    if let Some(why) = fired.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Ok(Ended::Cut(why));
     }
     Ok(match stopped {
         Some(why) => Ended::Cut(why),
@@ -511,26 +575,33 @@ enum Batch {
     Cut(String),
 }
 
-/// Lists `dirs` with one `debugfs -c -f` (catastrophic mode: read-only,
-/// no bitmaps, the least of the image parsed), reading at most
-/// `max_bytes` of output within `timeout`.
+/// The flags every `debugfs` run here starts with. `-c` is catastrophic
+/// mode: read-only, no bitmaps, the least of the image parsed. `-n` skips
+/// metadata checksum checks: with them, a directory block whose checksum
+/// the guest broke lists nothing on stdout (only an error on stderr, and
+/// debugfs still exits 0), so the directory would read as emptied.
+const DEBUGFS_FLAGS: [&str; 2] = ["-c", "-n"];
+
+/// Lists `dirs` with one `debugfs -c -n -f` (see [`DEBUGFS_FLAGS`]),
+/// reading at most `max_bytes` of output within `timeout`.
 fn debugfs_batch(
     image: &Path,
     cmdfile: &Path,
     dirs: &[(String, u64)],
     timeout: Duration,
     max_bytes: u64,
+    cancel: Cancel,
 ) -> io::Result<Batch> {
     std::fs::write(cmdfile, ls_script(dirs)?)?;
     let mut cmd = Command::new("debugfs");
-    cmd.arg("-c")
+    cmd.args(DEBUGFS_FLAGS)
         .arg("-f")
         .arg(cmdfile)
         .arg(image)
         // `ls -l` prints times in local time unless TZ is GMT.
         .env("TZ", "GMT");
     let mut out = Vec::new();
-    let ended = run_bounded(&mut cmd, ToolLimits::debugfs(), timeout, |chunk| {
+    let ended = run_bounded(&mut cmd, ToolLimits::debugfs(), timeout, cancel, |chunk| {
         if (out.len() + chunk.len()) as u64 > max_bytes {
             return Err(format!(
                 "its listing passed the {} MiB output budget",
@@ -578,11 +649,19 @@ const ROOT_INODE: u64 = 2;
 
 /// Refuses to parse a guest-written image with an e2fsprogs older than
 /// [`crate::distro::E2FSPROGS_MIN`]; the error becomes a note in place of
-/// `filesystem.json`.
+/// `filesystem.json`. It checks the `debugfs` this process will run: the
+/// first on its PATH, which the runner pins to
+/// [`SYSTEM_PATH`](crate::sandbox::runner::SYSTEM_PATH), the one the
+/// doctor checks too.
 fn require_e2fsprogs() -> io::Result<()> {
-    crate::distro::e2fsprogs_on_host()
+    e2fsprogs_here()
         .map(|_| ())
         .map_err(|e| io::Error::other(format!("{e}; the disk comparison is refused")))
+}
+
+/// [`crate::distro::e2fsprogs_in`] on this process's own PATH.
+fn e2fsprogs_here() -> Result<String, String> {
+    crate::distro::e2fsprogs_in(&std::env::var_os("PATH").unwrap_or_default())
 }
 
 /// `<image><suffix>`, a scratch file next to the image.
@@ -596,14 +675,14 @@ fn beside(image: &Path, suffix: &str) -> PathBuf {
 /// `debugfs -f` per depth level, directories addressed by inode, then the
 /// content hashes of watched files. Symlinks are listed, never followed.
 /// A directory that cannot be listed (a rejected listing, a budget or the
-/// time running out, or the depth limit) is recorded in `skipped`, with a
-/// note in `notes`.
-pub fn manifest(image: &Path, notes: &mut Vec<String>) -> io::Result<Manifest> {
+/// time running out, a stop request, or the depth limit) is recorded in
+/// `skipped`, with a note in `notes`.
+pub fn manifest(image: &Path, notes: &mut Vec<String>, cancel: Cancel) -> io::Result<Manifest> {
     require_e2fsprogs()?;
     let cmdfile = beside(image, ".fsdiff-cmds");
     let deadline = Instant::now() + MANIFEST_TIMEOUT;
-    let result = walk(image, &cmdfile, notes, deadline).map(|mut m| {
-        hash_watched(image, &cmdfile, &mut m, deadline);
+    let result = walk(image, &cmdfile, notes, deadline, cancel).map(|mut m| {
+        hash_watched(image, &cmdfile, &mut m, deadline, cancel);
         m
     });
     let _ = std::fs::remove_file(&cmdfile);
@@ -647,6 +726,7 @@ fn walk(
     cmdfile: &Path,
     notes: &mut Vec<String>,
     deadline: Instant,
+    cancel: Cancel,
 ) -> io::Result<Manifest> {
     let mut out = Manifest::default();
     let mut skips = Skips { notes, noted: 0 };
@@ -659,10 +739,12 @@ fn walk(
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let batch = if remaining.is_zero() {
+        let batch = if cancel.requested() {
+            Batch::Cut(STOPPED.into())
+        } else if remaining.is_zero() {
             Batch::Cut("the disk comparison ran out of time".into())
         } else {
-            debugfs_batch(image, cmdfile, &level, remaining, bytes_left)?
+            debugfs_batch(image, cmdfile, &level, remaining, bytes_left, cancel)?
         };
         let text = match batch {
             Batch::Done(text) => text,
@@ -693,17 +775,31 @@ fn walk(
         let mut next = Vec::new();
         let mut full = false;
         for ((dir, ino), section) in level.iter().zip(&sections) {
-            let entries = match section.as_deref().map(|s| parse_listing(s, dir)) {
-                Some(Some(entries)) => entries,
-                why => {
-                    let reason = if why.is_none() {
-                        "its listing's echo appears more than once (a forged file name)"
-                    } else {
-                        "its listing holds lines that are not directory entries"
-                    };
-                    skips.add(&mut out, dir, *ino, reason);
-                    continue;
-                }
+            let Some(section) = section.as_deref() else {
+                skips.add(
+                    &mut out,
+                    dir,
+                    *ino,
+                    "its listing's echo appears more than once (a forged file name)",
+                );
+                continue;
+            };
+            // Every directory that can be read lists its own `.`. Without
+            // it the listing failed (debugfs reports that on stderr only and
+            // still exits 0), and an empty listing would read as every
+            // child deleted.
+            if !lists_self(section, *ino) {
+                skips.add(&mut out, dir, *ino, "its listing is empty or unreadable");
+                continue;
+            }
+            let Some(entries) = parse_listing(section, dir) else {
+                skips.add(
+                    &mut out,
+                    dir,
+                    *ino,
+                    "its listing holds lines that are not directory entries",
+                );
+                continue;
             };
             // A directory is taken whole or not at all, so the budget never
             // leaves half a listing that would read as deletions.
@@ -836,13 +932,13 @@ fn content_candidates(m: &Manifest) -> (Vec<&Entry>, usize) {
 }
 
 /// Fills `m.content` for the watched files within the caps.
-fn hash_watched(image: &Path, cmdfile: &Path, m: &mut Manifest, deadline: Instant) {
+fn hash_watched(image: &Path, cmdfile: &Path, m: &mut Manifest, deadline: Instant, cancel: Cancel) {
     let (picked, left) = content_candidates(m);
     let files: Vec<(String, u64, u64)> = picked
         .iter()
         .map(|e| (e.path.clone(), e.inode, e.size))
         .collect();
-    let hashes = cat_hashes(image, cmdfile, &files, deadline);
+    let hashes = cat_hashes(image, cmdfile, &files, deadline, cancel);
     let mut missed = left;
     for ((path, _, _), h) in files.into_iter().zip(hashes) {
         match h {
@@ -945,17 +1041,25 @@ impl<'a> CatStream<'a> {
 
 /// SHA-256 of each `(path, inode, size)`, read by inode in `debugfs -c`
 /// batches of [`CAT_BATCH`] within `deadline`; `None` for each file of a
-/// batch that failed.
+/// batch that failed, and for every file left once a stop is requested.
 fn cat_hashes(
     image: &Path,
     cmdfile: &Path,
     files: &[(String, u64, u64)],
     deadline: Instant,
+    cancel: Cancel,
 ) -> Vec<Option<String>> {
     let mut out = Vec::with_capacity(files.len());
     for chunk in files.chunks(CAT_BATCH) {
+        if cancel.requested() {
+            out.resize(files.len(), None);
+            break;
+        }
         let batch: Vec<(u64, u64)> = chunk.iter().map(|(_, i, s)| (*i, *s)).collect();
-        match cat_batch(image, cmdfile, &batch, deadline).ok().flatten() {
+        match cat_batch(image, cmdfile, &batch, deadline, cancel)
+            .ok()
+            .flatten()
+        {
             Some(h) => out.extend(h.into_iter().map(Some)),
             None => out.extend(std::iter::repeat_n(None, chunk.len())),
         }
@@ -968,6 +1072,7 @@ fn cat_batch(
     cmdfile: &Path,
     files: &[(u64, u64)],
     deadline: Instant,
+    cancel: Cancel,
 ) -> io::Result<Option<Vec<String>>> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -976,9 +1081,9 @@ fn cat_batch(
     let inodes: Vec<u64> = files.iter().map(|(i, _)| *i).collect();
     std::fs::write(cmdfile, cat_script(&inodes)?)?;
     let mut cmd = Command::new("debugfs");
-    cmd.arg("-c").arg("-f").arg(cmdfile).arg(image);
+    cmd.args(DEBUGFS_FLAGS).arg("-f").arg(cmdfile).arg(image);
     let mut stream = CatStream::new(files);
-    let ended = run_bounded(&mut cmd, ToolLimits::debugfs(), remaining, |c| {
+    let ended = run_bounded(&mut cmd, ToolLimits::debugfs(), remaining, cancel, |c| {
         stream.feed(c)
     })?;
     Ok(match ended {
@@ -1091,7 +1196,12 @@ pub fn diff(before: &Manifest, after: &Manifest) -> FsDiff {
 /// [`HASH_MAX_BYTES`], the first [`HASH_MAX_FILES`] of them by path, into
 /// `hashes` (path → hex). Every file is read by inode, in bounded
 /// `debugfs` batches; others get no hash.
-pub fn hash_added(image: &Path, diff: &mut FsDiff, hashes: &mut BTreeMap<String, String>) {
+pub fn hash_added(
+    image: &Path,
+    diff: &mut FsDiff,
+    hashes: &mut BTreeMap<String, String>,
+    cancel: Cancel,
+) {
     let cmdfile = beside(image, ".fsdiff-cat");
     let deadline = Instant::now() + TOOL_TIMEOUT;
     let pending = std::mem::take(&mut diff.pending);
@@ -1100,7 +1210,7 @@ pub fn hash_added(image: &Path, diff: &mut FsDiff, hashes: &mut BTreeMap<String,
             .iter()
             .map(|(e, _)| (e.path.clone(), e.inode, e.size))
             .collect();
-        let got = cat_hashes(image, &cmdfile, &files, deadline);
+        let got = cat_hashes(image, &cmdfile, &files, deadline, cancel);
         for ((e, before), h) in pending.into_iter().zip(got) {
             match h {
                 Some(h) if h != before => diff.modified.push((e, vec![Change::Content])),
@@ -1120,7 +1230,7 @@ pub fn hash_added(image: &Path, diff: &mut FsDiff, hashes: &mut BTreeMap<String,
         .take(HASH_MAX_FILES)
         .map(|e| (e.path.clone(), e.inode, e.size))
         .collect();
-    let got = cat_hashes(image, &cmdfile, &files, deadline);
+    let got = cat_hashes(image, &cmdfile, &files, deadline, cancel);
     for ((path, _, _), h) in files.into_iter().zip(got) {
         if let Some(h) = h {
             hashes.insert(path, h);
@@ -1246,7 +1356,7 @@ pub fn render_json(
 /// replayed (`-E journal_only`): no full check and no repairs, so far less
 /// of e2fsck's code runs over guest-written metadata, and debugfs reads
 /// the rest as it is. Exit codes 0, 1 and 2 mean clean or replayed.
-pub fn repair(image: &Path) -> io::Result<()> {
+pub fn repair(image: &Path, cancel: Cancel) -> io::Result<()> {
     require_e2fsprogs()?;
     let limits = ToolLimits {
         max_as: TOOL_MAX_AS,
@@ -1256,7 +1366,7 @@ pub fn repair(image: &Path) -> io::Result<()> {
     };
     let mut cmd = Command::new("e2fsck");
     cmd.arg("-y").arg("-E").arg("journal_only").arg(image);
-    match run_bounded(&mut cmd, limits, TOOL_TIMEOUT, |_| Ok(()))? {
+    match run_bounded(&mut cmd, limits, TOOL_TIMEOUT, cancel, |_| Ok(()))? {
         Ended::Exited(status, _) => match status.code() {
             Some(0..=2) => Ok(()),
             _ => Err(io::Error::other(format!(
@@ -1620,6 +1730,7 @@ mod tests {
             &mut sh("exec sleep 30"),
             ToolLimits::debugfs(),
             Duration::from_millis(300),
+            Cancel::never(),
             |_| Ok(()),
         )
         .unwrap();
@@ -1634,6 +1745,7 @@ mod tests {
             &mut sh("yes"),
             ToolLimits::debugfs(),
             Duration::from_secs(60),
+            Cancel::never(),
             |c| {
                 seen += c.len();
                 if seen > 1 << 20 {
@@ -1654,6 +1766,7 @@ mod tests {
             &mut sh("printf abc; echo oops >&2; exit 3"),
             ToolLimits::debugfs(),
             Duration::from_secs(60),
+            Cancel::never(),
             |c| {
                 out.extend_from_slice(c);
                 Ok(())
@@ -1681,6 +1794,7 @@ mod tests {
             &mut sh(&format!("printf data > '{}'", f.display())),
             ToolLimits::debugfs(),
             Duration::from_secs(60),
+            Cancel::never(),
             |_| Ok(()),
         )
         .unwrap();
@@ -1688,6 +1802,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(wrote, 0);
         assert!(matches!(ended, Ended::Exited(st, _) if !st.success()));
+    }
+
+    /// A stand-in for the runner's signal counter, one per test.
+    static KILL_SIGNALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SKIP_SIGNALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[test]
+    fn a_stop_request_kills_the_running_child() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // A signal from before the step does not count.
+        KILL_SIGNALS.fetch_add(1, SeqCst);
+        let cancel = Cancel::counting(|| KILL_SIGNALS.load(SeqCst));
+        assert!(!cancel.requested());
+        let bump = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            KILL_SIGNALS.fetch_add(1, SeqCst);
+        });
+        let start = Instant::now();
+        let ended = run_bounded(
+            &mut sh("exec sleep 30"),
+            ToolLimits::debugfs(),
+            Duration::from_secs(60),
+            cancel,
+            |_| Ok(()),
+        )
+        .unwrap();
+        bump.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(
+            matches!(&ended, Ended::Cut(why) if why == STOPPED),
+            "{ended:?}"
+        );
+        assert!(cancel.requested());
+    }
+
+    #[test]
+    fn after_a_stop_request_nothing_more_runs_and_all_is_skipped() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let cancel = Cancel::counting(|| SKIP_SIGNALS.load(SeqCst));
+        SKIP_SIGNALS.fetch_add(1, SeqCst);
+        // No such image: any debugfs that ran would fail the walk.
+        let tmp = std::env::temp_dir().join(format!("fuuin-stop-{}", std::process::id()));
+        let image = tmp.join("none.img");
+        let mut notes = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let m = walk(&image, &tmp.join("cmds"), &mut notes, deadline, cancel).unwrap();
+        assert!(m.entries.is_empty());
+        assert_eq!(m.skipped.len(), 1);
+        assert_eq!(m.skipped[0].path, "/");
+        assert_eq!(m.skipped[0].reason, STOPPED);
+        // Every file of every batch is left unhashed, none is lost.
+        let files: Vec<(String, u64, u64)> = (0..CAT_BATCH as u64 * 2 + 5)
+            .map(|i| (format!("/f{i}"), 20 + i, 1))
+            .collect();
+        let got = cat_hashes(&image, &tmp.join("cmds"), &files, deadline, cancel);
+        assert_eq!(got.len(), files.len());
+        assert!(got.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_listing_without_its_own_dot_entry_is_not_trusted() {
+        let section: String = FIXTURE
+            .lines()
+            .filter(|l| !l.starts_with("debugfs: "))
+            .flat_map(|l| [l, "\n"])
+            .collect();
+        assert!(lists_self(&section, 14));
+        // Another directory's `.` is not this one's.
+        assert!(!lists_self(&section, 13));
+        // What debugfs prints for a block it cannot read: nothing on
+        // stdout (the error goes to stderr).
+        assert!(!lists_self("", 14));
+        assert!(!lists_self("\n\n", 14));
+        // `..` alone, or `.` only in the long listing, is not enough.
+        assert!(!lists_self("/13/040755/501/0/..//\n", 14));
+        assert!(!lists_self(
+            "     14   40755 (2)    501      0    1024 21-Nov-2026 17:44 .\n",
+            14
+        ));
     }
 
     fn file(path: &str, inode: u64, size: u64) -> Entry {
@@ -1877,7 +2070,7 @@ mod tests {
     /// End to end with the real e2fsprogs when it is installed (1.47+).
     #[test]
     fn real_images_show_content_rewrites_and_skipped_directories() {
-        if !have("debugfs") || !have("mke2fs") || crate::distro::e2fsprogs_on_host().is_err() {
+        if !have("debugfs") || !have("mke2fs") || e2fsprogs_here().is_err() {
             eprintln!("skipped: e2fsprogs 1.47 or newer is not on PATH");
             return;
         }
@@ -1894,14 +2087,14 @@ mod tests {
         // The journal replay runs under its limits and leaves a clean
         // image as it was.
         let img = std::fs::read(&ib).unwrap();
-        repair(&ib).unwrap();
+        repair(&ib, Cancel::never()).unwrap();
         assert!(std::fs::read(&ib).unwrap() == img);
         let mut notes = Vec::new();
-        let before = manifest(&ia, &mut notes).unwrap();
-        let after = manifest(&ib, &mut notes).unwrap();
+        let before = manifest(&ia, &mut notes, Cancel::never()).unwrap();
+        let after = manifest(&ib, &mut notes, Cancel::never()).unwrap();
         assert!(before.content.contains_key("/usr/bin/tool"));
         let mut d = diff(&before, &after);
-        hash_added(&ib, &mut d, &mut BTreeMap::new());
+        hash_added(&ib, &mut d, &mut BTreeMap::new(), Cancel::never());
         let modified: Vec<(&str, &[Change])> = d
             .modified
             .iter()
@@ -1914,7 +2107,7 @@ mod tests {
         bare.content.clear();
         let mut d = diff(&before, &bare);
         assert_eq!(d.pending.len(), 2);
-        hash_added(&ib, &mut d, &mut BTreeMap::new());
+        hash_added(&ib, &mut d, &mut BTreeMap::new(), Cancel::never());
         assert_eq!(d.modified.len(), 1);
         assert!(d.pending.is_empty() && d.skipped.is_empty());
 
@@ -1931,8 +2124,8 @@ mod tests {
         put(&c, &format!("tmp/{deep}x"), b"#!/bin/sh\n");
         let id = tmp.join("d.img");
         image_of(&c, &id);
-        let before = manifest(&ic, &mut notes).unwrap();
-        let after = manifest(&id, &mut notes).unwrap();
+        let before = manifest(&ic, &mut notes, Cancel::never()).unwrap();
+        let after = manifest(&id, &mut notes, Cancel::never()).unwrap();
         let d = diff(&before, &after);
         let skipped: Vec<&str> = d.skipped.iter().map(|s| s.path.as_str()).collect();
         assert!(skipped.contains(&"/etc/systemd/system"), "{skipped:?}");
@@ -1945,6 +2138,42 @@ mod tests {
         assert!(d.deleted.is_empty(), "{:?}", d.deleted);
         assert!(!d.added.iter().any(|e| e.path.ends_with("evil.service")));
         assert!(notes.iter().any(|n| n.contains("deeper than 128")));
+
+        // A directory block whose checksum the guest broke (one byte of
+        // an entry's name) is still listed in full, so a unit added next
+        // to it shows, and the old one reads as renamed, not as the whole
+        // directory deleted.
+        let e = tmp.join("e");
+        put(&e, "etc/passwd", b"root:x:0:0\n");
+        put(&e, "etc/systemd/system/old.service", b"[Unit]\n");
+        let ie = tmp.join("e.img");
+        image_of(&e, &ie);
+        put(&e, "etc/systemd/system/evil.service", b"[Service]\n");
+        let ig = tmp.join("g.img");
+        image_of(&e, &ig);
+        let mut bytes = std::fs::read(&ig).unwrap();
+        let name = b"old.service";
+        let at: Vec<usize> = bytes
+            .windows(name.len())
+            .enumerate()
+            .filter(|(_, w)| w == name)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "{at:?}");
+        bytes[at[0]] = b'X';
+        std::fs::write(&ig, bytes).unwrap();
+        let mut notes = Vec::new();
+        let before = manifest(&ie, &mut notes, Cancel::never()).unwrap();
+        let after = manifest(&ig, &mut notes, Cancel::never()).unwrap();
+        let d = diff(&before, &after);
+        assert!(d.skipped.is_empty() && notes.is_empty(), "{notes:?}");
+        let added: Vec<&str> = d.added.iter().map(|e| e.path.as_str()).collect();
+        assert!(
+            added.contains(&"/etc/systemd/system/evil.service"),
+            "{added:?}"
+        );
+        let deleted: Vec<&str> = d.deleted.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(deleted, ["/etc/systemd/system/old.service"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

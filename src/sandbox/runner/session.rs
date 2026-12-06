@@ -62,15 +62,24 @@ pub struct Budget {
     pub snap_mib: Option<u64>,
 }
 
+/// Session tmpfs the snapshot space always leaves: a 1 GiB guest disk
+/// plus [`DISK_RESERVE_MIB`], the smallest session [`disk_gib_for`] grows
+/// the disk in. The memory check never costs the guest its disk.
+pub const MIN_DISK_SESSION_MIB: u64 = DISK_RESERVE_MIB + 1024;
+
 /// Splits `total_mib` (from [`session_budget_mib`]). With `want_snap` the
 /// snapshot tmpfs gets [`snap_cap_mib`], at most half the budget, and the
-/// session tmpfs the rest. When that leaves either side too small there
-/// is no snapshot space and the memory check is skipped.
+/// session tmpfs the rest, never less than [`MIN_DISK_SESSION_MIB`]. When
+/// that leaves the snapshot space under [`MIN_SNAP_MIB`] there is none
+/// and the memory check is skipped.
 pub fn split_budget(total_mib: u64, guest_mib: u64, want_snap: bool) -> Budget {
     let snap_mib = want_snap
         .then(|| snap_cap_mib(total_mib, guest_mib))
         .flatten()
-        .map(|c| c.min(total_mib / 2))
+        .map(|c| {
+            c.min(total_mib / 2)
+                .min(total_mib.saturating_sub(MIN_DISK_SESSION_MIB))
+        })
         .filter(|c| *c >= MIN_SNAP_MIB && total_mib - c >= MIN_SESSION_MIB);
     Budget {
         session_mib: total_mib - snap_mib.unwrap_or(0),
@@ -720,12 +729,38 @@ mod tests {
                 snap_mib: None
             }
         );
-        for total in [MIN_SESSION_MIB, 1000, 1536, 2000, 5000, 20_000] {
+        // Enough for a session but not for a 1 GiB disk beside a snapshot
+        // space: the disk wins.
+        assert_eq!(split_budget(1550, 4 * GIB, true).snap_mib, None);
+        for total in [MIN_SESSION_MIB, 1000, 1536, 1600, 2000, 2250, 5000, 20_000] {
             let b = split_budget(total, 4 * GIB, true);
             assert_eq!(b.session_mib + b.snap_mib.unwrap_or(0), total);
             assert!(b.session_mib >= MIN_SESSION_MIB);
             assert!(b.snap_mib.is_none_or(|s| s >= MIN_SNAP_MIB));
+            // The snapshot space never shrinks the guest disk below 1 GiB
+            // when the budget alone would give it one.
+            if total >= MIN_DISK_SESSION_MIB {
+                assert!(b.session_mib >= MIN_DISK_SESSION_MIB, "{total}: {b:?}");
+            }
         }
+    }
+
+    #[test]
+    fn memory_check_leaves_a_guest_disk_on_a_16_gib_mac() {
+        // The default setup on the recommended Mac: Lima gets 8 GiB, the
+        // guest 4 GiB, and about 7370 MiB is available in the VM.
+        let total = session_budget_mib(7370, 4 * GIB, LIMA_HEADROOM_MIB).unwrap();
+        assert_eq!(total, 2250);
+        let base = 256 * 1024 * 1024;
+        let plain = split_budget(total, 4 * GIB, false);
+        let checked = split_budget(total, 4 * GIB, true);
+        assert_eq!(checked.snap_mib, Some(total - MIN_DISK_SESSION_MIB));
+        assert_eq!(disk_gib_for(16, plain.session_mib, base), Some(1));
+        // With the memory check the disk is the same 1 GiB, not the base.
+        assert_eq!(disk_gib_for(16, checked.session_mib, base), Some(1));
+        // A larger budget still gives the snapshot space up to half.
+        let big = split_budget(9 * GIB, 2 * GIB, true);
+        assert_eq!(big.snap_mib, Some(2 * GIB));
     }
 
     #[test]

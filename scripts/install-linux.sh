@@ -7,14 +7,17 @@
 # Idempotent: packages whose tools are present are not reinstalled, and pinned
 # binaries already present at the right version are kept.
 #
-# Usage: scripts/install-linux.sh [--release [--version X.Y.Z]] [--dry-run] [--no-doctor] [--no-wsl-harden]
+# Usage: scripts/install-linux.sh [--release [--version X.Y.Z] [--skip-provenance]] [--dry-run] [--no-doctor] [--no-wsl-harden]
 #
-# --release downloads over public HTTPS with curl (no login). Without
-# --version it installs the version in the Cargo.toml next to this script.
-# Used on its own (no Cargo.toml), it needs --version: it never falls back to
-# whatever the latest release is. With the GitHub CLI (gh) installed and
-# logged in, the binary's build provenance attestation is verified before it
-# is installed. Without gh, only the release's own SHA256SUMS is checked.
+# --release downloads over public HTTPS with curl. Without --version it
+# installs the version in the Cargo.toml next to this script. Used on its own
+# (no Cargo.toml), it needs --version: it never falls back to whatever the
+# latest release is. The binary's build provenance attestation is verified
+# with the GitHub CLI (gh, installed and logged in to github.com) before it
+# is installed. When that cannot be done (no gh, gh not logged in, or a
+# release from before attestations, v0.6.0 and older) the install stops,
+# unless --skip-provenance is given, which installs after the release's own
+# SHA256SUMS check only.
 #
 # The Firecracker pin below matches the one in lima/fuuin.yaml (v1.18.0).
 set -euo pipefail
@@ -305,9 +308,46 @@ install_fuuin_source() {
   as_root install -m 0755 "$root/target/release/fuuin" "$BIN_DIR/fuuin"
 }
 
-# gh is installed and logged in (gh attestation verify calls the GitHub API).
-gh_ready() {
-  command -v gh >/dev/null && gh auth status >/dev/null 2>&1
+# gh is installed and logged in to github.com (gh attestation verify calls
+# the GitHub API). Only github.com is asked about: a plain `gh auth status`
+# also fails when some other host or account has a stale login.
+gh_installed() { command -v gh >/dev/null; }
+gh_logged_in() { gh auth status --hostname github.com >/dev/null 2>&1; }
+
+# True when a release version was published before build provenance
+# attestations existed (v0.6.0 and older), so there is nothing to verify.
+predates_attestations() {
+  local major minor rest
+  major="${1%%.*}"
+  rest="${1#*.}"
+  minor="${rest%%.*}"
+  [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
+  [ "$((10#$major))" -eq 0 ] && [ "$((10#$minor))" -le 6 ]
+}
+
+# Stops before any download when a release cannot have an attestation and
+# the user has not said to go without one.
+require_attestable_release() {
+  local version="$1" skip="$2"
+  [ "$skip" -eq 1 ] && return 0
+  predates_attestations "$version" || return 0
+  die "fuuin v$version was released before build provenance attestations existed (v0.6.0 and older have none), so where the binary came from cannot be verified. Build from source instead (run without --release), install a newer release with --version, or rerun with --skip-provenance to install it after the SHA256SUMS check alone."
+}
+
+# Stops when gh cannot verify an attestation ($1 names what was to be
+# verified). main calls it before anything is installed, so a missing gh
+# is reported before the packages and Firecracker go in.
+require_provenance_tools() {
+  gh_installed ||
+    die "gh (the GitHub CLI) is not installed, so the build provenance of $1 cannot be verified and it was not installed. Install gh (https://cli.github.com), run 'gh auth login' and rerun, or build from source (run without --release). To install it after the SHA256SUMS check alone, rerun with --skip-provenance."
+  gh_logged_in ||
+    die "gh is not logged in to github.com, so the build provenance of $1 cannot be verified and it was not installed. Run 'gh auth login' and rerun, or build from source (run without --release). To install it after the SHA256SUMS check alone, rerun with --skip-provenance."
+}
+
+# The warning printed when the provenance check is skipped on purpose.
+warn_provenance_skipped() {
+  echo "warning: --skip-provenance: the build provenance of $1 was NOT verified." >&2
+  echo "warning: only the SHA256SUMS published in the same release was checked. That catches a damaged download, not a release whose files were replaced." >&2
 }
 
 # Checks the downloaded binary against its build provenance attestation: it
@@ -315,26 +355,27 @@ gh_ready() {
 # SHA256SUMS comes from the same release as the binary, so anyone able to
 # edit the release can replace both and still pass the checksum. The
 # attestation is signed through Sigstore with the workflow's identity, which
-# release write access cannot forge. Without gh the check cannot run, so the
-# script says so plainly instead of passing in silence.
+# release write access cannot forge. When the check cannot run the install
+# stops (fails closed); only an explicit --skip-provenance ($3 = 1) goes on,
+# and then it says plainly that nothing beyond the checksum was checked.
 verify_release_attestation() {
-  local file="$1" version="$2" name
+  local file="$1" version="$2" skip="${3:-0}" name
   name="$(basename "$file")"
-  if gh_ready; then
-    say "Verifying the build provenance of $name (gh attestation verify)"
-    gh attestation verify "$file" --repo "$RELEASE_REPO" \
-      --signer-workflow "$RELEASE_REPO/.github/workflows/release.yml" \
-      --source-ref "refs/tags/v$version" >/dev/null ||
-      die "$name v$version failed build provenance verification, so it was not installed. Either it was not built by the ${RELEASE_REPO} release workflow for tag v$version, or the release predates attestations (v0.6.0 and earlier have none), or gh is too old for these flags. Build from source instead (run without --release)."
-  else
-    echo "warning: gh (the GitHub CLI) is not installed or not logged in, so the build provenance of $name was NOT verified." >&2
-    echo "warning: only the SHA256SUMS published in the same release was checked. That catches a damaged download, not a release whose files were replaced." >&2
-    echo "warning: to verify, install gh, run 'gh auth login' and rerun, or build from source (run without --release)." >&2
+  if [ "$skip" -eq 1 ]; then
+    warn_provenance_skipped "$name"
+    return 0
   fi
+  require_attestable_release "$version" 0
+  require_provenance_tools "$name v$version"
+  say "Verifying the build provenance of $name (gh attestation verify)"
+  gh attestation verify "$file" --repo "$RELEASE_REPO" \
+    --signer-workflow "$RELEASE_REPO/.github/workflows/release.yml" \
+    --source-ref "refs/tags/v$version" >/dev/null ||
+    die "$name v$version failed build provenance verification, so it was not installed. Either it was not built by the ${RELEASE_REPO} release workflow for tag v$version, or gh is too old for these flags. Build from source instead (run without --release)."
 }
 
 install_fuuin_release() {
-  local arch="$1" version="$2" asset tmp base
+  local arch="$1" version="$2" skip="${3:-0}" asset tmp base
   asset="$(release_asset "$arch")"
   base="$(release_base_url "$version")" || die "no release version given, pass --version X.Y.Z"
   make_tmp
@@ -343,7 +384,7 @@ install_fuuin_release() {
   fetch "$base/$asset" "$tmp/$asset" || die "could not download $asset from $base (the release must exist and the repository must be public)"
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "could not download SHA256SUMS from $base"
   (cd "$tmp" && grep -F "  $asset" SHA256SUMS | sha256sum -c - >/dev/null) || die "checksum mismatch or missing entry for $asset in SHA256SUMS"
-  verify_release_attestation "$tmp/$asset" "$version"
+  verify_release_attestation "$tmp/$asset" "$version" "$skip"
   say "fuuin v$version: sha256 $(sha256sum "$tmp/$asset" | cut -d' ' -f1)"
   as_root install -m 0755 "$tmp/$asset" "$BIN_DIR/fuuin"
 }
@@ -362,21 +403,25 @@ require_release_version() {
 }
 
 usage() {
-  echo "Usage: $0 [--release [--version X.Y.Z]] [--dry-run] [--no-doctor] [--no-wsl-harden]"
-  echo "  --release        download the prebuilt fuuin from the GitHub release instead of building"
-  echo "  --version X.Y.Z  release version for --release (default: the version in Cargo.toml, required without one)"
-  echo "  --dry-run        print the plan and change nothing"
-  echo "  --no-doctor      skip the fuuin --doctor run at the end (CI runs it separately)"
-  echo "  --no-wsl-harden  inside WSL2, leave /etc/wsl.conf as it is (Windows drives stay open to every Linux user)"
+  echo "Usage: $0 [--release [--version X.Y.Z] [--skip-provenance]] [--dry-run] [--no-doctor] [--no-wsl-harden]"
+  echo "  --release          download the prebuilt fuuin from the GitHub release instead of building;"
+  echo "                     its build provenance is verified with gh, which must be installed and logged in"
+  echo "  --version X.Y.Z    release version for --release (default: the version in Cargo.toml, required without one)"
+  echo "  --skip-provenance  with --release, install without the provenance check (SHA256SUMS only);"
+  echo "                     needed without gh and for v0.6.0 and older, which have no attestation"
+  echo "  --dry-run          print the plan and change nothing"
+  echo "  --no-doctor        skip the fuuin --doctor run at the end (CI runs it separately)"
+  echo "  --no-wsl-harden    inside WSL2, leave /etc/wsl.conf as it is (Windows drives stay open to every Linux user)"
 }
 
 main() {
-  local root release=0 dry=0 version="" arch doctor=1 wsl_harden=1
+  local root release=0 dry=0 version="" arch doctor=1 wsl_harden=1 skip_prov=0
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   while [ $# -gt 0 ]; do
     case "$1" in
       --release) release=1 ;;
       --version) shift; version="${1:-}"; [ -n "$version" ] || die "--version needs a value" ;;
+      --skip-provenance) skip_prov=1 ;;
       --dry-run) dry=1 ;;
       --no-doctor) doctor=0 ;;
       --no-wsl-harden) wsl_harden=0 ;;
@@ -396,6 +441,9 @@ main() {
   if [ "$release" -eq 1 ]; then
     require_release_version "$version"
     valid_version "$version" || die "not a release version: '$version' (expected X.Y.Z)"
+    require_attestable_release "$version" "$skip_prov"
+  elif [ "$skip_prov" -eq 1 ]; then
+    die "--skip-provenance only applies to --release"
   fi
 
   if [ "$dry" -eq 1 ]; then
@@ -410,7 +458,11 @@ main() {
     say "install missing runner packages with ${mgr:-an unknown package manager}: $(pkg_install_hint "$mgr")"
     say "install firecracker + jailer $FC_VERSION (sha256 $(fc_sha256 "$arch")) to $BIN_DIR"
     if [ "$release" -eq 1 ]; then
-      say "download $(release_asset "$arch") v$version from $(release_base_url "$version"), check it against SHA256SUMS and its build provenance (gh attestation verify, when gh is logged in), and install to $BIN_DIR/fuuin"
+      if [ "$skip_prov" -eq 1 ]; then
+        say "download $(release_asset "$arch") v$version from $(release_base_url "$version"), check it against SHA256SUMS only (--skip-provenance: build provenance NOT verified), and install to $BIN_DIR/fuuin"
+      else
+        say "download $(release_asset "$arch") v$version from $(release_base_url "$version"), check it against SHA256SUMS and its build provenance (gh attestation verify; stops if gh is missing or not logged in), and install to $BIN_DIR/fuuin"
+      fi
     else
       say "cargo build --release in $root and install to $BIN_DIR/fuuin"
     fi
@@ -422,12 +474,13 @@ main() {
   command -v curl >/dev/null || die "curl is required."
   command -v sha256sum >/dev/null || die "sha256sum is required."
   if [ "$(id -u)" -ne 0 ]; then command -v sudo >/dev/null || die "sudo is required to install into $BIN_DIR."; fi
+  if [ "$release" -eq 1 ] && [ "$skip_prov" -eq 0 ]; then require_provenance_tools "fuuin v$version"; fi
 
   install_packages
   if is_wsl && [ "$wsl_harden" -eq 1 ]; then harden_wsl; fi
   install_firecracker "$arch"
   if [ "$release" -eq 1 ]; then
-    install_fuuin_release "$arch" "$version"
+    install_fuuin_release "$arch" "$version" "$skip_prov"
   else
     [ -f "$root/Cargo.toml" ] || die "no source tree next to this script; use --release."
     install_fuuin_source "$root"

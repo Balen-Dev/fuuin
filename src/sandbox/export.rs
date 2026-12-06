@@ -52,16 +52,45 @@ fn vm_path(name: &str) -> io::Result<String> {
 
 /// Creates `dir` with mode 0700 if missing (its parents with the default
 /// mode), then refuses it unless [`check_owned_dir`] passes. An existing
-/// `dir` is otherwise left as it is.
+/// `dir` that this user owns but that its group or others can write is
+/// first tightened (group and other bits cleared, so 0775 becomes 0700):
+/// earlier versions created the cache folder with the default mode, which
+/// is 0775 under the common umask 002. An existing `dir` is otherwise left
+/// as it is.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)?;
     }
     match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => tighten_own_dir(dir)?,
         r => r?,
     }
     check_owned_dir(dir)
+}
+
+/// Clears the group and other bits of `dir` when it is a real directory
+/// owned by this user that its group or others can write. Works on a
+/// descriptor opened without following symlinks, so a path swapped in the
+/// meantime cannot redirect the change. Anything else is left for
+/// [`check_owned_dir`] to judge.
+fn tighten_own_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(f) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+    else {
+        // A symlink, something that is not a folder, or a folder that
+        // cannot be opened: check_owned_dir reports it.
+        return Ok(());
+    };
+    let md = f.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if md.is_dir() && md.uid() == me && md.mode() & 0o022 != 0 {
+        f.set_permissions(fs::Permissions::from_mode(md.mode() & 0o7700))?;
+    }
+    Ok(())
 }
 
 fn untrusted(dir: &Path, why: &str) -> io::Error {
@@ -834,14 +863,15 @@ mod tests {
             fs::metadata(&mine).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        // Group or other write on the folder itself is refused, even an
-        // existing one.
+        // Group or other write on the folder itself is refused by the
+        // check (ensure_private_dir tightens the user's own folder first).
         for mode in [0o770, 0o707, 0o777, 0o720] {
             fs::set_permissions(&mine, fs::Permissions::from_mode(mode)).unwrap();
-            let e = ensure_private_dir(&mine).unwrap_err();
+            let e = check_owned_dir(&mine).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
             assert!(e.to_string().contains("writable by other users"), "{e}");
         }
+        fs::set_permissions(&mine, fs::Permissions::from_mode(0o700)).unwrap();
         // Read and search for others is fine: only writes let them swap
         // evidence.
         fs::set_permissions(&mine, fs::Permissions::from_mode(0o755)).unwrap();
@@ -866,6 +896,42 @@ mod tests {
         assert!(e.to_string().contains("no sticky bit"), "{e}");
         fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
         ensure_private_dir(&inner).unwrap();
+        fs::remove_dir_all(s.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn ensure_private_dir_tightens_own_shared_folder() {
+        // A cache folder an earlier version made under umask 002 is 0775.
+        // It is the user's own, so it is tightened rather than refused.
+        let s = scratch("tighten");
+        let old = s.join("cache");
+        fs::create_dir(&old).unwrap();
+        for mode in [0o775, 0o770, 0o777, 0o720, 0o707] {
+            fs::set_permissions(&old, fs::Permissions::from_mode(mode)).unwrap();
+            ensure_private_dir(&old).unwrap();
+            assert_eq!(
+                fs::metadata(&old).unwrap().permissions().mode() & 0o7777,
+                0o700,
+                "{mode:o}"
+            );
+        }
+        // A folder others cannot write keeps its mode.
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&old).unwrap();
+        assert_eq!(
+            fs::metadata(&old).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        // A symlink to a shared folder is refused and its target untouched.
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o775)).unwrap();
+        let link = s.join("link");
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        let e = ensure_private_dir(&link).unwrap_err();
+        assert!(e.to_string().contains("symbolic link"), "{e}");
+        assert_eq!(
+            fs::metadata(&old).unwrap().permissions().mode() & 0o7777,
+            0o775
+        );
         fs::remove_dir_all(s.parent().unwrap()).unwrap();
     }
 

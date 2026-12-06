@@ -34,7 +34,7 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, ExitCode, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Environment variable carrying the guest root password into the runner.
@@ -342,19 +342,29 @@ pub fn staging_dir_of(sample: &Path) -> Option<&Path> {
 /// The only PATH the root runner searches: root-owned system directories.
 pub const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// Sets PATH to [`SYSTEM_PATH`]. The root entry points (`__run-sandbox`
+/// and `__kernel-symbols`) start mount, tcpdump, debugfs, useradd and
+/// other tools by bare name. Without sudo's secure_path the caller's PATH
+/// reaches the process, and a directory the user can write early in it
+/// would turn a planted `mount` into root code.
+///
+/// # Safety
+///
+/// Call it only while no other thread exists (first thing in a root entry
+/// point, after main has only parsed arguments), since another thread
+/// could be reading the environment.
+pub unsafe fn pin_system_path() {
+    // SAFETY: the caller guarantees no other thread is running.
+    unsafe { std::env::set_var("PATH", SYSTEM_PATH) };
+}
+
 /// Entry point of `fuuin __run-sandbox`: pin PATH, parse, take the
 /// password from its file, run the session attached to this terminal.
 pub fn run_cli(args: &[String]) -> ExitCode {
-    // The runner is root and starts mount, tcpdump, debugfs, useradd and
-    // other tools by bare name. Without sudo's secure_path the caller's
-    // PATH reaches this process, and a directory the user can write early
-    // in it would turn a planted `mount` into root code. Pin PATH to the
-    // root-owned system directories before anything is spawned.
-    //
     // SAFETY: this is the first thing the `__run-sandbox` entry does,
     // before any thread is started (main has only parsed arguments), so no
     // other thread can be reading the environment.
-    unsafe { std::env::set_var("PATH", SYSTEM_PATH) };
+    unsafe { pin_system_path() };
     let parsed = match RunnerArgs::parse(args) {
         Ok(a) => a,
         Err(e) => {
@@ -410,10 +420,20 @@ pub enum Console {
 }
 
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
+/// Every stop signal received, never reset. A step that runs after the
+/// session already ended on a signal (the disk comparison) stops only on
+/// a signal that arrives after it started.
+static SIGNALS: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn on_signal(_: libc::c_int) {
-    // Async-signal-safe: a single lock-free atomic store, nothing else.
+    // Async-signal-safe: lock-free atomic operations, nothing else.
+    SIGNALS.fetch_add(1, Ordering::SeqCst);
     SIGNALLED.store(true, Ordering::SeqCst);
+}
+
+/// How many stop signals the runner has received so far.
+pub fn signal_count() -> u64 {
+    SIGNALS.load(Ordering::SeqCst)
 }
 
 /// Installs SIGINT/SIGTERM/SIGHUP handlers that only set a stop flag, and
@@ -901,7 +921,8 @@ fn boot_and_attach(
     let baseline = evidence.and_then(|_| {
         disk_step("Recording disk baseline", notes, |n| {
             // The helper removes its key file at start; not a deletion.
-            evidence::fsdiff::manifest(&rootfs_img, n).map(evidence::fsdiff::forget_helper_key)
+            evidence::fsdiff::manifest(&rootfs_img, n, evidence::fsdiff::Cancel::on_signal())
+                .map(evidence::fsdiff::forget_helper_key)
         })
     });
     let rootfs_path = rootfs_img.clone();
@@ -969,6 +990,14 @@ fn boot_and_attach(
                 + sess.snap_mib().unwrap_or(0)
                 + firecracker::VMM_OVERHEAD_MIB,
             opts.cpus.saturating_add(firecracker::PIDS_SLACK),
+        ),
+        // No file it writes can be larger than everything the session
+        // holds: the guest's RAM (a memory snapshot) plus both tmpfs.
+        // Raised to the disk images' sizes in `launch_jailed`.
+        fsize: Some(
+            (u64::from(opts.mem_mib) + sess.size_mib() + sess.snap_mib().unwrap_or(0))
+                * 1024
+                * 1024,
         ),
     };
     // The memory check needs an evidence folder for memory.json and its
@@ -1159,7 +1188,8 @@ fn boot_and_attach(
             None
         }
     });
-    let attached = match console {
+    // A firewall reload or flush mid-session ends it (`net::while_isolated`).
+    let (attached, isolation) = net::while_isolated(&netdev, stop, || match console {
         Console::Piped(hand) => {
             // No memory check here (skipped above): no bridge sees the
             // login line, so there would be no baseline after boot.
@@ -1194,7 +1224,19 @@ fn boot_and_attach(
                 .map(|t| t as &mut dyn console::ConsoleSink),
             hooks.as_mut().map(|h| h as &mut dyn console::ConsoleHooks),
         ),
-    };
+    });
+    if let Some(n) = isolation {
+        // Killed before anything else: the sync, the final memory check
+        // and a polite stop would let the unisolated guest run on for
+        // several seconds. The checkpoints already taken stand.
+        if let Err(e) = fc.kill() {
+            note(format!(
+                "could not kill the VM after isolation was lost: {e}"
+            ));
+        }
+        error_panel(&n, "Look for a firewall reload or flush on the host.");
+        notes.push(n);
+    }
     // When the console ended: how long the guest had been silent then.
     let detached_at = crate::clock::now_secs();
     let hooked = hooks
@@ -1808,11 +1850,13 @@ fn compare_disk(
     notes: &mut Vec<String>,
 ) -> io::Result<()> {
     use evidence::fsdiff;
-    fsdiff::repair(image)?;
-    let after = fsdiff::manifest(image, notes)?;
+    // A signal that ended the session does not count, only a later one.
+    let cancel = fsdiff::Cancel::on_signal();
+    fsdiff::repair(image, cancel)?;
+    let after = fsdiff::manifest(image, notes, cancel)?;
     let mut diff = fsdiff::diff(before, &after);
     let mut hashes = std::collections::BTreeMap::new();
-    fsdiff::hash_added(image, &mut diff, &mut hashes);
+    fsdiff::hash_added(image, &mut diff, &mut hashes, cancel);
     let body = fsdiff::render_json(&diff, &hashes, fsdiff::ACCURACY);
     let mut f = ev.create_file(fsdiff::FILE_NAME)?;
     io::Write::write_all(&mut f, body.as_bytes())
@@ -1873,6 +1917,56 @@ fn wait_for_exit(fc: &mut Firecracker, stop: &AtomicBool) -> ExitReason {
 mod tests {
     use super::*;
 
+    /// Set in the child test process that [`root_entries_pin_path`]
+    /// starts; names the entry point to call.
+    const PIN_CHILD_ENV: &str = "FUUIN_TEST_PIN_PATH_ENTRY";
+
+    /// Child half of [`root_entries_pin_path`]: does nothing in a normal
+    /// test run. In the child (one test, one thread) it calls the named
+    /// root entry point with arguments it refuses before doing any work,
+    /// then prints the PATH it was left with.
+    #[test]
+    fn pin_path_child() {
+        let Ok(entry) = std::env::var(PIN_CHILD_ENV) else {
+            return;
+        };
+        let code = match entry.as_str() {
+            "run-sandbox" => run_cli(&[]),
+            "kernel-symbols" => ksyms::run_cli(&[]),
+            other => panic!("unknown entry {other}"),
+        };
+        assert_eq!(code, ExitCode::from(2));
+        println!("PINNED-PATH={}", std::env::var("PATH").unwrap_or_default());
+    }
+
+    /// Both root entry points pin PATH to the system directories before
+    /// anything else, whatever PATH the caller passed in. Runs each entry
+    /// in a child test process so the environment of this one is not
+    /// changed under other tests.
+    #[test]
+    fn root_entries_pin_path() {
+        let exe = std::env::current_exe().unwrap();
+        for entry in ["run-sandbox", "kernel-symbols"] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "sandbox::runner::tests::pin_path_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(PIN_CHILD_ENV, entry)
+                .env("PATH", "/home/someone/.local/bin:/usr/bin:/bin")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{entry}: {stdout}");
+            assert!(
+                stdout.contains(&format!("PINNED-PATH={SYSTEM_PATH}\n")),
+                "{entry}: {stdout}"
+            );
+        }
+    }
+
     /// The refusals come before any chown, so this runs unprivileged; the
     /// chown to the jail uid on success needs root and is not tested here.
     #[test]
@@ -1893,6 +1987,7 @@ mod tests {
             jailer_bin: PathBuf::from("/nonexistent"),
             firecracker_bin: PathBuf::from("/nonexistent"),
             cgroup: Vec::new(),
+            fsize: None,
         };
         let root = jail.chroot_root();
         fs::create_dir_all(&root).unwrap();

@@ -55,7 +55,7 @@ jobs:
         run: cargo build --locked --release
 
       - name: Unit tests (the kernel map and its pin must agree)
-        run: cargo test
+        run: cargo test --locked
 
       - name: Install Firecracker, jailer and the runner's packages
         run: bash scripts/install-linux.sh --no-doctor
@@ -127,8 +127,8 @@ jobs:
             echo "::warning::guest/kernel-symbols-x86_64.txt in the tree is the placeholder; the map generated here (sha256 $sha, uploaded as the kernel-symbols-x86_64 artifact) is used for the tests below. Commit it and pin it as PIN_X86_64 in symbols.rs."
             python3 -I scripts/pin-x86-map.py "$sha" src/sandbox/runner/evidence/memory/symbols.rs
             cargo fmt --check
-            cargo test --lib symbols::
-            cargo build --release
+            cargo test --locked --lib symbols::
+            cargo build --locked --release
             /usr/local/bin/fuuin --doctor || true
             sudo install -m 0755 target/release/fuuin /usr/local/bin/fuuin
             target/release/fuuin --doctor

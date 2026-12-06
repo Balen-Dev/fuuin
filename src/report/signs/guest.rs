@@ -10,7 +10,7 @@ use super::{
     Attack, Distinct, ROOTKIT, SHUTDOWN, Sign, Status, is_local_destination, not_read, plural,
     some_of,
 };
-use crate::report::folder::{Completeness, Folder, HelperState, KallsymsCheck};
+use crate::report::folder::{Completeness, Folder, HelperState, KallsymsCheck, capped_dropped};
 use crate::sandbox::runner::evidence::guest::summary::KallsymsStatus;
 use crate::sandbox::runner::evidence::memory::symbols;
 use serde_json::Value;
@@ -891,10 +891,25 @@ fn trace_gaps(f: &Folder, _: &Facts) -> Sign {
     let mut flooded = false;
     for stream in g["capped"].as_array().into_iter().flatten() {
         let stream = stream.as_str().unwrap_or("?");
-        flooded |= EVENT_STREAMS.contains(&stream);
-        parts.push(match CAPS.iter().find(|(s, _)| *s == stream) {
-            Some((_, cap)) => format!("{stream} capped at {cap}"),
-            None => format!("{stream} capped"),
+        let cap = CAPS
+            .iter()
+            .find(|(s, _)| *s == stream)
+            .map_or(String::new(), |(_, cap)| format!(" at {cap}"));
+        if !EVENT_STREAMS.contains(&stream) {
+            parts.push(format!("{stream} capped{cap}"));
+            continue;
+        }
+        // A head that filled loses nothing while every later line fits
+        // in the tail. A folder without the count may have lost some.
+        let dropped = capped_dropped(g, stream);
+        flooded |= dropped != Some(0);
+        parts.push(match dropped {
+            Some(0) => format!("{stream} head full{cap}, the tail kept the rest"),
+            Some(d) => format!(
+                "{stream} capped{cap}, {} lost between head and tail",
+                n(d, "line")
+            ),
+            None => format!("{stream} capped{cap}"),
         });
     }
     let gaps = g["gaps"]
@@ -1066,7 +1081,8 @@ mod tests {
         assert_eq!(
             by_id(&s, "trace_gaps").detail,
             "312 syscall events lost in the guest, 2 proc lines dropped, \
-             proc capped at 50,000 lines or 160 MiB, 1 gap, 1 bad line; \
+             proc capped at 50,000 lines or 160 MiB, 12 lines lost between head and tail, \
+             1 gap, 1 bad line; \
              events between the first and last lines were dropped"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -1647,7 +1663,12 @@ mod tests {
         let t = sign_of(&dir, "trace_gaps");
         // A capped event stream can hide what came after a flood: fired.
         assert_eq!(t.status, Status::Fired);
-        assert!(t.detail.contains("proc capped at 50,000"), "{t:?}");
+        assert!(
+            t.detail.contains(
+                "proc capped at 50,000 lines or 160 MiB, 12 lines lost between head and tail"
+            ),
+            "{t:?}"
+        );
         assert!(t.detail.contains("1 bad line"), "{t:?}");
         assert_eq!(t.attack, vec![INDICATOR_BLOCKING]);
         // Only kallsyms capped: noted (its own sign judges the text).
@@ -1664,9 +1685,34 @@ mod tests {
             (Status::Noted, "ksym capped at 8 MiB")
         );
         for stream in ["file", "sys"] {
-            edit(&dir, "guest.json", |v| v["capped"] = json!([stream]));
+            edit(&dir, "guest.json", |v| {
+                v["capped"] = json!([stream]);
+                v["capped_dropped"][stream] = json!(1);
+            });
             assert_eq!(sign_of(&dir, "trace_gaps").status, Status::Fired);
+            // A head that filled while the tail kept every later line lost
+            // nothing: noted, with no claim of dropped events.
+            edit(&dir, "guest.json", |v| {
+                v["capped_dropped"][stream] = json!(0)
+            });
+            let t = sign_of(&dir, "trace_gaps");
+            assert_eq!(t.status, Status::Noted, "{t:?}");
+            assert!(t.attack.is_empty(), "{t:?}");
+            assert!(
+                t.detail.starts_with(&format!("{stream} head full at "))
+                    && t.detail.ends_with(", the tail kept the rest")
+                    && !t.detail.contains("dropped"),
+                "{t:?}"
+            );
         }
+        // A folder written before the count was kept may have lost some.
+        edit(&dir, "guest.json", |v| {
+            v["capped"] = json!(["sys"]);
+            v.as_object_mut().unwrap().remove("capped_dropped");
+        });
+        let t = sign_of(&dir, "trace_gaps");
+        assert_eq!(t.status, Status::Fired);
+        assert!(t.detail.contains("were dropped"), "{t:?}");
         let dir2 = fixture("guest-clean");
         let t = sign_of(&dir2, "trace_gaps");
         assert_eq!(

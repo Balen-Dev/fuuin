@@ -27,6 +27,12 @@
     "audit_lost": 0
   },
   "capped": [],
+  "capped_dropped": {
+    "proc": 0,
+    "file": 0,
+    "sys": 0,
+    "ksym": 0
+  },
   "bad_lines": 0,
   "gaps": [],
   "rejected": 0,
