@@ -848,10 +848,16 @@ mod tests {
         // Any user can run a process whose command line carries
         // `--id <id>`; it must not make a dead session look live.
         let id = "fedcba987654";
+        // `sleep` is not the last command, so the shell cannot exec it in
+        // place of itself (bash does, and so does the sh of newer Ubuntu
+        // releases), and the shell's argv stays readable.
         let mut decoy = Command::new("sh")
-            .args(["-c", "sleep 30", "sh", "--id", id])
+            .args(["-c", "sleep 30; exit 0", "sh", "--id", id])
             .spawn()
             .unwrap();
+        // Read once the shell has had time to start its command, so a
+        // shell that replaced itself would show here, not only on CI.
+        std::thread::sleep(std::time::Duration::from_millis(200));
         let cmdline = fs::read(format!("/proc/{}/cmdline", decoy.id()));
         if let Ok(c) = &cmdline {
             // Linux: the scan sees the argument, and still does not count it.
