@@ -325,10 +325,13 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         // the call.
         #[cfg(target_vendor = "apple")]
         let r = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
-        // SAFETY: as above; AT_FDCWD resolves both paths as given.
+        // SAFETY: as above; AT_FDCWD resolves both paths as given. Called
+        // through syscall(2): the musl the release binaries link against
+        // has no renameat2 wrapper.
         #[cfg(target_os = "linux")]
         let r = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 f.as_ptr(),
                 libc::AT_FDCWD,
