@@ -7,7 +7,10 @@
 //! native Linux there is no Lima layer: the same steps run locally (sample
 //! staged in `/dev/shm`, password in a 0600 `/dev/shm` file) and the front
 //! re-executes the installed runner under `sudo` on the same machine. The
-//! password never appears on any command line or in `sudo`'s environment.
+//! password never appears on the runner's command line or in `sudo`'s
+//! environment. Only the discouraged `--root-password` flag puts it on this
+//! front's own command line, for as long as the front runs; the prompt and
+//! `--root-password-file` keep it off every command line.
 
 use std::fs;
 use std::io::{self, IsTerminal};
@@ -351,25 +354,32 @@ fn choose_net(given: Option<NetChoice>) -> Result<NetChoice, ()> {
         .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --net or --no-net."))
 }
 
-/// `--root-password`, else a hidden prompt asked twice.
+/// The question for the guest root password, here and in guided mode. It
+/// warns that the sample can read the password, so a reused real one
+/// would leak.
+pub const ROOT_PASSWORD_PROMPT: &str = "Root password for the sandbox (used for su inside it, \
+     and readable by the sample, so never reuse a real one)";
+
+/// `--root-password` or `--root-password-file`, else a hidden prompt asked
+/// twice.
 fn choose_password(given: Option<&str>) -> Result<String, ()> {
     const RULE: &str = "Use a non-empty password on a single line.";
     if let Some(p) = given {
         if rootfs::valid_password(p) {
             return Ok(p.to_string());
         }
-        error_panel("--root-password is empty or spans lines", RULE);
+        error_panel("the given root password is empty or spans lines", RULE);
         return Err(());
     }
     if !io::stdin().is_terminal() {
         error_panel(
             "no root password and no terminal to ask on",
-            "Pass --root-password, or run from a terminal.",
+            "Pass --root-password-file, or run from a terminal.",
         );
         return Err(());
     }
     dialoguer::Password::new()
-        .with_prompt("Root password for the sandbox (used for su inside it)")
+        .with_prompt(ROOT_PASSWORD_PROMPT)
         .with_confirmation("Repeat the password", "The passwords did not match.")
         .validate_with(|p: &String| {
             if rootfs::valid_password(p) {
@@ -379,7 +389,7 @@ fn choose_password(given: Option<&str>) -> Result<String, ()> {
             }
         })
         .interact()
-        .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --root-password."))
+        .map_err(|e| error_panel(format!("prompt failed: {e}"), "Pass --root-password-file."))
 }
 
 /// Where the runner writes the session's evidence.
@@ -456,10 +466,10 @@ fn prepare_sessions_dir() -> Result<PathBuf, ()> {
     export::ensure_private_dir(&dir).map_err(|e| {
         error_panel(
             format!(
-                "could not create {}: {e}",
+                "could not use {}: {e}",
                 sanitize(&dir.display().to_string())
             ),
-            "Check the permissions of the folder, or set FUUIN_HOME.",
+            PRIVATE_DIR_HINT,
         )
     })?;
     Ok(dir)
@@ -482,17 +492,23 @@ fn prepare_cache_dir() -> Result<PathBuf, ()> {
         home.as_deref(),
         Some(&fuuin_home),
     );
-    fs::create_dir_all(&dir).map_err(|e| {
+    // Same owner and mode rules as the sessions folder: the root runner
+    // reads guest images from here.
+    export::ensure_private_dir(&dir).map_err(|e| {
         error_panel(
             format!(
-                "could not create {}: {e}",
+                "could not use {}: {e}",
                 sanitize(&dir.display().to_string())
             ),
-            "Check the permissions of the folder, or set FUUIN_HOME.",
+            PRIVATE_DIR_HINT,
         )
     })?;
     Ok(dir)
 }
+
+/// What to do when a Fuuin folder cannot be created or is not private.
+const PRIVATE_DIR_HINT: &str = "Use a folder you own that only you can write to (chmod go-w), \
+     or set FUUIN_HOME to one.";
 
 /// This session's folder name: from the sample's file name and the local
 /// time, with a `-N` suffix if a folder of that name already exists.
@@ -518,13 +534,34 @@ fn new_session_name(sample: &Path, sessions: &Path) -> Result<String, ()> {
     }
 }
 
+/// The note for a recovered session `name` saved at `dest`. When the name
+/// was already taken locally the existing folder was kept, and the note
+/// says so: the VM named a session this machine already has, which a
+/// normal run never does.
+fn recovered_text(name: &str, dest: &Path) -> String {
+    let saved = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if saved == name {
+        format!("Recovered 1 unsaved session: {}", sanitize(name))
+    } else {
+        format!(
+            "Recovered 1 unsaved session as {}: a local session named {} already exists and was \
+             left untouched. Compare the two before trusting the recovered copy.",
+            sanitize(&saved),
+            sanitize(name)
+        )
+    }
+}
+
 /// Exports every session folder left in the VM by an earlier run, with one
 /// note per folder.
 fn recover_with_notes() {
-    for (name, r) in export::recover_unsaved() {
-        let name = sanitize(&name);
+    for (raw, r) in export::recover_unsaved() {
+        let name = sanitize(&raw);
         match r {
-            Ok(_) => note(format!("Recovered 1 unsaved session: {name}")),
+            Ok(dest) => note(recovered_text(&raw, &dest)),
             Err(e) if export::is_busy(&e) => {
                 note(format!("Skipped {name}: another fuuin is saving it."))
             }
@@ -572,9 +609,26 @@ fn save_vm_evidence(name: &str) -> Option<PathBuf> {
     }
 }
 
-/// `sudo` flag that keeps the analyst's plain-output choice for the runner.
-const PRESERVE_ENV: &str =
-    "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME";
+/// `sudo` flag that keeps the analyst's plain-output choice, and the
+/// front's terminal encoding decision, for the runner.
+const PRESERVE_ENV: &str = "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME,FUUIN_TERM_UTF8";
+
+/// `FUUIN_TERM_UTF8=1` or `=0`: whether the analyst's terminal decodes
+/// UTF-8, from this unprivileged process's locale. The runner cannot tell
+/// on its own: `limactl shell` does not carry the Mac's locale, and `sudo`
+/// may drop `LANG` or have PAM set the system default instead.
+fn term_utf8_assignment(utf8: bool) -> String {
+    format!(
+        "{}={}",
+        crate::sandbox::runner::console::TERM_UTF8_ENV,
+        u8::from(utf8)
+    )
+}
+
+/// Whether this process's locale says the terminal decodes UTF-8.
+fn front_term_utf8() -> bool {
+    crate::sandbox::runner::console::locale_is_utf8(|k| std::env::var(k).ok())
+}
 
 /// Why a `FUUIN_ASSET_DIR` the front cannot pass into the VM is refused.
 const ASSET_DIR_ERROR: &str =
@@ -604,14 +658,16 @@ fn plain_asset_dir(dir: &str) -> bool {
 /// `FUUIN_ASSET_DIR` is passed on when it is a plain absolute path, before
 /// `sudo` keeps them, as is `FUUIN_DEV_ROOTFS_SHA256` when it is 64
 /// lowercase hex. Any other value of either is an error: the command line is
-/// interpreted by a remote shell.
+/// interpreted by a remote shell. The terminal encoding decision
+/// ([`term_utf8_assignment`]) is always passed.
 fn vm_runner_prefix(
+    term_utf8: bool,
     no_color: bool,
     plain: Option<&str>,
     asset_dir: Option<&str>,
     dev_rootfs_sha256: Option<&str>,
 ) -> Result<Vec<String>, &'static str> {
-    let mut env: Vec<String> = Vec::new();
+    let mut env: Vec<String> = vec![term_utf8_assignment(term_utf8)];
     if no_color {
         env.push("NO_COLOR=1".into());
     }
@@ -630,11 +686,8 @@ fn vm_runner_prefix(
         }
         env.push(format!("FUUIN_DEV_ROOTFS_SHA256={hash}"));
     }
-    let mut v: Vec<String> = Vec::new();
-    if !env.is_empty() {
-        v.push("env".into());
-        v.extend(env);
-    }
+    let mut v: Vec<String> = vec!["env".into()];
+    v.extend(env);
     v.extend(["sudo".to_string(), PRESERVE_ENV.to_string()]);
     Ok(v)
 }
@@ -694,11 +747,34 @@ fn phase<T>(label: &str, what_to_do: &str, f: impl FnOnce() -> io::Result<T>) ->
     }
 }
 
+/// `fuuin __harden-lima`: bring the Lima VM to the isolation settings of
+/// lima/fuuin.yaml, restarting it when a setting has to change.
+pub fn run_harden_lima() -> std::process::ExitCode {
+    match lima::harden(INSTANCE) {
+        Ok(before) if before.is_empty() => {
+            println!("Lima VM \"{INSTANCE}\": isolation settings already in place");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(before) => {
+            println!(
+                "Lima VM \"{INSTANCE}\": isolation settings updated (was: {})",
+                crate::ui::report::sanitize(&before.join(", "))
+            );
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {}", crate::ui::report::sanitize(&e.to_string()));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<SandboxOutcome, ()> {
     let asset_dir = std::env::var_os("FUUIN_ASSET_DIR").map(|d| d.to_string_lossy().into_owned());
     let dev_rootfs =
         std::env::var_os("FUUIN_DEV_ROOTFS_SHA256").map(|d| d.to_string_lossy().into_owned());
     let prefix = vm_runner_prefix(
+        front_term_utf8(),
         std::env::var_os("NO_COLOR").is_some(),
         std::env::var("FUUIN_PLAIN").ok().as_deref(),
         asset_dir.as_deref(),
@@ -739,6 +815,29 @@ fn run_macos(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
                 format!("the Lima VM \"fuuin\" is in state {s:?}"),
                 "Check `limactl list`; `limactl stop fuuin` and try again, \
                  or rerun scripts/install-macos.sh.",
+            );
+            return Err(());
+        }
+    }
+    // Lima merges global config into every instance, and VMs made from an
+    // older lima/fuuin.yaml lack the port forward rule, so the settings that
+    // keep the VM apart from the Mac are read back from Lima every time.
+    match lima::isolation_check(INSTANCE) {
+        Ok(p) if p.is_empty() => {}
+        Ok(p) => {
+            error_panel(
+                format!(
+                    "the Lima VM \"fuuin\" is open to the Mac: {}",
+                    crate::ui::report::sanitize(&p.join(", "))
+                ),
+                "Rerun scripts/install-macos.sh, which updates the VM's settings.",
+            );
+            return Err(());
+        }
+        Err(e) => {
+            error_panel(
+                format!("could not read the Lima VM's settings: {e}"),
+                "Check `limactl list --json`, or rerun scripts/install-macos.sh.",
             );
             return Err(());
         }
@@ -1037,11 +1136,15 @@ fn finish(
     }
 }
 
-/// Full argv (starting with `sudo`) that runs the installed runner on this
-/// host. The environment is inherited, so the plain-output variables only
-/// need `sudo` to keep them.
-fn native_runner_argv(args: &[String]) -> Vec<String> {
+/// Full argv (starting with `env`, then `sudo`) that runs the installed
+/// runner on this host. The environment is inherited, so the plain-output
+/// variables only need `sudo` to keep them; the terminal encoding decision
+/// ([`term_utf8_assignment`]) is set explicitly, so a stray value in the
+/// analyst's environment does not stand in for it.
+fn native_runner_argv(term_utf8: bool, args: &[String]) -> Vec<String> {
     let mut v = vec![
+        "env".to_string(),
+        term_utf8_assignment(term_utf8),
         "sudo".to_string(),
         PRESERVE_ENV.to_string(),
         NATIVE_RUNNER.to_string(),
@@ -1085,18 +1188,25 @@ fn stage_sample_in(base: &Path, sample: &Path, name: &str) -> io::Result<(PathBu
 /// re-exec the installed runner under `sudo` on this host.
 fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<SandboxOutcome, ()> {
     let sample = prepare_sample(req)?;
+    let open = crate::doctor::open_windows_drives();
+    if !open.is_empty() {
+        note(format!(
+            "WSL2: {} open to every Linux user, so code that escaped the sandbox could reach your Windows files; scripts/install-linux.sh closes them",
+            open.join(", ")
+        ));
+    }
     let sessions = prepare_sessions_dir()?;
     let cache = prepare_cache_dir()?;
     let (req, res) = settle(req, q)?;
     let req = &req;
     let net = q.net(req.net)?;
     if net == NetChoice::On {
+        // The runner inserts its own FORWARD rules above UFW's chains, so the
+        // session's traffic passes whatever UFW's forward policy is. Never
+        // ask for the global policy to be opened: that would outlive the
+        // session and route for every interface on the host.
         if crate::distro::ufw_state_on_host() == crate::distro::UfwState::Drop {
-            error_panel(
-                "UFW blocks forwarding, so the sandbox cannot reach the internet",
-                crate::doctor::UFW_HINT,
-            );
-            return Err(());
+            note(crate::doctor::UFW_DROP_NOTE);
         }
         let forwarding_off = fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
             .map(|v| v.trim() == "0")
@@ -1162,7 +1272,7 @@ fn run_linux(req: &SandboxRequest, q: &mut dyn SandboxQuestions) -> Result<Sandb
         },
         Some(cache),
     );
-    let argv = native_runner_argv(&args);
+    let argv = native_runner_argv(front_term_utf8(), &args);
     if req.verbose {
         detach_note();
     }
@@ -1206,38 +1316,92 @@ mod tests {
     #[test]
     fn vm_runner_prefix_forwards_plain_choice() {
         assert_eq!(
-            vm_runner_prefix(false, None, None, None).unwrap(),
-            ["sudo", PRESERVE_ENV]
+            vm_runner_prefix(true, false, None, None, None).unwrap(),
+            ["env", "FUUIN_TERM_UTF8=1", "sudo", PRESERVE_ENV]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("1"), None, None).unwrap(),
-            ["env", "NO_COLOR=1", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
+            vm_runner_prefix(true, true, Some("1"), None, None).unwrap(),
+            [
+                "env",
+                "FUUIN_TERM_UTF8=1",
+                "NO_COLOR=1",
+                "FUUIN_PLAIN=1",
+                "sudo",
+                PRESERVE_ENV
+            ]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("$(evil)"), None, None).unwrap(),
-            ["env", "NO_COLOR=1", "sudo", PRESERVE_ENV]
+            vm_runner_prefix(true, true, Some("$(evil)"), None, None).unwrap(),
+            [
+                "env",
+                "FUUIN_TERM_UTF8=1",
+                "NO_COLOR=1",
+                "sudo",
+                PRESERVE_ENV
+            ]
         );
         assert_eq!(
-            vm_runner_prefix(false, Some("1"), None, None).unwrap(),
-            ["env", "FUUIN_PLAIN=1", "sudo", PRESERVE_ENV]
+            vm_runner_prefix(true, false, Some("1"), None, None).unwrap(),
+            [
+                "env",
+                "FUUIN_TERM_UTF8=1",
+                "FUUIN_PLAIN=1",
+                "sudo",
+                PRESERVE_ENV
+            ]
         );
+    }
+
+    #[test]
+    fn runner_gets_the_front_terminal_encoding() {
+        // The VM's or root's own locale (C.UTF-8 from pam_env, or none)
+        // never decides it: the front passes its own and sudo keeps it.
+        assert_eq!(
+            vm_runner_prefix(false, false, None, None, None).unwrap(),
+            ["env", "FUUIN_TERM_UTF8=0", "sudo", PRESERVE_ENV]
+        );
+        assert_eq!(
+            native_runner_argv(false, &[])[..3],
+            ["env", "FUUIN_TERM_UTF8=0", "sudo"]
+        );
+        assert!(PRESERVE_ENV.ends_with(",FUUIN_TERM_UTF8"));
+        assert_eq!(
+            crate::sandbox::runner::console::TERM_UTF8_ENV,
+            "FUUIN_TERM_UTF8"
+        );
+        // What the runner then decides, whatever its own locale says.
+        let lima = |k: &str| match k {
+            "FUUIN_TERM_UTF8" => Some("0".to_string()),
+            "LANG" => Some("C.UTF-8".to_string()),
+            _ => None,
+        };
+        assert!(!crate::sandbox::runner::console::terminal_is_utf8(lima));
     }
 
     #[test]
     fn vm_runner_prefix_forwards_a_plain_asset_dir() {
         assert_eq!(
-            vm_runner_prefix(false, None, Some("/home/u.guest/guest-assets_1"), None).unwrap(),
+            vm_runner_prefix(
+                true,
+                false,
+                None,
+                Some("/home/u.guest/guest-assets_1"),
+                None
+            )
+            .unwrap(),
             [
                 "env",
+                "FUUIN_TERM_UTF8=1",
                 "FUUIN_ASSET_DIR=/home/u.guest/guest-assets_1",
                 "sudo",
                 PRESERVE_ENV
             ]
         );
         assert_eq!(
-            vm_runner_prefix(true, Some("1"), Some("/a"), None).unwrap(),
+            vm_runner_prefix(true, true, Some("1"), Some("/a"), None).unwrap(),
             [
                 "env",
+                "FUUIN_TERM_UTF8=1",
                 "NO_COLOR=1",
                 "FUUIN_PLAIN=1",
                 "FUUIN_ASSET_DIR=/a",
@@ -1260,7 +1424,7 @@ mod tests {
             "/tmp/'a'",
             "/tmp/a\nb",
         ] {
-            let e = vm_runner_prefix(false, None, Some(bad), None).unwrap_err();
+            let e = vm_runner_prefix(true, false, None, Some(bad), None).unwrap_err();
             assert_eq!(e, ASSET_DIR_ERROR, "{bad:?}");
         }
     }
@@ -1269,9 +1433,10 @@ mod tests {
     fn dev_rootfs_sha256_is_passed_through() {
         let h = "0123456789abcdef".repeat(4);
         assert_eq!(
-            vm_runner_prefix(false, None, Some("/a"), Some(&h)).unwrap(),
+            vm_runner_prefix(true, false, None, Some("/a"), Some(&h)).unwrap(),
             [
                 "env",
+                "FUUIN_TERM_UTF8=1",
                 "FUUIN_ASSET_DIR=/a",
                 &format!("FUUIN_DEV_ROOTFS_SHA256={h}"),
                 "sudo",
@@ -1293,7 +1458,7 @@ mod tests {
             upper.as_str(),
             "a b",
         ] {
-            let e = vm_runner_prefix(false, None, Some("/a"), Some(bad)).unwrap_err();
+            let e = vm_runner_prefix(true, false, None, Some("/a"), Some(bad)).unwrap_err();
             assert_eq!(e, DEV_ROOTFS_ERROR, "{bad:?}");
         }
     }
@@ -1413,10 +1578,15 @@ mod tests {
 
     #[test]
     fn native_argv_runs_installed_runner_under_sudo() {
-        let a = native_runner_argv(&["--sample".into(), "/dev/shm/fuuin-stage-x/s".into()]);
+        let a = native_runner_argv(
+            true,
+            &["--sample".into(), "/dev/shm/fuuin-stage-x/s".into()],
+        );
         assert_eq!(
             a,
             [
+                "env",
+                "FUUIN_TERM_UTF8=1",
                 "sudo",
                 PRESERVE_ENV,
                 "/usr/local/bin/fuuin",
@@ -1427,7 +1597,7 @@ mod tests {
         );
         assert_eq!(
             PRESERVE_ENV,
-            "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME"
+            "--preserve-env=FUUIN_PLAIN,NO_COLOR,FUUIN_ASSET_DIR,FUUIN_DEV_ROOTFS_SHA256,XDG_CACHE_HOME,FUUIN_TERM_UTF8"
         );
     }
 
@@ -1667,6 +1837,19 @@ mod tests {
         // Other failures keep the old ending.
         let e = ended_of(&Ok(ExitStatus::from_raw(1 << 8)), None, None);
         assert!(matches!(e, Ended::Failed { .. }));
+    }
+
+    #[test]
+    fn recovered_note_says_when_the_local_folder_was_kept() {
+        let name = "fuuin_x_2026-11-21_10-00-00";
+        let same = recovered_text(name, &Path::new("/s").join(name));
+        assert_eq!(same, format!("Recovered 1 unsaved session: {name}"));
+        let beside = recovered_text(name, &Path::new("/s").join(format!("{name}-2")));
+        assert!(beside.contains(&format!("as {name}-2")), "{beside}");
+        assert!(
+            beside.contains("already exists and was left untouched"),
+            "{beside}"
+        );
     }
 
     #[test]

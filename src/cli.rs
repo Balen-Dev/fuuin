@@ -97,6 +97,9 @@ pub enum Mode {
     /// `__kernel-symbols <out>`: produce the kernel map artifact.
     KernelSymbols(Vec<String>),
     Version,
+    /// `__harden-lima`: bring the macOS Lima VM to the isolation settings
+    /// of `lima/fuuin.yaml` (run by scripts/install-macos.sh).
+    HardenLima,
 }
 
 #[derive(Parser, Debug)]
@@ -134,9 +137,15 @@ struct Cli {
     #[arg(long)]
     session_dir: bool,
 
-    /// VirusTotal API key (with --check)
+    /// VirusTotal API key (with --check). Discouraged: visible to other
+    /// users in `ps` and kept in shell history. Prefer FUUIN_VT_API_KEY,
+    /// the hidden prompt, or --vt-key-file
     #[arg(long, value_name = "KEY", conflicts_with_all = ["sandbox", "report", "doctor", "sessions", "session_dir"])]
     vt_key: Option<String>,
+    /// Read the VirusTotal API key from FILE, or from stdin when FILE is -
+    /// (with --check)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["sandbox", "report", "doctor", "sessions", "session_dir", "vt_key"])]
+    vt_key_file: Option<PathBuf>,
     /// Emit JSON output (with --check)
     #[arg(long, conflicts_with_all = ["sandbox", "report", "doctor", "sessions", "session_dir"])]
     json: bool,
@@ -147,10 +156,15 @@ struct Cli {
     /// Deny guest network access (with --sandbox; asked if neither is given)
     #[arg(long, conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     no_net: bool,
-    /// Guest root password (with --sandbox). Visible to other users in `ps`
-    /// and kept in shell history; leave it out to be prompted, which is safer
+    /// Guest root password (with --sandbox). Discouraged: visible to other
+    /// users in `ps` and kept in shell history. Leave it out to be prompted,
+    /// or use --root-password-file
     #[arg(long, value_name = "PW", conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     root_password: Option<String>,
+    /// Read the guest root password from FILE, or from stdin when FILE is -
+    /// (with --sandbox)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir", "root_password"])]
+    root_password_file: Option<PathBuf>,
     /// Guest user name (with --sandbox)
     #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "report", "doctor", "sessions", "session_dir"])]
     user: Option<String>,
@@ -195,6 +209,9 @@ enum Hidden {
     /// Internal: print the bare version
     #[command(name = "__version", hide = true)]
     Version,
+    /// Internal: apply the Lima VM isolation settings (macOS installer)
+    #[command(name = "__harden-lima", hide = true)]
+    HardenLima,
 }
 
 impl From<Cli> for Mode {
@@ -203,6 +220,7 @@ impl From<Cli> for Mode {
             Some(Hidden::RunSandbox { args }) => return Mode::RunSandbox(args),
             Some(Hidden::KernelSymbols { args }) => return Mode::KernelSymbols(args),
             Some(Hidden::Version) => return Mode::Version,
+            Some(Hidden::HardenLima) => return Mode::HardenLima,
             None => {}
         }
         if let Some(file) = c.check {
@@ -241,6 +259,98 @@ impl From<Cli> for Mode {
             Mode::Menu
         }
     }
+}
+
+/// Most bytes read from a `--vt-key-file` or `--root-password-file`. A key
+/// or password is a short line; anything larger is the wrong file.
+const MAX_SECRET_BYTES: u64 = 4096;
+
+/// The secret in `r`: at most [`MAX_SECRET_BYTES`], valid UTF-8, with one
+/// trailing line ending removed (`echo pw > file` and a line typed on
+/// stdin both end in one). Everything else is kept as it is, so the
+/// existing rules (a single non-empty line for the root password, trimmed
+/// for the VirusTotal key) still decide what is valid.
+fn read_secret_from(r: impl std::io::Read) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    r.take(MAX_SECRET_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_SECRET_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("longer than {MAX_SECRET_BYTES} bytes"),
+        ));
+    }
+    let mut s = String::from_utf8(buf)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8 text"))?;
+    if s.ends_with('\n') {
+        s.pop();
+        if s.ends_with('\r') {
+            s.pop();
+        }
+    }
+    Ok(s)
+}
+
+/// Reads a secret from `path`, or from stdin when `path` is `-`. A secret
+/// read this way stays off this process's command line, where other local
+/// users can read it with `ps`, and out of shell history.
+fn read_secret(path: &std::path::Path, flag: &str) -> Result<String, clap::Error> {
+    use std::io::IsTerminal;
+    let stdin_tty = path.as_os_str() == "-" && std::io::stdin().is_terminal();
+    match read_secret_at(path, stdin_tty) {
+        Ok((secret, None)) => Ok(secret),
+        Ok((secret, Some(mode))) => {
+            eprintln!(
+                "warning: {flag} {}: other users can read this file (mode {mode:o}); \
+                 make it private with chmod 600",
+                crate::ui::report::sanitize(&path.display().to_string())
+            );
+            Ok(secret)
+        }
+        Err(e) => Err(Cli::command().error(
+            clap::error::ErrorKind::Io,
+            format!("{flag} {}: {e}", path.display()),
+        )),
+    }
+}
+
+/// The secret at `path` (`-` is stdin), and the file's mode when it is a
+/// regular file that its group or others can read. Stdin that is a
+/// terminal (`stdin_tty`) is refused: what is typed there is shown on the
+/// screen and kept in the scrollback.
+fn read_secret_at(
+    path: &std::path::Path,
+    stdin_tty: bool,
+) -> std::io::Result<(String, Option<u32>)> {
+    use std::os::unix::fs::PermissionsExt;
+    if path.as_os_str() == "-" {
+        if stdin_tty {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stdin is a terminal, which would show the secret as it is typed; \
+                 pipe it in, or name a private file instead of -",
+            ));
+        }
+        return Ok((read_secret_from(std::io::stdin().lock())?, None));
+    }
+    let f = std::fs::File::open(path)?;
+    let md = f.metadata()?;
+    let mode = md.permissions().mode() & 0o7777;
+    let shared = (md.is_file() && mode & 0o077 != 0).then_some(mode);
+    Ok((read_secret_from(f)?, shared))
+}
+
+/// Moves the secrets named by `--vt-key-file` and `--root-password-file`
+/// into the fields the plain flags fill. Clap has already refused giving
+/// both forms of one secret.
+fn resolve_secret_files(c: &mut Cli) -> Result<(), clap::Error> {
+    if let Some(p) = c.vt_key_file.take() {
+        c.vt_key = Some(read_secret(&p, "--vt-key-file")?);
+    }
+    if let Some(p) = c.root_password_file.take() {
+        c.root_password = Some(read_secret(&p, "--root-password-file")?);
+    }
+    Ok(())
 }
 
 /// Clap's "required arguments were not provided" error for the
@@ -286,7 +396,13 @@ where
     T: Into<OsString> + Clone,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    match Cli::try_parse_from(&args).map(Mode::from)? {
+    let mut cli = Cli::try_parse_from(&args)?;
+    // Only a mode that uses the secret reads it: `--vt-key-file -` with no
+    // mode is the required-arguments error below, not a read of stdin.
+    if cli.check.is_some() || cli.sandbox.is_some() {
+        resolve_secret_files(&mut cli)?;
+    }
+    match Mode::from(cli) {
         Mode::Menu if args.len() > 1 => Err(required_mode_error(&args)),
         m => Ok(m),
     }
@@ -311,6 +427,116 @@ mod tests {
                 json: false
             }
         );
+    }
+
+    fn secret_file(tag: &str, body: &[u8]) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("fuuin-cli-{tag}-{}", std::process::id()));
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn secret_reader_strips_one_line_ending_and_caps_size() {
+        let r = |b: &[u8]| read_secret_from(b);
+        assert_eq!(r(b"key\n").unwrap(), "key");
+        assert_eq!(r(b"key\r\n").unwrap(), "key");
+        assert_eq!(r(b"key").unwrap(), "key");
+        // Only one line ending goes; a second line stays for the caller
+        // to refuse.
+        assert_eq!(r(b"a\nb\n").unwrap(), "a\nb");
+        assert_eq!(r(b"pw \n\n").unwrap(), "pw \n");
+        assert!(r(&[0xff, 0xfe]).is_err());
+        assert!(r(&vec![b'a'; MAX_SECRET_BYTES as usize]).is_ok());
+        assert!(r(&vec![b'a'; MAX_SECRET_BYTES as usize + 1]).is_err());
+    }
+
+    #[test]
+    fn secret_from_terminal_stdin_is_refused() {
+        let e = read_secret_at(std::path::Path::new("-"), true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("stdin is a terminal"), "{e}");
+    }
+
+    #[test]
+    fn secret_file_readable_by_others_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = secret_file("mode", b"pw\n");
+        for (mode, shared) in [
+            (0o600, None),
+            (0o400, None),
+            (0o644, Some(0o644)),
+            (0o640, Some(0o640)),
+            (0o604, Some(0o604)),
+        ] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            // A terminal on stdin does not matter for a named file.
+            let (s, got) = read_secret_at(&f, true).unwrap();
+            assert_eq!(s, "pw");
+            assert_eq!(got, shared, "{mode:o}");
+        }
+        std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn vt_key_file_fills_the_key() {
+        let f = secret_file("vt", b"file-key\n");
+        let fs = f.to_str().unwrap();
+        assert_eq!(
+            p(&["--check", "x", "--vt-key-file", fs]).unwrap(),
+            Mode::Check {
+                file: PathBuf::from("x"),
+                vt_key: Some("file-key".into()),
+                json: false
+            }
+        );
+        assert!(p(&["--check", "x", "--vt-key-file", fs, "--vt-key", "k"]).is_err());
+        assert!(p(&["--sandbox", "x", "--vt-key-file", fs]).is_err());
+        let missing = f.with_extension("missing");
+        let e = p(&["--check", "x", "--vt-key-file", missing.to_str().unwrap()]).unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::Io);
+        std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn root_password_file_fills_the_password() {
+        let f = secret_file("pw", b"s3cret pw\n");
+        let fs = f.to_str().unwrap();
+        match p(&["--sandbox", "x", "--root-password-file", fs]).unwrap() {
+            Mode::Sandbox { root_password, .. } => {
+                assert_eq!(root_password.as_deref(), Some("s3cret pw"))
+            }
+            m => panic!("{m:?}"),
+        }
+        assert!(
+            p(&[
+                "--sandbox",
+                "x",
+                "--root-password-file",
+                fs,
+                "--root-password",
+                "y"
+            ])
+            .is_err()
+        );
+        assert!(p(&["--check", "x", "--root-password-file", fs]).is_err());
+        std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn secret_file_flags_without_a_mode_read_nothing() {
+        // No mode: the required-arguments error, and stdin is never read.
+        for args in [&["--vt-key-file", "-"][..], &["--root-password-file", "-"]] {
+            let e = p(args).unwrap_err();
+            assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        }
+    }
+
+    #[test]
+    fn secret_flags_warn_in_help() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--vt-key-file"), "{help}");
+        assert!(help.contains("--root-password-file"), "{help}");
+        assert_eq!(help.matches("Discouraged: visible to other").count(), 2);
     }
 
     #[test]
@@ -404,6 +630,7 @@ mod tests {
     fn doctor_and_hidden() {
         assert_eq!(p(&["--doctor"]).unwrap(), Mode::Doctor);
         assert_eq!(p(&["__version"]).unwrap(), Mode::Version);
+        assert_eq!(p(&["__harden-lima"]).unwrap(), Mode::HardenLima);
         assert_eq!(
             p(&["__run-sandbox", "a", "--b"]).unwrap(),
             Mode::RunSandbox(vec!["a".into(), "--b".into()])

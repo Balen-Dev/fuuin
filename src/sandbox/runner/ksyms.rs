@@ -359,6 +359,10 @@ fn fail(msg: impl AsRef<str>, what_to_do: &str) -> ExitCode {
 
 /// Entry point of `fuuin __kernel-symbols <out>`.
 pub fn run_cli(args: &[String]) -> ExitCode {
+    // SAFETY: this is the first thing the `__kernel-symbols` entry does,
+    // before any thread is started (main has only parsed arguments), so no
+    // other thread can be reading the environment.
+    unsafe { super::pin_system_path() };
     let [out] = args else {
         eprintln!("usage: fuuin __kernel-symbols <out-path>");
         return ExitCode::from(2);

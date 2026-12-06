@@ -10,7 +10,11 @@
 //! helper resends only what is missing. Anything else is closed, counted in
 //! `rejected` and recorded as tamper, and the current connection never
 //! notices. Candidates are read without blocking, beside the current
-//! connection, so a stalled one delays nothing. Stream lines go to the
+//! connection, so a stalled one delays nothing. A full candidate table
+//! gives way to a newcomer by evicting its oldest candidate that is not a
+//! hello just begun, so a guest process holding idle or half written
+//! connections open cannot keep the helper from coming back after a
+//! snapshot (see [`admit`]). Stream lines go to the
 //! [`Writer`]; acks go back every [`ACK_EVERY_LINES`] lines or
 //! [`ACK_EVERY`], whichever comes first. Nothing the guest sends can make
 //! the thread panic or grow without bound.
@@ -52,12 +56,19 @@ pub const MAX_BAD_LINES: u64 = 10_000;
 pub const PROTOCOL_VERSION: u32 = 1;
 /// How long a new connection has to send its keyed hello.
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(1);
-/// Most connections awaiting their hello at once. Past this the oldest is
-/// rejected, unless it is younger than [`MIN_CANDIDATE_AGE`]: then the
-/// newcomer is, so a flood cannot evict a helper mid-hello.
-const MAX_CANDIDATES: usize = 8;
-/// A candidate this young is never evicted for a newcomer (see [`admit`]).
-const MIN_CANDIDATE_AGE: Duration = Duration::from_millis(200);
+/// Most connections awaiting their hello at once. Past this one is evicted
+/// for a newcomer by the rule in [`admit`], or the newcomer is turned away.
+/// Each costs only a poll entry, and the more there are, the more newer
+/// arrivals a helper accepted before its hello came can outlast.
+const MAX_CANDIDATES: usize = 64;
+/// A candidate that has started a hello and is this young is never evicted
+/// for a newcomer (see [`admit`]). The helper writes its whole hello at
+/// once, so one still unfinished after this is not the helper: the public
+/// start of a hello buys nothing more.
+const HELLO_GRACE: Duration = Duration::from_millis(20);
+/// How every hello the helper sends starts (serde writes the `s` tag
+/// first, with no spaces).
+const HELLO_PREFIX: &[u8] = br#"{"s":"hello""#;
 /// How long a write to the guest may stall.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Poll timeout: bounds how late a stop, an ack or a candidate's deadline is.
@@ -73,21 +84,46 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// How long candidates get: [`AUTH_TIMEOUT`] and [`MIN_CANDIDATE_AGE`]
-/// unless a test says otherwise.
+/// How long candidates get: [`AUTH_TIMEOUT`] and [`HELLO_GRACE`] unless a
+/// test says otherwise.
 #[derive(Clone, Copy, Debug)]
 struct Timing {
     /// A candidate's time to send its keyed hello.
     auth_timeout: Duration,
-    /// A candidate this young is never evicted for a newcomer.
-    min_age: Duration,
+    /// A candidate this young that has started a hello is never evicted
+    /// for a newcomer.
+    hello_grace: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
         Timing {
             auth_timeout: AUTH_TIMEOUT,
-            min_age: MIN_CANDIDATE_AGE,
+            hello_grace: HELLO_GRACE,
+        }
+    }
+}
+
+/// What a connection awaiting its hello has sent so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Said {
+    /// Nothing yet: what a flood of idle sockets looks like.
+    Nothing,
+    /// The start of a hello, as the helper writes it.
+    HelloPrefix,
+    /// Bytes that cannot be the helper's hello.
+    Other,
+}
+
+impl Said {
+    fn of(buf: &[u8]) -> Said {
+        let n = buf.len().min(HELLO_PREFIX.len());
+        if buf.is_empty() {
+            Said::Nothing
+        } else if buf[..n] == HELLO_PREFIX[..n] {
+            Said::HelloPrefix
+        } else {
+            Said::Other
         }
     }
 }
@@ -97,22 +133,30 @@ impl Default for Timing {
 enum Admit {
     /// There is room: add it.
     Add,
-    /// Full, and the oldest has had at least `min_age`: reject the oldest,
-    /// then add it.
-    EvictOldest,
-    /// Full of candidates younger than `min_age`: reject it.
+    /// Full: reject the candidate at this index, then add it.
+    Evict(usize),
+    /// Reject it.
     RejectNew,
 }
 
-/// The admission rule for a newcomer, given `len` candidates of at most
-/// `cap` and the oldest one's age.
-fn admit(len: usize, cap: usize, oldest_age: Option<Duration>, min_age: Duration) -> Admit {
-    if len < cap {
+/// The admission rule for a newcomer, given the candidates' ages and what
+/// each has said (oldest first), at most `cap` of them.
+///
+/// When full, the oldest candidate goes that is not a hello begun less
+/// than `grace` ago, whatever it said: idle sockets cost a flooder
+/// nothing, bytes that are not a hello are not the helper, and the start
+/// of a hello is public, so none of them may hold a slot against a helper
+/// that is still to speak. Only when every candidate is a young hello
+/// start is the newcomer turned away. What the newcomer said does not
+/// matter: the helper is usually still silent when accepted.
+fn admit(table: &[(Duration, Said)], cap: usize, grace: Duration) -> Admit {
+    if table.len() < cap {
         return Admit::Add;
     }
-    match oldest_age {
-        Some(age) if age >= min_age => Admit::EvictOldest,
-        _ => Admit::RejectNew,
+    let protected = |(age, said): &(Duration, Said)| *said == Said::HelloPrefix && *age < grace;
+    match table.iter().position(|c| !protected(c)) {
+        Some(i) => Admit::Evict(i),
+        None => Admit::RejectNew,
     }
 }
 
@@ -312,7 +356,7 @@ impl Reader {
             let cand_ready: Vec<bool> = pfds[2..].iter().map(ready).collect();
             self.check_candidates(&cand_ready, &mut chunk);
             if ready(&pfds[0]) {
-                self.accept_some(&listener);
+                self.accept_some(&listener, &mut chunk);
             }
             self.maybe_ack(false);
         }
@@ -326,8 +370,10 @@ impl Reader {
     }
 
     /// Accepts up to [`MAX_CANDIDATES`] connections this round (so a flood
-    /// cannot starve the current connection) as candidates.
-    fn accept_some(&mut self, listener: &UnixListener) {
+    /// cannot starve the current connection). Each is read at once: one
+    /// whose keyed hello is already there is adopted without needing a
+    /// slot, the rest become candidates by the rule in [`admit`].
+    fn accept_some(&mut self, listener: &UnixListener, chunk: &mut [u8]) {
         let mut taken = 0;
         while taken < MAX_CANDIDATES {
             match listener.accept() {
@@ -337,31 +383,42 @@ impl Reader {
                         self.reject(s);
                         continue;
                     }
-                    let oldest_age = self.candidates.first().map(|c| c.accepted.elapsed());
-                    match admit(
-                        self.candidates.len(),
-                        MAX_CANDIDATES,
-                        oldest_age,
-                        self.timing.min_age,
-                    ) {
-                        Admit::Add => {}
-                        Admit::EvictOldest => {
-                            let oldest = self.candidates.remove(0);
-                            self.reject(oldest.stream);
-                        }
-                        Admit::RejectNew => {
-                            self.reject(s);
-                            continue;
-                        }
-                    }
                     let now = Instant::now();
-                    self.candidates.push(Candidate {
+                    let mut c = Candidate {
                         stream: s,
                         buf: Vec::new(),
                         accepted: now,
                         // Past what `Instant` can hold: no deadline.
                         deadline: now.checked_add(self.timing.auth_timeout),
-                    });
+                    };
+                    match self.authenticate(&mut c, chunk) {
+                        Auth::Accepted(h, rest) => {
+                            self.adopt(c.stream, h, &rest);
+                            continue;
+                        }
+                        Auth::Rejected => {
+                            self.reject(c.stream);
+                            continue;
+                        }
+                        Auth::Pending => {}
+                    }
+                    let table: Vec<(Duration, Said)> = self
+                        .candidates
+                        .iter()
+                        .map(|k| (now.saturating_duration_since(k.accepted), Said::of(&k.buf)))
+                        .collect();
+                    match admit(&table, MAX_CANDIDATES, self.timing.hello_grace) {
+                        Admit::Add => {}
+                        Admit::Evict(i) => {
+                            let old = self.candidates.remove(i);
+                            self.reject(old.stream);
+                        }
+                        Admit::RejectNew => {
+                            self.reject(c.stream);
+                            continue;
+                        }
+                    }
+                    self.candidates.push(c);
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 // WouldBlock, or an error on one connection attempt.
@@ -755,7 +812,10 @@ impl Reader {
         }
     }
 
-    fn into_summary(self) -> GuestSummary {
+    fn into_summary(mut self) -> GuestSummary {
+        // The newest lines past a full head go in after it now, so the
+        // counts below include them.
+        self.writer.flush_tails();
         let w = &self.writer;
         let mut s = self.sum;
         s.counts = w.counts();
@@ -765,6 +825,7 @@ impl Reader {
         s.gaps_dropped = w.gaps_dropped();
         s.capped = w.capped().to_vec();
         s.capped_lines = w.capped_lines();
+        s.capped_dropped = w.capped_dropped();
         s.bad_lines = w.bad_lines();
         s.failed_lines = w.failed_lines();
         s.write_error = w.error().map(String::from);
@@ -1325,42 +1386,90 @@ mod tests {
 
     #[test]
     fn admit_rule() {
-        let min = MIN_CANDIDATE_AGE;
+        use Said::{HelloPrefix as P, Nothing as N, Other as O};
+        let grace = HELLO_GRACE;
         let tick = Duration::from_nanos(1);
-        assert_eq!(admit(0, 8, None, min), Admit::Add);
-        assert_eq!(admit(7, 8, Some(Duration::ZERO), min), Admit::Add);
-        assert_eq!(admit(8, 8, Some(min - tick), min), Admit::RejectNew);
-        assert_eq!(admit(8, 8, Some(min), min), Admit::EvictOldest);
-        assert_eq!(admit(8, 8, Some(min * 10), min), Admit::EvictOldest);
-        assert_eq!(admit(9, 8, Some(min * 10), min), Admit::EvictOldest);
-        assert_eq!(admit(0, 0, None, min), Admit::RejectNew);
+        let young = grace - tick;
+        let full = |s: Said, age: Duration| vec![(age, s); 8];
+        // Room: anyone gets in.
+        assert_eq!(admit(&[], 8, grace), Admit::Add);
+        assert_eq!(admit(&[(Duration::ZERO, P); 7], 8, grace), Admit::Add);
+        assert_eq!(admit(&[(Duration::ZERO, N); 7], 8, grace), Admit::Add);
+        // Full of hello starts younger than the grace: they are protected.
+        assert_eq!(admit(&full(P, young), 8, grace), Admit::RejectNew);
+        // Past the grace the public prefix buys nothing: the oldest goes.
+        assert_eq!(admit(&full(P, grace), 8, grace), Admit::Evict(0));
+        assert_eq!(admit(&full(P, grace * 10), 8, grace), Admit::Evict(0));
+        let mut t = full(P, young);
+        t[4] = (grace, P);
+        assert_eq!(admit(&t, 8, grace), Admit::Evict(4));
+        // Silent candidates go, however young, the oldest of them first.
+        let mut t = full(P, young);
+        t[3] = (Duration::ZERO, N);
+        t[5] = (Duration::ZERO, N);
+        assert_eq!(admit(&t, 8, grace), Admit::Evict(3));
+        assert_eq!(admit(&full(N, Duration::ZERO), 8, grace), Admit::Evict(0));
+        // So do those that said something that is not a hello.
+        let mut t = full(P, young);
+        t[6] = (Duration::ZERO, O);
+        assert_eq!(admit(&t, 8, grace), Admit::Evict(6));
+        // Whatever each said, the oldest unprotected one goes first.
+        t[2] = (Duration::ZERO, N);
+        assert_eq!(admit(&t, 8, grace), Admit::Evict(2));
+        assert_eq!(admit(&[], 0, grace), Admit::RejectNew);
     }
 
-    /// Candidates that never time out, with the given minimum age.
-    fn flood_channel(t: &Tmp, min_age: Duration) -> GuestChannel {
+    #[test]
+    fn hello_prefix_is_recognised() {
+        assert_eq!(Said::of(b""), Said::Nothing);
+        assert_eq!(Said::of(b"{"), Said::HelloPrefix);
+        assert_eq!(Said::of(br#"{"s":"hel"#), Said::HelloPrefix);
+        // As the helper serializes it (the tag first; `hello_line` here
+        // sorts keys, so it is not used).
+        assert_eq!(
+            Said::of(br#"{"s":"hello","v":1,"helper":"0.1.0","boot":"B","key":"k"}"#),
+            Said::HelloPrefix
+        );
+        assert_eq!(Said::of(b"GET / HTTP/1.1"), Said::Other);
+        assert_eq!(Said::of(br#"{"s":"proc""#), Said::Other);
+    }
+
+    /// Candidates that never time out, with the given hello grace.
+    fn flood_channel(t: &Tmp, hello_grace: Duration) -> GuestChannel {
         let timing = Timing {
             auth_timeout: Duration::MAX,
-            min_age,
+            hello_grace,
         };
         GuestChannel::start_with(t.ev.as_ref().unwrap(), &sock(t), None, Some(KEY), timing).unwrap()
     }
 
+    /// Lets the host accept and read what was sent so far.
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    /// Opens `n` candidates that each start a hello and never finish it.
+    fn hello_starts(t: &Tmp, n: usize) -> Vec<Guest> {
+        (0..n)
+            .map(|_| {
+                let mut g = Guest::connect(&sock(t));
+                g.w.write_all(br#"{"s":"hello","v":1"#).unwrap();
+                g
+            })
+            .collect()
+    }
+
     #[test]
-    fn candidate_flood_turns_newcomers_away_while_candidates_are_young() {
+    fn candidate_flood_turns_newcomers_away_while_hellos_are_young() {
         let t = tmp("floody");
         let ch = flood_channel(&t, Duration::MAX);
         let mut a = Guest::connect(&sock(&t));
         a.hello();
-        let _silent: Vec<Guest> = (0..MAX_CANDIDATES)
-            .map(|_| Guest::connect(&sock(&t)))
-            .collect();
-        // Even with the right key, every newcomer is turned away.
+        let _started = hello_starts(&t, MAX_CANDIDATES);
+        settle();
+        // A newcomer cannot push out hellos still within their grace.
         for _ in 0..3 {
             let mut late = Guest::connect(&sock(&t));
-            // It may already be closed when it writes.
-            let _ = late
-                .w
-                .write_all(format!("{}\n", hello_line(Some(KEY))).as_bytes());
             assert!(late.eof(), "a newcomer got in");
         }
         a.proc(1);
@@ -1372,8 +1481,57 @@ mod tests {
         assert_eq!(sum.connections.len(), 1);
     }
 
+    /// The start of a hello is public: a guest process that writes it on
+    /// every socket holds no slot past the grace against a helper that is
+    /// still silent when accepted.
     #[test]
-    fn candidate_flood_evicts_the_oldest_once_old_enough() {
+    fn stalled_hello_starts_give_way_to_a_silent_helper() {
+        let t = tmp("floodp");
+        let ch = flood_channel(&t, HELLO_GRACE);
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        let mut started = hello_starts(&t, MAX_CANDIDATES);
+        settle();
+        // Accepted silent, after all of them: it evicts the oldest.
+        let mut b = Guest::connect(&sock(&t));
+        settle();
+        assert!(started[0].eof(), "the oldest was not the one evicted");
+        assert_eq!(b.hello()["c"], "hello");
+        b.proc(1);
+        wait_proc(&ch, 1);
+        let sum = ch.finish();
+        assert_eq!(sum.rejected, 1);
+        assert_eq!(sum.connections.len(), 2, "the helper got back in");
+    }
+
+    /// Idle connections cost a guest process nothing, so they never hold
+    /// the table against the helper, however young they are.
+    #[test]
+    fn silent_candidates_give_way_to_the_helper_whatever_their_age() {
+        let t = tmp("floods");
+        let ch = flood_channel(&t, Duration::MAX);
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        let mut silent: Vec<Guest> = (0..MAX_CANDIDATES)
+            .map(|_| Guest::connect(&sock(&t)))
+            .collect();
+        settle();
+        let mut b = Guest::connect(&sock(&t));
+        assert_eq!(b.hello()["c"], "hello");
+        b.proc(1);
+        wait_proc(&ch, 1);
+        let sum = ch.finish();
+        assert_eq!(sum.connections.len(), 2, "the helper got back in");
+        // At most the oldest silent one was evicted (none if the hello was
+        // already there when the host accepted it).
+        assert!(sum.rejected <= 1, "{}", sum.rejected);
+        if sum.rejected == 1 {
+            assert!(silent[0].eof(), "the oldest was not the one evicted");
+        }
+    }
+
+    #[test]
+    fn candidate_flood_evicts_the_oldest_silent_one() {
         let t = tmp("floodo");
         let ch = flood_channel(&t, Duration::ZERO);
         let mut a = Guest::connect(&sock(&t));
@@ -1381,9 +1539,11 @@ mod tests {
         let mut silent: Vec<Guest> = (0..MAX_CANDIDATES)
             .map(|_| Guest::connect(&sock(&t)))
             .collect();
-        // Accepted after all of them (in order): it evicts the oldest and,
-        // with the right key, gets in.
+        settle();
+        // Accepted after all of them (in order) and silent when accepted:
+        // it evicts the oldest and, with the right key, gets in.
         let mut b = Guest::connect(&sock(&t));
+        settle();
         assert_eq!(b.hello()["c"], "hello");
         assert!(silent[0].eof(), "the oldest was not the one evicted");
         b.proc(1);
@@ -1393,6 +1553,42 @@ mod tests {
         assert_eq!(sum.rejected, 1);
         assert_eq!(sum.tamper.len(), 1);
         assert_eq!(sum.connections.len(), 2);
+    }
+
+    /// After a burst of rejections a silent newcomer still gets a slot, and
+    /// it outlasts fewer than [`MAX_CANDIDATES`] newer silent arrivals, so
+    /// a helper that writes its hello after being accepted gets in.
+    #[test]
+    fn silent_helper_is_adopted_after_a_flood_of_rejections() {
+        let t = tmp("floodr");
+        let ch = flood_channel(&t, HELLO_GRACE);
+        let mut a = Guest::connect(&sock(&t));
+        a.hello();
+        // Far more rejections than any one second of a restarting helper.
+        for _ in 0..4 {
+            for _ in 0..50 {
+                drop(Guest::connect(&sock(&t)));
+            }
+            settle();
+        }
+        let _older: Vec<Guest> = (0..MAX_CANDIDATES)
+            .map(|_| Guest::connect(&sock(&t)))
+            .collect();
+        settle();
+        // Accepted silent.
+        let mut b = Guest::connect(&sock(&t));
+        settle();
+        // Newer silent arrivals, each evicting an older candidate.
+        let _newer: Vec<Guest> = (0..MAX_CANDIDATES / 2)
+            .map(|_| Guest::connect(&sock(&t)))
+            .collect();
+        settle();
+        assert_eq!(b.hello()["c"], "hello");
+        b.proc(1);
+        wait_proc(&ch, 1);
+        let sum = ch.finish();
+        assert_eq!(sum.connections.len(), 2, "the helper got back in");
+        assert!(sum.rejected >= 200, "{}", sum.rejected);
     }
 
     #[test]

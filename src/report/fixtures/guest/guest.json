@@ -29,6 +29,12 @@
   "capped": [
     "proc"
   ],
+  "capped_dropped": {
+    "proc": 12,
+    "file": 0,
+    "sys": 0,
+    "ksym": 0
+  },
   "bad_lines": 1,
   "gaps": [
     {

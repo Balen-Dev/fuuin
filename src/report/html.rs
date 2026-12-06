@@ -13,6 +13,55 @@ use serde_json::{Map, Value, json};
 pub const TEMPLATE: &str = include_str!("template.html");
 /// The marker inside the template's data script that the JSON replaces.
 pub const PLACEHOLDER: &str = "/*__FUUIN_DATA__*/";
+/// The marker in the template's Content-Security-Policy that the base64
+/// SHA-256 of the page's one executable script replaces.
+pub const SCRIPT_HASH_PLACEHOLDER: &str = "__FUUIN_SCRIPT_SHA256__";
+/// The opening tag of the executable script. The data block opens with
+/// `<script id=...>`, so it never matches this.
+const APP_SCRIPT_OPEN: &str = "<script>";
+
+/// The text of the template's executable inline script: everything between
+/// `<script>` and the next `</script>`, which is exactly what a browser
+/// hashes to check a CSP `'sha256-...'` source.
+pub fn app_script(template: &str) -> Option<&str> {
+    let start = template.find(APP_SCRIPT_OPEN)? + APP_SCRIPT_OPEN.len();
+    let len = template[start..].find("</script>")?;
+    Some(&template[start..start + len])
+}
+
+/// Standard base64 with padding, as CSP hash sources are written.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The base64 SHA-256 of the template's executable script, for its CSP.
+/// Pinning the script by hash in place of `'unsafe-inline'` means that if
+/// guest data ever escaped the JSON block into markup, a script it injects
+/// would still not run. The data block is `application/json`, which the
+/// browser never executes, so it needs no hash and can change per report.
+pub fn script_hash() -> &'static str {
+    use sha2::{Digest, Sha256};
+    static HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let script = app_script(TEMPLATE).expect("the template has an inline script");
+        base64(&Sha256::digest(script.as_bytes()))
+    });
+    &HASH
+}
 
 /// `json` with `<`, `>`, `&`, U+2028 and U+2029 written as `\u` escapes,
 /// so it can sit inside a `<script>` element without closing it or
@@ -286,7 +335,11 @@ pub fn data_object(f: &Folder, r: &ReportJson) -> Value {
 /// The page for `f` and its report `r`.
 pub fn render_html(f: &Folder, r: &ReportJson) -> String {
     let json = data_object(f, r).to_string();
-    TEMPLATE.replacen(PLACEHOLDER, &escape_for_script(&json), 1)
+    // The hash goes in first, so the data inserted after it is never
+    // searched for the hash marker.
+    TEMPLATE
+        .replacen(SCRIPT_HASH_PLACEHOLDER, script_hash(), 1)
+        .replacen(PLACEHOLDER, &escape_for_script(&json), 1)
 }
 
 #[cfg(test)]
@@ -311,6 +364,60 @@ mod tests {
         );
         let s = escape_for_script("\"a&b\u{2029}\"");
         assert_eq!(serde_json::from_str::<Value>(&s).unwrap(), "a&b\u{2029}");
+    }
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        for (input, want) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xfb, 0xff, 0xfe], "+//+"),
+        ] {
+            assert_eq!(base64(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn csp_pins_the_inline_script_by_hash() {
+        use sha2::{Digest, Sha256};
+        // One executable script and one data block; nothing else for a
+        // hash-only script-src to block.
+        assert_eq!(TEMPLATE.matches("<script").count(), 2);
+        assert_eq!(TEMPLATE.matches(APP_SCRIPT_OPEN).count(), 1);
+        assert_eq!(TEMPLATE.matches(SCRIPT_HASH_PLACEHOLDER).count(), 1);
+        let script = app_script(TEMPLATE).unwrap();
+        // Browsers hash the script text after turning CRLF into LF.
+        assert!(!script.contains('\r'));
+        assert!(script.len() > 1000 && !script.contains(SCRIPT_HASH_PLACEHOLDER));
+        let want = base64(&Sha256::digest(script.as_bytes()));
+        assert_eq!(script_hash(), want);
+        assert_eq!(want.len(), 44);
+
+        let dir = fixture("busy");
+        let f = read_folder(&dir).unwrap();
+        let page = render_html(&f, &build(&f, 0));
+        let csp_line = page
+            .lines()
+            .find(|l| l.contains("Content-Security-Policy"))
+            .unwrap();
+        assert!(
+            csp_line.contains(&format!("script-src 'sha256-{want}'")),
+            "{csp_line}"
+        );
+        assert!(
+            !csp_line.contains("script-src 'unsafe-inline'"),
+            "{csp_line}"
+        );
+        assert!(csp_line.contains("base-uri 'none'") && csp_line.contains("form-action 'none'"));
+        assert!(!page.contains(SCRIPT_HASH_PLACEHOLDER));
+        // The script in the rendered page is the one that was hashed.
+        assert_eq!(app_script(&page), Some(script));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -761,11 +868,30 @@ mod tests {
         let f = read_folder(&dir).unwrap();
         let data = data_object(&f, &build(&f, 0));
         assert_eq!(data["sample_ran_by"], json!([]));
+        // A command the guest drew on an edited row does not count; one
+        // the analyst typed does, and so does an old record without source.
+        fs::write(
+            dir.join("commands.jsonl"),
+            "{\"cmd\":\"# /sample\",\"source\":\"shown\"}\n",
+        )
+        .unwrap();
+        let f = read_folder(&dir).unwrap();
+        let data = data_object(&f, &build(&f, 0));
+        assert_eq!(data["sample_ran_by"], json!([]));
+        for line in [
+            "{\"cmd\":\"/sample\",\"source\":\"typed\"}\n",
+            "{\"cmd\":\"/sample\"}\n",
+        ] {
+            fs::write(dir.join("commands.jsonl"), line).unwrap();
+            let f = read_folder(&dir).unwrap();
+            let data = data_object(&f, &build(&f, 0));
+            assert_eq!(data["sample_ran_by"], json!(["transcript"]), "{line}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn hostile_sign_detail_is_raw_in_json_and_sanitised_on_the_page() {
+    fn hostile_sign_detail_is_sanitised_in_json_and_on_the_page() {
         let dir = fixture("guest-clean");
         let hostile = "</script><!--\u{2028}\u{202E}\0x";
         let line = json!({"n": 1, "event": "delete", "path": format!("/sample/{hostile}"),
@@ -785,8 +911,17 @@ mod tests {
                 .to_string()
         };
         let report: Value = serde_json::from_str(&crate::report::summary::render_json(&r)).unwrap();
-        let raw = detail(&report["signs"]);
-        assert!(raw.contains(&format!("/sample/{hostile}")), "{raw:?}");
+        // report.json gets the same U+FFFD pass as the page, so a consumer
+        // that decodes it (`jq -r`) never prints a control or bidi char.
+        let in_json = detail(&report["signs"]);
+        assert!(
+            in_json.contains(&format!("/sample/{}", sanitize(hostile))),
+            "{in_json:?}"
+        );
+        assert!(
+            !in_json.contains('\0') && !in_json.contains('\u{202E}'),
+            "{in_json:?}"
+        );
 
         let data = data_object(&f, &r);
         let page = detail(&data["report"]["signs"]);

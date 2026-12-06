@@ -42,8 +42,18 @@ pub fn current_platform() -> Platform {
     }
 }
 
-/// The fix for UFW dropping forwarded packets.
-pub const UFW_HINT: &str = "set DEFAULT_FORWARD_POLICY=\"ACCEPT\" in /etc/default/ufw and run sudo ufw reload, or run the sandbox with --no-net";
+/// Hint for the UFW check. It never fails today (see [`check_ufw`]), and
+/// it deliberately does not suggest opening UFW's global forward policy:
+/// that setting outlives the session and routes for every interface.
+pub const UFW_HINT: &str = "nothing to change in UFW: Fuuin adds its own forwarding rules for the session's tap above UFW's and removes them when the session ends";
+
+/// Shown before a `--net` run when UFW's forward policy is DROP.
+pub const UFW_DROP_NOTE: &str = "UFW's forward policy is DROP. Fuuin adds its own rules for this session above UFW's, so only the guest's traffic is forwarded; UFW's policy is left as it is.";
+
+/// The fix for an e2fsprogs older than [`crate::distro::E2FSPROGS_MIN`].
+const E2FSPROGS_HINT: &str = "upgrade e2fsprogs to 1.47.0 or newer in /usr/sbin, /usr/bin, /sbin or /bin, the only directories the runner searches (Ubuntu 24.04 or later ships it); until then the disk comparison is refused and filesystem.json is left out";
+/// The fix when another account or process uses the jail ids.
+const JAIL_IDS_HINT: &str = "Firecracker runs as uid/gid 60500 and the sandbox refuses to start while a user, group (local, LDAP or SSSD) or other process has either id; remove or renumber it";
 
 const INSTALL_MAC: &str = "run scripts/install-macos.sh";
 const INSTALL_LINUX: &str = "run scripts/install-linux.sh";
@@ -77,12 +87,22 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
             ),
             check("Lima instance \"fuuin\"", check_instance, INSTALL_MAC),
             check(
+                "Lima VM kept apart from the Mac",
+                check_lima_isolation,
+                "rerun scripts/install-macos.sh, which updates the VM's settings (fuuin __harden-lima)",
+            ),
+            check(
                 "KVM inside Lima",
                 check_lima_kvm,
                 "the Lima config must enable nestedVirtualization (vz driver, macOS 15+); rerun scripts/install-macos.sh",
             ),
             check("Firecracker in Lima", check_lima_firecracker, INSTALL_MAC),
             check("jailer in Lima", check_lima_jailer, INSTALL_MAC),
+            check(
+                "Jail uid/gid 60500 unused",
+                check_lima_jail_ids,
+                JAIL_IDS_HINT,
+            ),
             check(
                 "fuuin runner in Lima",
                 check_lima_runner,
@@ -91,7 +111,12 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
             check(
                 "Tools in Lima",
                 check_lima_tools,
-                "in the VM run: sudo apt install iproute2 iptables e2fsprogs tcpdump util-linux",
+                "in the VM run: sudo apt install iproute2 iptables e2fsprogs tcpdump util-linux (the runner only looks in /usr/sbin, /usr/bin, /sbin and /bin)",
+            ),
+            check(
+                "e2fsprogs 1.47.0 or newer in Lima",
+                check_lima_e2fsprogs,
+                E2FSPROGS_HINT,
             ),
             check(
                 "Unsaved sessions in the VM",
@@ -111,17 +136,24 @@ pub fn checks_for(platform: Platform) -> Vec<Check> {
                 "on Windows, Fuuin runs inside the WSL2 distro as a Linux program (see README, Windows 11)",
             ),
             check(
+                "Windows drives private to your user",
+                check_wsl_drives,
+                WSL_DRIVES_HINT,
+            ),
+            check(
                 "/dev/kvm present and accessible",
                 check_dev_kvm,
                 "enable virtualization and make /dev/kvm accessible (the message above says how)",
             ),
             check("firecracker on PATH", check_firecracker, INSTALL_LINUX),
             check("jailer on PATH", check_jailer, INSTALL_LINUX),
+            check("Jail uid/gid 60500 unused", check_jail_ids, JAIL_IDS_HINT),
             check(
                 "Required tools",
                 check_required_tools,
-                "install the packages listed above with your package manager",
+                "install the packages listed above with your package manager; the runner only looks in /usr/sbin, /usr/bin, /sbin and /bin",
             ),
+            check("e2fsprogs 1.47.0 or newer", check_e2fsprogs, E2FSPROGS_HINT),
             check(
                 "Kernel symbol map",
                 check_kernel_map,
@@ -178,10 +210,72 @@ fn check_wsl() -> CheckResult {
     }
 }
 
+const WSL_DRIVES_HINT: &str = "rerun scripts/install-linux.sh, or put options = \"umask=077\" under [automount] in /etc/wsl.conf, then run wsl --shutdown from Windows and open the distro again";
+
+/// Mount points of Windows drives in `/proc/mounts` text: a source such as
+/// `C:\` (written `C:\134`), or a drvfs mount.
+pub fn windows_drive_mounts(mounts: &str) -> Vec<String> {
+    mounts
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (src, at, fstype, opts) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            let b = src.as_bytes();
+            let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            (drive || fstype == "drvfs" || opts.contains("aname=drvfs")).then(|| at.to_string())
+        })
+        .collect()
+}
+
+/// The drives in `drives` whose mount point other users can reach.
+fn open_drives(drives: &[String]) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    drives
+        .iter()
+        .filter(|d| {
+            std::fs::metadata(d)
+                .map(|m| m.permissions().mode() & 0o007 != 0)
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Inside WSL2, the Windows drives open to every Linux user; empty
+/// elsewhere.
+pub fn open_windows_drives() -> Vec<String> {
+    if !is_wsl() {
+        return Vec::new();
+    }
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    open_drives(&windows_drive_mounts(&mounts))
+}
+
+/// Inside WSL2 every Windows drive should be closed to other Linux users,
+/// the jailer's user among them: by default they are open to everyone, so
+/// code that escaped Firecracker could read and change the Windows user's
+/// files and run Windows programs from them.
+fn check_wsl_drives() -> CheckResult {
+    if !is_wsl() {
+        return CheckResult::Skip("not WSL".into());
+    }
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let drives = windows_drive_mounts(&mounts);
+    if drives.is_empty() {
+        return CheckResult::Pass("no Windows drives mounted".into());
+    }
+    let open = open_drives(&drives);
+    if open.is_empty() {
+        CheckResult::Pass(format!("{} closed to other users", drives.join(", ")))
+    } else {
+        CheckResult::Fail(format!("{} open to other users", open.join(", ")))
+    }
+}
+
 /// What to do about a missing or inaccessible `/dev/kvm`.
 pub fn kvm_hint(wsl: bool) -> String {
     if wsl {
-        "inside WSL2 /dev/kvm needs nested virtualization, on by default on Windows 11; on Windows 10 add nestedVirtualization=true under [wsl2] in %UserProfile%\\.wslconfig, run wsl --shutdown from Windows and open the distro again. WSL2 distros usually have no kvm group and no udev: run sudo chmod 666 /dev/kvm, and to keep it across restarts add command = chmod 666 /dev/kvm under [boot] in /etc/wsl.conf".to_string()
+        "inside WSL2 /dev/kvm needs nested virtualization, on by default on Windows 11; on Windows 10 add nestedVirtualization=true under [wsl2] in %UserProfile%\\.wslconfig, run wsl --shutdown from Windows and open the distro again. WSL2 distros usually have no kvm group and no udev, so make one rather than opening /dev/kvm to every user: run sudo groupadd -f kvm, sudo usermod -aG kvm $USER, sudo chgrp kvm /dev/kvm and sudo chmod 660 /dev/kvm, then open a new shell; to keep it across restarts add command = chgrp kvm /dev/kvm && chmod 660 /dev/kvm under [boot] in /etc/wsl.conf".to_string()
     } else {
         "enable virtualization in firmware and add your user to the kvm group: sudo usermod -aG kvm $USER (then log in again)".to_string()
     }
@@ -223,6 +317,27 @@ fn check_limactl() -> CheckResult {
 
 fn instance() -> Result<LimaState, String> {
     lima::instance_state(INSTANCE).map_err(|e| e.to_string())
+}
+
+fn check_lima_isolation() -> CheckResult {
+    match instance() {
+        Ok(LimaState::Running | LimaState::Stopped) => {}
+        _ => return CheckResult::Skip("no instance".into()),
+    }
+    let globals = lima::global_overrides();
+    let note = if globals.is_empty() {
+        String::new()
+    } else {
+        let g: Vec<String> = globals.iter().map(|p| p.display().to_string()).collect();
+        format!("; Lima also merges {} into it", g.join(" and "))
+    };
+    match lima::isolation_check(INSTANCE) {
+        Ok(p) if p.is_empty() => CheckResult::Pass(format!(
+            "no mounts, no port forwards, no agent forwarding{note}"
+        )),
+        Ok(p) => CheckResult::Fail(format!("{}{note}", p.join(", "))),
+        Err(e) => CheckResult::Fail(e.to_string()),
+    }
 }
 
 fn check_instance() -> CheckResult {
@@ -315,12 +430,24 @@ fn tools_result(missing: &[crate::distro::Pkg], distro: &crate::distro::Distro) 
     CheckResult::Fail(msg)
 }
 
+/// Whether `tool` is in the runner's fixed
+/// [`SYSTEM_PATH`](crate::sandbox::runner::SYSTEM_PATH). The runner pins
+/// PATH to it, so a tool found only in the user's own PATH (such as
+/// /usr/local/bin) would pass here and still be missing in a session.
 fn on_path(tool: &str) -> bool {
-    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    dirs.extend(["/usr/sbin", "/sbin"].map(std::path::PathBuf::from));
-    dirs.iter().any(|d| d.join(tool).is_file())
+    crate::distro::find_tool(
+        std::ffi::OsStr::new(crate::sandbox::runner::SYSTEM_PATH),
+        tool,
+    )
+    .is_some()
+}
+
+/// `script` for `sh -c` in the VM, run with the runner's fixed PATH.
+fn with_system_path(script: &str) -> String {
+    format!(
+        "PATH={}; export PATH; {script}",
+        crate::sandbox::runner::SYSTEM_PATH
+    )
 }
 
 fn check_required_tools() -> CheckResult {
@@ -332,9 +459,38 @@ fn check_required_tools() -> CheckResult {
     tools_result(&missing, &distro)
 }
 
+fn e2fsprogs_result(r: Result<String, String>) -> CheckResult {
+    match r {
+        Ok(v) => CheckResult::Pass(v),
+        Err(e) => CheckResult::Fail(e),
+    }
+}
+
+fn check_e2fsprogs() -> CheckResult {
+    e2fsprogs_result(crate::distro::e2fsprogs_on_host())
+}
+
+fn check_lima_e2fsprogs() -> CheckResult {
+    match in_vm(&["sh", "-c", &with_system_path("debugfs -V 2>&1")]) {
+        Err(r) => r,
+        Ok(o) => e2fsprogs_result(crate::distro::e2fsprogs_check(&String::from_utf8_lossy(
+            &o.stdout,
+        ))),
+    }
+}
+
 fn check_ufw() -> CheckResult {
-    match crate::distro::ufw_state_on_host() {
-        crate::distro::UfwState::Drop => CheckResult::Fail("DROP".into()),
+    ufw_result(crate::distro::ufw_state_on_host())
+}
+
+/// UFW's forward policy never blocks a session: the runner inserts its own
+/// FORWARD rules above UFW's chains. DROP is the safer host setting, so it
+/// passes and is not something to change.
+fn ufw_result(state: crate::distro::UfwState) -> CheckResult {
+    match state {
+        crate::distro::UfwState::Drop => {
+            CheckResult::Pass("DROP (Fuuin's own rules pass the session's traffic)".into())
+        }
         crate::distro::UfwState::Accept => CheckResult::Pass("ACCEPT".into()),
         crate::distro::UfwState::Inactive | crate::distro::UfwState::Unknown => {
             CheckResult::Pass("inactive".into())
@@ -351,7 +507,7 @@ fn check_lima_tools() -> CheckResult {
         "for c in {}; do command -v $c >/dev/null || echo $c; done",
         names.join(" ")
     );
-    let out = match in_vm(&["sh", "-c", &script]) {
+    let out = match in_vm(&["sh", "-c", &with_system_path(&script)]) {
         Err(r) => return r,
         Ok(o) => o,
     };
@@ -396,7 +552,7 @@ fn check_unsaved_sessions() -> CheckResult {
     let failures: Vec<(String, String)> = names
         .iter()
         .filter_map(|n| {
-            crate::sandbox::export::export_session(n)
+            crate::sandbox::export::recover_session(n)
                 .err()
                 // Another fuuin saving it is not a failure.
                 .filter(|e| !crate::sandbox::export::is_busy(e))
@@ -432,6 +588,98 @@ fn check_firecracker() -> CheckResult {
 
 fn check_jailer() -> CheckResult {
     host_version("jailer")
+}
+
+/// Process names the doctor leaves out of the jail id check: Fuuin's own
+/// Firecracker and jailer. Without root it cannot tell them apart from
+/// look-alikes; the runner can, and checks again before every session.
+const OWN_JAIL_PROCS: [&str; 2] = ["firecracker", "jailer"];
+
+/// The result for what uses the jail ids (see
+/// `firecracker::jail_id_conflicts`).
+fn jail_ids_result(found: &[String]) -> CheckResult {
+    if found.is_empty() {
+        CheckResult::Pass("no user, group or other process has them".into())
+    } else {
+        CheckResult::Fail(crate::ui::report::sanitize(&found.join("; ")))
+    }
+}
+
+/// Live processes in `/proc/<pid>/status` texts that run with the jail uid
+/// or gid and are not named like Fuuin's own. Zombies are left out, as
+/// the runner leaves them out: they can no longer act.
+fn foreign_jail_procs(statuses: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    use crate::sandbox::runner::firecracker::{
+        JAIL_GID, JAIL_UID, status_is_zombie, status_name, status_uses_ids,
+    };
+    statuses
+        .filter(|(_, s)| status_uses_ids(s, JAIL_UID, JAIL_GID) && !status_is_zombie(s))
+        .filter(|(_, s)| !OWN_JAIL_PROCS.contains(&status_name(s).as_str()))
+        .map(|(pid, s)| format!("process {pid} ({}) runs as it", status_name(&s)))
+        .collect()
+}
+
+fn check_jail_ids() -> CheckResult {
+    use crate::sandbox::runner::firecracker::{JAIL_GID, JAIL_UID, nss_conflicts};
+    let mut found = match nss_conflicts(JAIL_UID, JAIL_GID) {
+        Ok(f) => f,
+        Err(e) => return CheckResult::Fail(e.to_string()),
+    };
+    let statuses = crate::sandbox::runner::session::proc_dirs()
+        .into_iter()
+        .filter_map(|d| {
+            let pid = d.file_name()?.to_string_lossy().into_owned();
+            Some((pid, std::fs::read_to_string(d.join("status")).ok()?))
+        });
+    found.extend(foreign_jail_procs(statuses));
+    jail_ids_result(&found)
+}
+
+/// Shell for the Lima VM: what NSS knows as the jail ids, then every
+/// process's real and effective ids and name.
+const LIMA_JAIL_IDS_SCRIPT: &str = "echo P; getent passwd 60500; echo G; getent group 60500; \
+     echo S; ps -e -o ruid=,euid=,rgid=,egid=,comm=";
+
+/// What [`LIMA_JAIL_IDS_SCRIPT`]'s output shows using the jail ids.
+fn lima_jail_conflicts(out: &str) -> Vec<String> {
+    use crate::sandbox::runner::firecracker::{JAIL_GID, JAIL_UID};
+    let mut found = Vec::new();
+    let mut section = "";
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if matches!(line, "P" | "G" | "S") {
+            section = line;
+            continue;
+        }
+        match section {
+            "P" | "G" => {
+                let name = line.split(':').next().unwrap_or("");
+                found.push(if section == "P" {
+                    format!("user {name} has uid {JAIL_UID}")
+                } else {
+                    format!("group {name} has gid {JAIL_GID}")
+                });
+            }
+            "S" => {
+                let mut w = line.split_whitespace();
+                let ids: Vec<u32> = w.by_ref().take(4).filter_map(|v| v.parse().ok()).collect();
+                let comm = w.collect::<Vec<_>>().join(" ");
+                let uses = ids.len() == 4
+                    && (ids[..2].contains(&JAIL_UID) || ids[2..].contains(&JAIL_GID));
+                if uses && !OWN_JAIL_PROCS.contains(&comm.as_str()) {
+                    found.push(format!("process {comm} runs as it"));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn check_lima_jail_ids() -> CheckResult {
+    match in_vm(&["sh", "-c", LIMA_JAIL_IDS_SCRIPT]) {
+        Err(r) => r,
+        Ok(o) => jail_ids_result(&lima_jail_conflicts(&String::from_utf8_lossy(&o.stdout))),
+    }
 }
 
 /// Reports leftover `fc-*` taps; never asks for sudo and never removes
@@ -503,6 +751,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_drives_are_found_in_proc_mounts() {
+        let m = "C:\\134 /mnt/c 9p rw,noatime,dirsync,aname=drvfs;path=C:\\;uid=1000 0 0\n\
+                 drvfs /mnt/d drvfs rw 0 0\n\
+                 none /mnt/wsl tmpfs rw 0 0\n\
+                 /dev/sdc / ext4 rw 0 0\n";
+        assert_eq!(windows_drive_mounts(m), ["/mnt/c", "/mnt/d"]);
+        assert!(windows_drive_mounts("").is_empty());
+    }
+
+    #[test]
     fn summarize_counts() {
         let r = [
             ("a", CheckResult::Pass("x".into())),
@@ -530,11 +788,14 @@ mod tests {
                 "macOS 15 or newer",
                 "limactl installed",
                 "Lima instance \"fuuin\"",
+                "Lima VM kept apart from the Mac",
                 "KVM inside Lima",
                 "Firecracker in Lima",
                 "jailer in Lima",
+                "Jail uid/gid 60500 unused",
                 "fuuin runner in Lima",
                 "Tools in Lima",
+                "e2fsprogs 1.47.0 or newer in Lima",
                 "Unsaved sessions in the VM",
             ]
         );
@@ -563,6 +824,97 @@ mod tests {
     }
 
     #[test]
+    fn e2fsprogs_results() {
+        assert_eq!(
+            e2fsprogs_result(crate::distro::e2fsprogs_check(
+                "debugfs 1.47.0 (5-Feb-2023)\n\tUsing EXT2FS Library version 1.47.0\n"
+            )),
+            CheckResult::Pass("1.47.0".into())
+        );
+        assert_eq!(
+            e2fsprogs_result(crate::distro::e2fsprogs_check(
+                "debugfs 1.46.5 (30-Dec-2021)\n"
+            )),
+            CheckResult::Fail("e2fsprogs 1.46.5 is older than 1.47.0".into())
+        );
+    }
+
+    /// The doctor looks for tools only where the runner does: its fixed
+    /// PATH, never the user's own.
+    #[test]
+    fn tools_are_looked_up_on_the_runner_path() {
+        let sys = crate::sandbox::runner::SYSTEM_PATH;
+        // /bin/sh is in the fixed list on every supported host.
+        assert!(on_path("sh"));
+        assert!(!on_path("fuuin-no-such-tool"));
+        // The VM scripts set the same PATH before they look anything up.
+        let script = with_system_path("debugfs -V 2>&1");
+        assert_eq!(script, format!("PATH={sys}; export PATH; debugfs -V 2>&1"));
+        assert!(!sys.contains("local"));
+    }
+
+    #[test]
+    fn jail_id_conflicts_in_the_lima_vm() {
+        let clean = "P\nG\nS\n    0     0     0     0 systemd\n  501   501   501   501 bash\n60500 60500 60500 60500 firecracker\n";
+        assert!(lima_jail_conflicts(clean).is_empty());
+        assert_eq!(
+            jail_ids_result(&lima_jail_conflicts(clean)),
+            CheckResult::Pass("no user, group or other process has them".into())
+        );
+        let taken = "P\nsvc-ldap:*:60500:60500::/home/svc:/bin/sh\nG\nfc:x:60500:\nS\n\
+                     60500 60500  1000  1000 sleep\n 1000  1000 60500 60500 my tool\n\
+                     60500 60500 60500 60500 firecracker\n";
+        assert_eq!(
+            lima_jail_conflicts(taken),
+            [
+                "user svc-ldap has uid 60500",
+                "group fc has gid 60500",
+                "process sleep runs as it",
+                "process my tool runs as it",
+            ]
+        );
+        assert!(matches!(
+            jail_ids_result(&lima_jail_conflicts(taken)),
+            CheckResult::Fail(m) if m.contains("svc-ldap") && m.contains("sleep")
+        ));
+    }
+
+    #[test]
+    fn jail_id_conflicts_on_linux_from_proc_status() {
+        let st = |name: &str, uid: u32, gid: u32, groups: &str| {
+            format!(
+                "Name:\t{name}\nPPid:\t1\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
+                 Gid:\t{gid}\t{gid}\t{gid}\t{gid}\nGroups:\t{groups}\n"
+            )
+        };
+        let procs = vec![
+            ("1".to_string(), st("systemd", 0, 0, "")),
+            ("20".to_string(), st("firecracker", 60500, 60500, "")),
+            ("30".to_string(), st("sleep", 60500, 1000, "")),
+            ("40".to_string(), st("bash", 1000, 1000, "27 60500")),
+            (
+                "50".to_string(),
+                st("sleep", 60500, 60500, "")
+                    .replace("PPid:", "State:\tZ (zombie)\nThreads:\t1\nPPid:"),
+            ),
+            // A leader that called pthread_exit: Z, but its threads run on.
+            (
+                "60".to_string(),
+                st("sleep", 60500, 60500, "")
+                    .replace("PPid:", "State:\tZ (zombie)\nThreads:\t2\nPPid:"),
+            ),
+        ];
+        assert_eq!(
+            foreign_jail_procs(procs.into_iter()),
+            [
+                "process 30 (sleep) runs as it",
+                "process 40 (bash) runs as it",
+                "process 60 (sleep) runs as it"
+            ]
+        );
+    }
+
+    #[test]
     fn leftover_results() {
         assert_eq!(leftover_result(&[]), CheckResult::Pass("none".into()));
         assert_eq!(
@@ -578,6 +930,30 @@ mod tests {
     }
 
     #[test]
+    fn ufw_drop_policy_passes_and_is_never_opened() {
+        use crate::distro::UfwState;
+        assert!(
+            matches!(ufw_result(UfwState::Drop), CheckResult::Pass(d) if d.starts_with("DROP"))
+        );
+        assert_eq!(
+            ufw_result(UfwState::Accept),
+            CheckResult::Pass("ACCEPT".into())
+        );
+        assert_eq!(
+            ufw_result(UfwState::Inactive),
+            CheckResult::Pass("inactive".into())
+        );
+        assert_eq!(
+            ufw_result(UfwState::Unknown),
+            CheckResult::Pass("inactive".into())
+        );
+        for text in [UFW_HINT, UFW_DROP_NOTE] {
+            assert!(!text.contains("DEFAULT_FORWARD_POLICY"), "{text}");
+            assert!(!text.contains("ACCEPT"), "{text}");
+        }
+    }
+
+    #[test]
     fn linux_checks_in_order() {
         let names: Vec<_> = checks_for(Platform::Linux).iter().map(|c| c.name).collect();
         assert_eq!(
@@ -585,10 +961,13 @@ mod tests {
             [
                 "Host architecture",
                 "WSL2",
+                "Windows drives private to your user",
                 "/dev/kvm present and accessible",
                 "firecracker on PATH",
                 "jailer on PATH",
+                "Jail uid/gid 60500 unused",
                 "Required tools",
+                "e2fsprogs 1.47.0 or newer",
                 "Kernel symbol map",
                 "UFW forward policy",
                 "Leftovers from crashed sessions",
@@ -622,9 +1001,15 @@ mod tests {
         assert!(wsl.contains(".wslconfig"), "{wsl}");
         assert!(wsl.contains("nestedVirtualization=true"), "{wsl}");
         assert!(wsl.contains("wsl --shutdown"), "{wsl}");
-        assert!(wsl.contains("chmod 666 /dev/kvm"), "{wsl}");
+        // A kvm group, never world access.
+        assert!(!wsl.contains("666"), "{wsl}");
+        assert!(wsl.contains("sudo groupadd -f kvm"), "{wsl}");
+        assert!(wsl.contains("usermod -aG kvm"), "{wsl}");
+        assert!(
+            wsl.contains("chgrp kvm /dev/kvm && chmod 660 /dev/kvm"),
+            "{wsl}"
+        );
         assert!(wsl.contains("/etc/wsl.conf"), "{wsl}");
-        assert!(!wsl.contains("usermod"), "{wsl}");
         let native = kvm_hint(false);
         assert!(native.contains("usermod -aG kvm"), "{native}");
         assert!(!native.contains(".wslconfig"), "{native}");

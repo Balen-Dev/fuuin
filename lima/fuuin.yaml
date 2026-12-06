@@ -20,6 +20,24 @@ images:
 # Hard requirement: the VM must never see the user's files.
 mounts: []
 
+# Nothing listening in the VM is forwarded to the Mac. Lima forwards every
+# guest TCP and UDP listener to the Mac's 127.0.0.1 by default, which would
+# let code that escaped Firecracker take local ports on the Mac. limactl
+# shell and copy use the SSH port, which Lima sets up apart from these rules.
+portForwards:
+- guestIP: "0.0.0.0"
+  guestIPMustBeZero: false
+  guestPortRange: [1, 65535]
+  proto: any
+  ignore: true
+
+# No agent or display forwarding into the VM.
+ssh:
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+  forwardX11: false
+  forwardX11Trusted: false
+
 containerd:
   system: false
   user: false
@@ -67,8 +85,19 @@ provision:
   script: |
     #!/bin/bash
     set -eux -o pipefail
-    # rustup's official installer (the one accepted curl|sh) so the runner can
-    # be built from source inside the VM.
+    # rustup, so the runner can be built from source inside the VM. A pinned
+    # rustup-init release checked against a hash written here, rather than
+    # piping sh.rustup.rs into sh, so a changed download fails instead of
+    # running. The hash is the one static.rust-lang.org publishes for 1.29.3
+    # (rustup-init.sha256), checked against the downloaded file on 2026-12-05.
     if [ ! -x "$HOME/.cargo/bin/rustc" ]; then
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      RUSTUP_VERSION="1.29.3"
+      RUSTUP_SHA256="9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"
+      rtmp="$(mktemp -d)"
+      curl --proto '=https' --tlsv1.2 -sSf -o "$rtmp/rustup-init" \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/aarch64-unknown-linux-gnu/rustup-init"
+      echo "${RUSTUP_SHA256}  $rtmp/rustup-init" | sha256sum -c -
+      chmod 0755 "$rtmp/rustup-init"
+      "$rtmp/rustup-init" -y --profile minimal
+      rm -rf "$rtmp"
     fi

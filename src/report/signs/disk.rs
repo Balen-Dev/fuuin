@@ -7,9 +7,12 @@ use serde_json::Value;
 
 /// Paths the disk rules skip as the guest's own boot and the analyst's
 /// shell history, as the page shows them. `/prefix/*` is anything under
-/// `/prefix`; `*/name` is a file called `name` anywhere; others are exact.
-/// `/var/log` is skipped for additions and modifications only:
-/// `log_deleted` still counts deletions there.
+/// `/prefix`; any other pattern is one path whose components may hold a
+/// `*` (so `/home/*/.bash_history` is a history file directly in a home
+/// directory, nowhere else). Whatever the pattern, an executable file
+/// that was added or changed is never skipped (no boot or history file
+/// needs an exec bit), and under `/var/log` a deletion or a file that
+/// shrank is kept for `log_deleted`.
 pub const HOUSEKEEPING: &[&str] = &[
     "/etc/localtime",
     "/etc/timezone",
@@ -18,22 +21,24 @@ pub const HOUSEKEEPING: &[&str] = &[
     "/etc/machine-id",
     "/run/*",
     "/var/log/*",
-    "*/.ash_history",
-    "*/.bash_history",
-    "*/.sh_history",
-    "*/.lesshst",
+    "/root/.ash_history",
+    "/root/.bash_history",
+    "/root/.sh_history",
+    "/root/.lesshst",
+    "/home/*/.ash_history",
+    "/home/*/.bash_history",
+    "/home/*/.sh_history",
+    "/home/*/.lesshst",
 ];
 
-/// Whether `path` matches an entry of [`HOUSEKEEPING`].
+/// Whether `path` matches an entry of [`HOUSEKEEPING`] by path alone.
 pub fn is_housekeeping(path: &str) -> bool {
     HOUSEKEEPING.iter().any(|pat| {
         if let Some(prefix) = pat.strip_suffix("/*") {
             path.strip_prefix(prefix)
                 .is_some_and(|r| r.starts_with('/'))
-        } else if let Some(name) = pat.strip_prefix("*/") {
-            file_name(path) == name
         } else {
-            path == *pat
+            pat.split('/').count() == path.split('/').count() && matches_location(pat, path)
         }
     })
 }
@@ -44,10 +49,34 @@ struct Change<'a> {
     path: &'a str,
     kind: &'a str,
     mode: u32,
+    size: u64,
+    /// The baseline size of a modified file whose size changed.
+    size_before: Option<u64>,
 }
 
-/// The changes the disk rules consider: everything but housekeeping, with
-/// deletions under `/var/log` kept for `log_deleted`.
+impl Change<'_> {
+    fn executable_file(&self) -> bool {
+        self.kind == "file" && self.mode & 0o111 != 0
+    }
+
+    /// A modified file that is now smaller than it was.
+    fn shrank(&self) -> bool {
+        self.change == "modified" && self.size_before.is_some_and(|b| self.size < b)
+    }
+
+    /// Whether the disk rules skip this change as housekeeping.
+    fn housekeeping(&self) -> bool {
+        if !is_housekeeping(self.path) {
+            return false;
+        }
+        if self.change != "deleted" && self.executable_file() {
+            return false;
+        }
+        !(under(self.path, "/var/log") && (self.change == "deleted" || self.shrank()))
+    }
+}
+
+/// The changes the disk rules consider: everything but housekeeping.
 fn changes(fs: &Value) -> Vec<Change<'_>> {
     fs["changes"]
         .as_array()
@@ -61,10 +90,20 @@ fn changes(fs: &Value) -> Vec<Change<'_>> {
                 .as_str()
                 .and_then(|m| u32::from_str_radix(m, 8).ok())
                 .unwrap_or(0),
+            size: c["size"].as_u64().unwrap_or(0),
+            size_before: c["size_before"].as_u64(),
         })
-        .filter(|c| {
-            !is_housekeeping(c.path) || (c.change == "deleted" && under(c.path, "/var/log"))
-        })
+        .filter(|c| !c.housekeeping())
+        .collect()
+}
+
+/// The paths `filesystem.json` says could not be compared.
+fn skipped(fs: &Value) -> Vec<&str> {
+    fs["skipped"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| s["path"].as_str().unwrap_or("?"))
         .collect()
 }
 
@@ -193,6 +232,18 @@ fn disk_sign(
         .map(|c| c.path)
         .collect();
     if paths.is_empty() {
+        // A directory the comparison could not list may hold exactly what
+        // this sign looks for, so finding nothing is not a clear result.
+        let skipped = skipped(fs);
+        if !skipped.is_empty() {
+            return sign(Status::NotChecked)
+                .attack(attack(&[]))
+                .note(Some(format!(
+                    "the disk comparison could not compare {}: {}",
+                    plural(skipped.len(), "path"),
+                    some_of(&skipped)
+                )));
+        }
         return sign(Status::Clear)
             .attack(attack(&[]))
             .detail("no matching path");
@@ -281,8 +332,14 @@ pub(super) fn log_deleted(f: &Folder) -> Sign {
     disk_sign(
         f,
         "log_deleted",
-        "Deleted logs",
-        |c| c.change == "deleted" && under(c.path, "/var/log") && c.path != "/var/log",
+        "Deleted or emptied logs",
+        // Truncating a log in place (`: > auth.log`) wipes it as surely
+        // as deleting it.
+        |c| {
+            under(c.path, "/var/log")
+                && c.path != "/var/log"
+                && (c.change == "deleted" || (c.kind == "file" && c.shrank()))
+        },
         fixed(Attack {
             id: "T1070.002",
             name: "Clear Linux or Mac System Logs",
@@ -378,6 +435,91 @@ mod tests {
         assert_eq!(fired(&s), ["persistence"]);
         let s = disk_signs(json!([change("added", "/var/tmp/.x", "0644")]));
         assert_eq!(fired(&s), ["hidden_files"]);
+    }
+
+    #[test]
+    fn housekeeping_never_hides_executables_or_log_wiping() {
+        // History names count only directly in a home directory.
+        for p in [
+            "/usr/local/bin/.bash_history",
+            "/tmp/.sh_history",
+            "/opt/x/.lesshst",
+            "/home/a/x/.bash_history",
+            "/root/x/.ash_history",
+        ] {
+            assert!(!is_housekeeping(p), "{p}");
+        }
+        assert!(is_housekeeping("/root/.lesshst"));
+        let s = disk_signs(json!([change(
+            "added",
+            "/usr/local/bin/.bash_history",
+            "0755"
+        )]));
+        assert_eq!(fired(&s), ["system_binaries", "hidden_files"]);
+        let s = disk_signs(json!([change("added", "/tmp/.sh_history", "0644")]));
+        assert_eq!(fired(&s), ["hidden_files"]);
+        // At a housekeeping path, an executable still counts.
+        let s = disk_signs(json!([change("added", "/root/.bash_history", "0755")]));
+        assert_eq!(fired(&s), ["new_executables", "hidden_files"]);
+        let s = disk_signs(json!([change("added", "/root/.bash_history", "0600")]));
+        assert_eq!(fired(&s), Vec::<&str>::new());
+        let s = disk_signs(json!([change("added", "/var/log/updater", "0755")]));
+        assert_eq!(fired(&s), ["new_executables"]);
+        let s = disk_signs(json!([change("added", "/run/x", "0700")]));
+        assert_eq!(fired(&s), ["new_executables"]);
+        // A log emptied in place is wiped as surely as a deleted one; a
+        // log that grew is the guest's own logging.
+        let shrunk = |before: u64, after: u64| {
+            json!({"change": "modified", "path": "/var/log/auth.log", "kind": "file",
+                   "size": after, "size_before": before, "mode": "0640",
+                   "changed": ["size", "mtime"]})
+        };
+        let s = disk_signs(json!([shrunk(4096, 0)]));
+        assert_eq!(fired(&s), ["log_deleted"]);
+        assert_eq!(by_id(&s, "log_deleted").title, "Deleted or emptied logs");
+        let s = disk_signs(json!([shrunk(10, 4096)]));
+        assert_eq!(fired(&s), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn skipped_directories_leave_the_disk_signs_not_checked() {
+        let dir = fixture("clean");
+        edit(&dir, "filesystem.json", |v| {
+            v["skipped"] = json!([{"path": "/etc/systemd/system",
+                "reason": "its listing holds lines that are not directory entries"}]);
+            v["changes"] = json!([change("added", "/opt/x", "0755")]);
+        });
+        let s: Vec<Sign> = signs_of(&dir)
+            .into_iter()
+            .filter(|s| s.section == "disk")
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        // What was seen still fires; nothing seen is not a clear result.
+        assert_eq!(fired(&s), ["new_executables"]);
+        for sign in s.iter().filter(|s| s.id != "new_executables") {
+            assert_eq!(sign.status, Status::NotChecked, "{sign:?}");
+            let note = sign.note.as_deref().unwrap();
+            assert!(note.contains("/etc/systemd/system"), "{note}");
+        }
+    }
+
+    #[test]
+    fn fsdiff_hashes_what_the_signs_watch() {
+        use crate::sandbox::runner::evidence::fsdiff::{
+            CONTENT_PERSISTENCE, CONTENT_SYSTEM, content_watched,
+        };
+        let persistence: Vec<&str> = PERSISTENCE.iter().map(|(p, _)| *p).collect();
+        assert_eq!(persistence, CONTENT_PERSISTENCE);
+        assert_eq!(SYSTEM_DIRS, CONTENT_SYSTEM);
+        for p in [
+            "/home/a/.bashrc",
+            "/root/.profile",
+            "/usr/bin/x",
+            "/etc/passwd",
+        ] {
+            assert!(persistence_technique(p).is_some() || in_system_dir(p));
+            assert!(content_watched(p), "{p}");
+        }
     }
 
     #[test]

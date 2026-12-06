@@ -2,6 +2,12 @@
 //! into the evidence folder as a ring of [`RING_FILES`] files of 512 MB
 //! (`capture.pcap0` … `capture.pcap3`; once all are full the oldest is
 //! overwritten).
+//!
+//! A ring keeps the newest packets, so a guest that sends 2 GB of junk can
+//! push its first DNS lookups and connections out of it. A second capture,
+//! [`HEAD_FILE`], keeps the oldest instead: the first [`HEAD_PACKETS`] IPv4
+//! packets other than bulk TCP data (see [`HEAD_FILTER`]), never rotated.
+//! Flooding fills it, but cannot erase what it already holds.
 
 use std::fs::File;
 use std::io;
@@ -16,6 +22,18 @@ pub const CAPTURE_FILE: &str = "capture.pcap";
 pub const LOG_FILE: &str = "tcpdump.log";
 /// Files in the capture ring (`-W`).
 pub const RING_FILES: u32 = 4;
+/// The never-rotated capture of the first conversation-opening packets.
+pub const HEAD_FILE: &str = "capture-head.pcap";
+/// Packets [`HEAD_FILE`] keeps (`-c`); tcpdump exits once it has them.
+pub const HEAD_PACKETS: u32 = 100_000;
+/// Bytes kept per packet in [`HEAD_FILE`]: a full Ethernet frame.
+const HEAD_SNAPLEN: &str = "1600";
+/// Every IPv4 packet except TCP segments with none of SYN, FIN and RST set
+/// outside port 53: UDP, ICMP and every other protocol, DNS over TCP whole,
+/// and the packets that open and close TCP connections. Bulk TCP data is
+/// left to the ring.
+const HEAD_FILTER: &str =
+    "ip and not (tcp and tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) == 0 and not port 53)";
 
 /// `tcpdump -i <tap> -U -Z <run_as> -s 0 -C 512 -W 4 -w <file>`:
 /// packet-buffered, privileges dropped to `run_as` (the evidence folder's
@@ -29,6 +47,28 @@ pub fn tcpdump_args(tap: &str, file: &Path, run_as: &str) -> Vec<String> {
     .iter()
     .map(|s| s.to_string())
     .chain([file.to_string_lossy().into_owned()])
+    .collect()
+}
+
+/// `tcpdump -i <tap> -U -Z <run_as> -s 1600 -c 100000 -w <file> <filter>`:
+/// the head capture (see [`HEAD_FILE`]).
+pub fn head_args(tap: &str, file: &Path, run_as: &str) -> Vec<String> {
+    let count = HEAD_PACKETS.to_string();
+    [
+        "-i",
+        tap,
+        "-U",
+        "-Z",
+        run_as,
+        "-s",
+        HEAD_SNAPLEN,
+        "-c",
+        &count,
+        "-w",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain([file.to_string_lossy().into_owned(), HEAD_FILTER.to_string()])
     .collect()
 }
 
@@ -58,12 +98,18 @@ pub fn user_name(uid: u32) -> Option<String> {
     }
 }
 
-/// Whether `tcpdump` is on `PATH`.
+/// Whether `tcpdump` is in the runner's fixed system PATH
+/// ([`SYSTEM_PATH`](crate::sandbox::runner::SYSTEM_PATH)), the same
+/// directories the root runner starts it from. The inherited PATH is never
+/// searched: a user-writable entry there must not decide what root runs.
 pub fn tcpdump_available() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| dir.join("tcpdump").is_file())
+    tool_in(crate::sandbox::runner::SYSTEM_PATH, "tcpdump")
+}
+
+/// Whether a file named `tool` sits in one of the `:`-separated
+/// directories of `path`.
+fn tool_in(path: &str, tool: &str) -> bool {
+    std::env::split_paths(path).any(|dir| dir.join(tool).is_file())
 }
 
 /// A running `tcpdump`. Dropping it without [`Capture::stop`] kills it.
@@ -71,12 +117,27 @@ pub fn tcpdump_available() -> bool {
 pub struct Capture {
     child: Child,
     file: PathBuf,
+    /// The head capture, or why it did not start.
+    head: Result<Child, String>,
 }
 
 /// Starts `tcpdump` on `tap` writing the ring at `file` as `run_as`, with
 /// its stdout and stderr going to `log`. Fails if it is gone 200 ms later
 /// (no such interface, unwritable file).
 pub fn start(tap: &str, file: &Path, run_as: &str, log: File) -> io::Result<Capture> {
+    let head_file = file.with_file_name(HEAD_FILE);
+    let head = log
+        .try_clone()
+        .and_then(|out| Ok((out.try_clone()?, out)))
+        .and_then(|(out, err)| {
+            Command::new("tcpdump")
+                .args(head_args(tap, &head_file, run_as))
+                .stdin(Stdio::null())
+                .stdout(out)
+                .stderr(err)
+                .spawn()
+        })
+        .map_err(|e| e.to_string());
     let child = Command::new("tcpdump")
         .args(tcpdump_args(tap, file, run_as))
         .stdin(Stdio::null())
@@ -86,8 +147,14 @@ pub fn start(tap: &str, file: &Path, run_as: &str, log: File) -> io::Result<Capt
     let mut c = Capture {
         child,
         file: file.to_path_buf(),
+        head,
     };
     sleep(Duration::from_millis(200));
+    if let Ok(h) = &mut c.head
+        && let Ok(Some(status)) = h.try_wait()
+    {
+        c.head = Err(format!("tcpdump exited: {status}"));
+    }
     match c.child.try_wait()? {
         None => Ok(c),
         Some(status) => Err(io::Error::other(format!("tcpdump exited: {status}"))),
@@ -105,29 +172,54 @@ impl Capture {
         self.child.try_wait()
     }
 
-    /// SIGINT (tcpdump flushes and exits), up to 5 s, then SIGKILL.
-    pub fn stop(mut self) -> io::Result<ExitStatus> {
-        if let Some(status) = self.child.try_wait()? {
+    /// Why the head capture is missing, if it never started.
+    pub fn head_error(&self) -> Option<&str> {
+        self.head.as_ref().err().map(String::as_str)
+    }
+
+    /// SIGINT (tcpdump flushes and exits), up to 5 s, then SIGKILL; the
+    /// head capture too, if it is still running. Returns the ring's status
+    /// and why the head capture is incomplete, if it ended on its own with
+    /// an error (it ends with success once it holds [`HEAD_PACKETS`]).
+    pub fn stop(mut self) -> (io::Result<ExitStatus>, Option<String>) {
+        let head = match &mut self.head {
+            Ok(h) => match h.try_wait() {
+                Ok(Some(st)) if !st.success() => Some(format!("head capture ended early: {st}")),
+                Ok(_) => stop_child(h)
+                    .err()
+                    .map(|e| format!("could not stop the head capture: {e}")),
+                Err(e) => Some(format!("head capture state unknown: {e}")),
+            },
+            Err(_) => None,
+        };
+        (stop_child(&mut self.child), head)
+    }
+}
+
+fn stop_child(child: &mut Child) -> io::Result<ExitStatus> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+    signal(child, libc::SIGINT);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        signal(&self.child, libc::SIGINT);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Some(status) = self.child.try_wait()? {
-                return Ok(status);
-            }
-            sleep(Duration::from_millis(50));
-        }
-        self.child.kill()?;
-        self.child.wait()
+        sleep(Duration::from_millis(50));
     }
+    child.kill()?;
+    child.wait()
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let head = self.head.as_mut().ok();
+        for c in std::iter::once(&mut self.child).chain(head) {
+            if let Ok(None) = c.try_wait() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
     }
 }
@@ -159,25 +251,65 @@ pub fn rotated_files(dir: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, _, p)| p).collect()
 }
 
+/// The ring may have wrapped and overwritten its first packets: every file
+/// of the ring exists, or its oldest is not `capture.pcap0`. File names and
+/// times cannot tell more: in the second and later rounds the files are in
+/// name order again while the last one is written.
+pub fn ring_may_have_wrapped(files: &[PathBuf]) -> bool {
+    let first = format!("{CAPTURE_FILE}0");
+    files.len() >= RING_FILES as usize
+        || (files.len() >= 2
+            && files[0].file_name().and_then(|n| n.to_str()) != Some(first.as_str()))
+}
+
 /// The note for a capture that filled more than one file of the ring, if
-/// any: `files` is [`rotated_files`]' answer. The ring wrapped (its oldest
-/// packets were overwritten) when the oldest file is not `capture.pcap0`.
+/// any: `files` is [`rotated_files`]' answer.
 pub fn rollover_note(files: &[PathBuf]) -> Option<String> {
     if files.len() < 2 {
         return None;
     }
-    let first = format!("{CAPTURE_FILE}0");
-    let wrapped = files[0].file_name().and_then(|n| n.to_str()) != Some(first.as_str());
-    Some(if wrapped {
-        "packet capture rolled over; oldest packets were overwritten".to_string()
+    Some(if ring_may_have_wrapped(files) {
+        "packet capture filled its ring; the oldest packets may have been overwritten".to_string()
     } else {
         format!("packet capture rolled over into {} files", files.len())
     })
 }
 
+/// Packets tcpdump reported as dropped by the kernel in its log text
+/// (`N packets dropped by kernel`, one line per tcpdump that exited).
+pub fn kernel_drops(log: &str) -> u64 {
+    log.lines()
+        .filter_map(|l| l.trim().strip_suffix(" packets dropped by kernel"))
+        .filter_map(|n| n.trim().parse::<u64>().ok())
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcpdump_is_looked_up_only_in_system_dirs() {
+        assert_eq!(
+            crate::sandbox::runner::SYSTEM_PATH,
+            "/usr/sbin:/usr/bin:/sbin:/bin"
+        );
+        let dir = std::env::temp_dir().join(format!("fuuin-pcap-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tcpdump"), b"").unwrap();
+        let planted = dir.to_str().unwrap();
+        assert!(tool_in(planted, "tcpdump"));
+        assert!(tool_in(&format!("/nonexistent:{planted}"), "tcpdump"));
+        // The fixed list never contains the planted directory, whatever
+        // the inherited PATH holds.
+        assert!(!std::env::split_paths(crate::sandbox::runner::SYSTEM_PATH).any(|d| d == dir));
+        assert!(!tool_in(
+            crate::sandbox::runner::SYSTEM_PATH,
+            "fuuin-no-such-tool"
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn tcpdump_args_exact() {
@@ -264,8 +396,53 @@ mod tests {
         );
         assert_eq!(
             rollover_note(&rotated_files(&dir)).as_deref(),
-            Some("packet capture rolled over; oldest packets were overwritten")
+            Some("packet capture filled its ring; the oldest packets may have been overwritten")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_args_exact() {
+        let args = head_args("fc-tap-ab12", Path::new("/s/x/capture-head.pcap"), "alice");
+        assert_eq!(
+            args,
+            [
+                "-i",
+                "fc-tap-ab12",
+                "-U",
+                "-Z",
+                "alice",
+                "-s",
+                "1600",
+                "-c",
+                "100000",
+                "-w",
+                "/s/x/capture-head.pcap",
+                HEAD_FILTER,
+            ]
+            .map(String::from)
+        );
+    }
+
+    #[test]
+    fn ring_may_have_wrapped_when_full_or_out_of_order() {
+        let p = |n: u32| PathBuf::from(format!("/d/{CAPTURE_FILE}{n}"));
+        assert!(!ring_may_have_wrapped(&[p(0)]));
+        assert!(!ring_may_have_wrapped(&[p(0), p(1), p(2)]));
+        assert!(ring_may_have_wrapped(&[p(1), p(2), p(3), p(0)]));
+        assert!(ring_may_have_wrapped(&[p(2), p(0), p(1)]));
+        // Second round, while capture.pcap3 is written again: name order.
+        assert!(ring_may_have_wrapped(&[p(0), p(1), p(2), p(3)]));
+    }
+
+    #[test]
+    fn kernel_drops_are_summed_from_the_log() {
+        let log = "tcpdump: listening on fc-x\n12 packets captured\n14 packets received by filter\n2 packets dropped by kernel\n5 packets captured\n0 packets dropped by kernel\n";
+        assert_eq!(kernel_drops(log), 2);
+        assert_eq!(
+            kernel_drops("7 packets dropped by kernel\n3 packets dropped by kernel"),
+            10
+        );
+        assert_eq!(kernel_drops(""), 0);
     }
 }

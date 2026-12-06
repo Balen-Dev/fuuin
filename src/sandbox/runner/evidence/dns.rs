@@ -1,10 +1,29 @@
 //! Offline reading of the session's packet capture: DNS queries and
 //! per-destination flow summaries, for `dns.json` and `connections.json`.
+//!
+//! The guest controls what is in the capture, so everything kept here is
+//! capped: the ring holds up to 2 GiB of frames, and one record per distinct
+//! query or destination would otherwise grow the root runner's memory far
+//! past that (tens of GB) and get it killed before the session ends cleanly.
 
 use crate::ui::report::sanitize;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Most DNS queries recorded; later new queries are only counted.
+pub const MAX_QUERIES: usize = 100_000;
+/// Most distinct flows recorded; packets of later new flows are only
+/// counted.
+pub const MAX_CONNECTIONS: usize = 100_000;
+/// Most answers kept per query, and the most answer text in bytes, so one
+/// record stays small whatever the response claims.
+const MAX_ANSWERS: usize = 16;
+const MAX_ANSWER_BYTES: usize = 1024;
+/// Largest capture record read. tcpdump's own snaplen ceiling is 262144,
+/// so anything longer is a damaged file; stopping there bounds the buffer.
+const MAX_RECORD: usize = 262_144;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DnsRecord {
@@ -36,12 +55,27 @@ pub struct Connection {
     pub packets: u64,
     pub bytes: u64,
     pub replied: bool,
+    /// Source address of packets the guest sent from an address that is
+    /// not its own (a raw socket or an added alias). Such packets bypass the
+    /// guest's NAT rule; they are kept so they still count as outbound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spoofed_src: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PcapSummary {
     pub queries: Vec<DnsRecord>,
     pub connections: Vec<Connection>,
+    /// Why some captured packets were never read or recorded (the ring
+    /// wrapped past what the head capture kept, or a cap was reached);
+    /// `None` when every packet was read.
+    pub lost: Option<String>,
+    /// New queries seen after [`MAX_QUERIES`] were recorded.
+    pub queries_dropped: u64,
+    /// Answers left off records past [`MAX_ANSWERS`] or [`MAX_ANSWER_BYTES`].
+    pub answers_dropped: u64,
+    /// Packets of new flows seen after [`MAX_CONNECTIONS`] were recorded.
+    pub packets_dropped: u64,
 }
 
 /// Parses one capture file. See [`PcapParser`] for several rotated files.
@@ -51,118 +85,316 @@ pub fn parse_pcap(bytes: &[u8], guest_addr: &str) -> PcapSummary {
     p.finish()
 }
 
-/// `{"queries":[…]}`, pretty-printed, names and answers sanitised.
-pub fn dns_json(s: &PcapSummary) -> String {
-    let queries: Vec<DnsRecord> = s
-        .queries
-        .iter()
-        .map(|q| DnsRecord {
+/// Records serialised one at a time with their text sanitised, so writing
+/// a file never holds a second copy of every record.
+struct Sanitized<'a, T>(&'a [T]);
+
+impl Serialize for Sanitized<'_, DnsRecord> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().map(|q| DnsRecord {
             name: sanitize(&q.name),
             qtype: sanitize(&q.qtype),
             answers: q.answers.iter().map(|a| sanitize(a)).collect(),
             ..q.clone()
-        })
-        .collect();
-    pretty(&serde_json::json!({ "queries": queries }))
+        }))
+    }
 }
 
-/// `{"connections":[…]}`, pretty-printed, addresses sanitised.
-pub fn connections_json(s: &PcapSummary) -> String {
-    let connections: Vec<Connection> = s
-        .connections
-        .iter()
-        .map(|c| Connection {
+impl Serialize for Sanitized<'_, Connection> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().map(|c| Connection {
             proto: sanitize(&c.proto),
             dst: sanitize(&c.dst),
+            spoofed_src: c.spoofed_src.as_deref().map(sanitize),
             ..c.clone()
-        })
-        .collect();
-    pretty(&serde_json::json!({ "connections": connections }))
+        }))
+    }
 }
 
-fn pretty(v: &serde_json::Value) -> String {
-    // Serialising a `Value` of strings, numbers and booleans cannot fail.
-    let mut s = serde_json::to_string_pretty(v).unwrap_or_default();
-    s.push('\n');
-    s
+/// `dns.json`. `complete` (and, when false, `lost`) says whether every
+/// packet the guest sent was read and recorded: a guest can flood the ring
+/// until its first packets are overwritten, or flood past the caps, so an
+/// empty list only means "nothing" when it is true.
+#[derive(Serialize)]
+struct DnsFile<'a> {
+    queries: Sanitized<'a, DnsRecord>,
+    complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lost: Option<String>,
+    queries_dropped: u64,
+    answers_dropped: u64,
+}
+
+/// `connections.json`; `complete` and `lost` as in [`DnsFile`].
+#[derive(Serialize)]
+struct ConnectionsFile<'a> {
+    connections: Sanitized<'a, Connection>,
+    complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lost: Option<String>,
+    packets_dropped: u64,
+}
+
+/// Writes `dns.json` to `w`: pretty-printed, names and answers sanitised.
+pub fn write_dns_json(s: &PcapSummary, w: impl Write) -> io::Result<()> {
+    write_pretty(
+        w,
+        &DnsFile {
+            queries: Sanitized(&s.queries),
+            complete: s.lost.is_none(),
+            lost: s.lost.as_deref().map(sanitize),
+            queries_dropped: s.queries_dropped,
+            answers_dropped: s.answers_dropped,
+        },
+    )
+}
+
+/// Writes `connections.json` to `w`: pretty-printed, addresses sanitised.
+pub fn write_connections_json(s: &PcapSummary, w: impl Write) -> io::Result<()> {
+    write_pretty(
+        w,
+        &ConnectionsFile {
+            connections: Sanitized(&s.connections),
+            complete: s.lost.is_none(),
+            lost: s.lost.as_deref().map(sanitize),
+            packets_dropped: s.packets_dropped,
+        },
+    )
+}
+
+/// [`write_dns_json`] into a string.
+pub fn dns_json(s: &PcapSummary) -> String {
+    to_string(|w| write_dns_json(s, w))
+}
+
+/// [`write_connections_json`] into a string.
+pub fn connections_json(s: &PcapSummary) -> String {
+    to_string(|w| write_connections_json(s, w))
+}
+
+fn to_string(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> String {
+    let mut out = Vec::new();
+    // Writing strings, numbers and booleans into a Vec cannot fail, and
+    // serde_json writes UTF-8 only.
+    let _ = write(&mut out);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn write_pretty(mut w: impl Write, v: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer_pretty(&mut w, v).map_err(io::Error::other)?;
+    w.write_all(b"\n")?;
+    w.flush()
 }
 
 /// Accumulates one summary over consecutive capture files (the `-C`
 /// rotations, in order); times are from the first packet of the first file.
 pub struct PcapParser {
     guest: Option<Ipv4Addr>,
+    /// The guest's subnet as (network, mask). Its other addresses are the
+    /// host end of the tap, the network and the broadcast address: the host
+    /// itself sends from them (multicast, for one), and Linux drops a
+    /// forwarded packet with any of them as its source, so they are never
+    /// counted as spoofed.
+    subnet: Option<(u32, u32)>,
     base_us: Option<i64>,
     queries: Vec<DnsRecord>,
-    /// Unanswered queries by (transaction id, lowercase name).
+    /// Unanswered queries by (transaction id, lowercase name). Never larger
+    /// than `queries`, which is capped.
     pending: HashMap<(u16, String), usize>,
     connections: Vec<Connection>,
-    flows: HashMap<(&'static str, Ipv4Addr, u16), usize>,
+    /// Flow index by (protocol, source, destination, destination port).
+    flows: HashMap<(&'static str, Ipv4Addr, Ipv4Addr, u16), usize>,
+    queries_dropped: u64,
+    answers_dropped: u64,
+    packets_dropped: u64,
 }
 
 impl PcapParser {
+    /// `guest_addr` is the guest's address with its prefix length
+    /// (`172.16.x.2/30`); without one the subnet is the address alone.
     pub fn new(guest_addr: &str) -> PcapParser {
+        let mut parts = guest_addr.splitn(2, '/');
+        let guest: Option<Ipv4Addr> = parts.next().and_then(|a| a.parse().ok());
+        let prefix = match parts.next() {
+            Some(p) => p.parse::<u32>().ok().filter(|&p| p <= 32),
+            None => Some(32),
+        };
+        let subnet = guest.zip(prefix).map(|(g, p)| {
+            let mask = u32::MAX.checked_shl(32 - p).unwrap_or(0);
+            (u32::from(g) & mask, mask)
+        });
         PcapParser {
-            guest: guest_addr.split('/').next().and_then(|a| a.parse().ok()),
+            guest,
+            subnet,
             base_us: None,
             queries: Vec::new(),
             pending: HashMap::new(),
             connections: Vec::new(),
             flows: HashMap::new(),
+            queries_dropped: 0,
+            answers_dropped: 0,
+            packets_dropped: 0,
         }
     }
 
     /// Reads one file; stops at the first truncated or oversized record.
     pub fn feed(&mut self, bytes: &[u8]) {
-        let Some(magic) = bytes.get(..4) else { return };
-        let (big, nanos) = match magic {
-            [0xd4, 0xc3, 0xb2, 0xa1] => (false, false),
-            [0xa1, 0xb2, 0xc3, 0xd4] => (true, false),
-            [0x4d, 0x3c, 0xb2, 0xa1] => (false, true),
-            [0xa1, 0xb2, 0x3c, 0x4d] => (true, true),
-            _ => return,
-        };
-        let u32_at = |at: usize| -> Option<u32> {
-            let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
-            Some(if big {
-                u32::from_be_bytes(b)
-            } else {
-                u32::from_le_bytes(b)
-            })
-        };
-        if u32_at(20) != Some(LINKTYPE_ETHERNET) {
-            return;
-        }
-        let mut at = 24;
-        while let (Some(sec), Some(frac), Some(incl)) = (u32_at(at), u32_at(at + 4), u32_at(at + 8))
-        {
-            let Some(data) = (incl as usize)
-                .checked_add(at + 16)
-                .and_then(|end| bytes.get(at + 16..end))
-            else {
-                return;
-            };
-            let frac_us = if nanos { frac / 1000 } else { frac };
-            let ts = i64::from(sec) * 1_000_000 + i64::from(frac_us);
-            let base = *self.base_us.get_or_insert(ts);
-            self.frame((ts - base) as f64 / 1e6, data);
-            at += 16 + data.len();
-        }
+        self.feed_before(bytes, None);
     }
 
+    /// [`PcapParser::feed`], but only packets captured before `before_us`
+    /// (unix microseconds), if given.
+    pub fn feed_before(&mut self, bytes: &[u8], before_us: Option<i64>) {
+        // Reading from a slice fails only at its end, which ends the file.
+        let _ = self.feed_from(bytes, before_us);
+    }
+
+    /// [`PcapParser::feed_before`] from a reader, one record at a time, so
+    /// a 512 MB rotation is never held in memory whole. An I/O error ends
+    /// the file early and is returned; what was read before it stays fed.
+    pub fn feed_from(&mut self, r: impl Read, before_us: Option<i64>) -> io::Result<()> {
+        records(r, |ts, data| {
+            if before_us.is_some_and(|b| ts >= b) {
+                return false;
+            }
+            let base = *self.base_us.get_or_insert(ts);
+            self.frame((ts - base) as f64 / 1e6, data);
+            true
+        })
+    }
+}
+
+/// First and last packet time (unix microseconds) and the packet count of
+/// one capture file; `None` for a file with no packet.
+pub fn packet_span(bytes: &[u8]) -> Option<(i64, i64, u64)> {
+    packet_span_from(bytes).ok().flatten()
+}
+
+/// [`packet_span`] from a reader.
+pub fn packet_span_from(r: impl Read) -> io::Result<Option<(i64, i64, u64)>> {
+    let mut span: Option<(i64, i64, u64)> = None;
+    records(r, |ts, _| {
+        span = Some(match span {
+            None => (ts, ts, 1),
+            Some((first, _, n)) => (first, ts, n + 1),
+        });
+        true
+    })?;
+    Ok(span)
+}
+
+/// Time (unix microseconds) of the first packet of a capture file, reading
+/// only that far; `None` for a file with no packet.
+pub fn first_packet_from(r: impl Read) -> io::Result<Option<i64>> {
+    let mut first = None;
+    records(r, |ts, _| {
+        first = Some(ts);
+        false
+    })?;
+    Ok(first)
+}
+
+/// Calls `each(time_us, frame)` for every record of a pcap file, in order,
+/// until it returns false; stops at the first truncated or oversized
+/// record, or at once for a file that is not Ethernet pcap. Only one record
+/// is in memory at a time. Errors other than the end of the input are
+/// returned.
+fn records(mut r: impl Read, mut each: impl FnMut(i64, &[u8]) -> bool) -> io::Result<()> {
+    let mut header = [0u8; 24];
+    if !read_full(&mut r, &mut header)? {
+        return Ok(());
+    }
+    let (big, nanos) = match header[..4] {
+        [0xd4, 0xc3, 0xb2, 0xa1] => (false, false),
+        [0xa1, 0xb2, 0xc3, 0xd4] => (true, false),
+        [0x4d, 0x3c, 0xb2, 0xa1] => (false, true),
+        [0xa1, 0xb2, 0x3c, 0x4d] => (true, true),
+        _ => return Ok(()),
+    };
+    let u32_at = |b: &[u8], at: usize| -> u32 {
+        let w = [b[at], b[at + 1], b[at + 2], b[at + 3]];
+        if big {
+            u32::from_be_bytes(w)
+        } else {
+            u32::from_le_bytes(w)
+        }
+    };
+    if u32_at(&header, 20) != LINKTYPE_ETHERNET {
+        return Ok(());
+    }
+    let mut data = Vec::new();
+    loop {
+        let mut rec = [0u8; 16];
+        if !read_full(&mut r, &mut rec)? {
+            return Ok(());
+        }
+        let (sec, frac, incl) = (u32_at(&rec, 0), u32_at(&rec, 4), u32_at(&rec, 8));
+        let Some(len) = usize::try_from(incl).ok().filter(|&n| n <= MAX_RECORD) else {
+            return Ok(());
+        };
+        data.resize(len, 0);
+        if !read_full(&mut r, &mut data)? {
+            return Ok(());
+        }
+        let frac_us = if nanos { frac / 1000 } else { frac };
+        let ts = i64::from(sec) * 1_000_000 + i64::from(frac_us);
+        if !each(ts, &data) {
+            return Ok(());
+        }
+    }
+}
+
+/// Fills `buf`; false when the input ends first (a truncated file ends the
+/// read, it is not an error).
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
+    match r.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+impl PcapParser {
+    /// The summary; when a cap was reached, `lost` says what was left out.
     pub fn finish(self) -> PcapSummary {
         let mut connections = self.connections;
         connections.sort_by(|a, b| a.first.total_cmp(&b.first));
+        let mut why = Vec::new();
+        if self.queries_dropped > 0 {
+            why.push(format!(
+                "{} DNS queries after the first {MAX_QUERIES} were not recorded",
+                self.queries_dropped
+            ));
+        }
+        if self.packets_dropped > 0 {
+            why.push(format!(
+                "{} packets of flows after the first {MAX_CONNECTIONS} were not recorded",
+                self.packets_dropped
+            ));
+        }
         PcapSummary {
             queries: self.queries,
             connections,
+            lost: (!why.is_empty()).then(|| why.join("; ")),
+            queries_dropped: self.queries_dropped,
+            answers_dropped: self.answers_dropped,
+            packets_dropped: self.packets_dropped,
         }
     }
 
     fn frame(&mut self, t: f64, f: &[u8]) {
-        if f.get(12..14) != Some(&[0x08, 0x00]) {
+        // Skip 802.1Q and 802.1ad tags: the host strips priority tags (VID 0)
+        // and routes what is inside as plain IPv4, and it keeps stripping
+        // while the next one is VID 0 too, so no fixed number of tags is
+        // enough. Each tag moves on 4 bytes, so the frame length bounds this.
+        let mut off = 12;
+        while matches!(f.get(off..off + 2), Some([0x81, 0x00] | [0x88, 0xa8])) {
+            off += 4;
+        }
+        if f.get(off..off + 2) != Some(&[0x08, 0x00]) {
             return;
         }
-        let Some(ip) = f.get(14..) else { return };
+        let Some(ip) = f.get(off + 2..) else { return };
         let (Some(&vihl), Some(len), Some(&proto), Some(src), Some(dst)) =
             (ip.first(), be16(ip, 2), ip.get(9), ip4(ip, 12), ip4(ip, 16))
         else {
@@ -221,9 +453,29 @@ impl PcapParser {
         len: u64,
     ) {
         let Some(guest) = self.guest else { return };
-        if src == guest {
-            let port = ports.map_or(0, |(_, d)| d);
-            let i = *self.flows.entry((proto, dst, port)).or_insert_with(|| {
+        if dst == guest && src != guest {
+            let port = ports.map_or(0, |(s, _)| s);
+            if let Some(&i) = self.flows.get(&(proto, guest, src, port)) {
+                self.connections[i].replied = true;
+            }
+            return;
+        }
+        // Anything else on the tap was sent by the guest: from its own
+        // address, or from one it made up. The host only sends into the tap
+        // to the guest or from its own end of the subnet, and replies to a
+        // made-up source never come back this way.
+        if src != guest && !self.spoofable(src) {
+            return;
+        }
+        let port = ports.map_or(0, |(_, d)| d);
+        let key = (proto, src, dst, port);
+        let i = match self.flows.get(&key) {
+            Some(&i) => i,
+            None if self.connections.len() >= MAX_CONNECTIONS => {
+                self.packets_dropped += 1;
+                return;
+            }
+            None => {
                 self.connections.push(Connection {
                     proto: proto.to_string(),
                     dst: dst.to_string(),
@@ -233,19 +485,31 @@ impl PcapParser {
                     packets: 0,
                     bytes: 0,
                     replied: false,
+                    spoofed_src: (src != guest).then(|| src.to_string()),
                 });
+                self.flows.insert(key, self.connections.len() - 1);
                 self.connections.len() - 1
-            });
-            let c = &mut self.connections[i];
-            c.last = t;
-            c.packets += 1;
-            c.bytes += len;
-        } else if dst == guest {
-            let port = ports.map_or(0, |(s, _)| s);
-            if let Some(&i) = self.flows.get(&(proto, src, port)) {
-                self.connections[i].replied = true;
             }
-        }
+        };
+        let c = &mut self.connections[i];
+        c.last = t;
+        c.packets += 1;
+        c.bytes += len;
+    }
+
+    /// Whether a packet with source `src` (not the guest's) can have come
+    /// from the guest and been forwarded. Sources in the guest's subnet
+    /// are the host's own or ones Linux drops as martian, and so are
+    /// unspecified, loopback, multicast and broadcast sources.
+    fn spoofable(&self, src: Ipv4Addr) -> bool {
+        let in_subnet = self
+            .subnet
+            .is_some_and(|(net, mask)| u32::from(src) & mask == net);
+        !(in_subnet
+            || src.is_unspecified()
+            || src.is_loopback()
+            || src.is_multicast()
+            || src.is_broadcast())
     }
 
     fn dns(&mut self, t: f64, m: &[u8]) {
@@ -253,6 +517,11 @@ impl PcapParser {
         let key = (msg.id, msg.name.to_ascii_lowercase());
         if !msg.response {
             if !self.pending.contains_key(&key) {
+                // `pending` only grows here, so this caps it too.
+                if self.queries.len() >= MAX_QUERIES {
+                    self.queries_dropped += 1;
+                    return;
+                }
                 self.queries.push(DnsRecord {
                     t,
                     name: msg.name,
@@ -276,6 +545,7 @@ impl PcapParser {
             _ => DnsStatus::Error,
         };
         q.answers = msg.answers;
+        self.answers_dropped += msg.answers_dropped;
     }
 }
 
@@ -292,6 +562,9 @@ struct Message {
     name: String,
     qtype: u16,
     answers: Vec<String>,
+    /// Answers parsed but not kept (past [`MAX_ANSWERS`] or
+    /// [`MAX_ANSWER_BYTES`]).
+    answers_dropped: u64,
 }
 
 /// One DNS message: the first question and the answer section. Any length
@@ -315,18 +588,28 @@ fn parse_message(m: &[u8]) -> Option<Message> {
     }
     let (name, qtype) = first?;
     let mut answers = Vec::new();
+    let mut answer_bytes = 0usize;
+    let mut answers_dropped = 0u64;
     for _ in 0..an {
         let (_, next) = read_name(m, at)?;
         let rtype = be16(m, next)?;
         let rdlen = usize::from(be16(m, next + 8)?);
         let start = next + 10;
         let rdata = m.get(start..start.checked_add(rdlen)?)?;
-        answers.push(match (rtype, rdata.len()) {
+        let answer = match (rtype, rdata.len()) {
             (1, 4) => Ipv4Addr::from(<[u8; 4]>::try_from(rdata).ok()?).to_string(),
             (28, 16) => Ipv6Addr::from(<[u8; 16]>::try_from(rdata).ok()?).to_string(),
             (5, _) => format!("CNAME {}", read_name(m, start)?.0),
             (t, _) => type_name(t),
-        });
+        };
+        // Every answer is still parsed, so a bad one rejects the message
+        // as before; only the kept ones are bounded.
+        if answers.len() < MAX_ANSWERS && answer_bytes + answer.len() <= MAX_ANSWER_BYTES {
+            answer_bytes += answer.len();
+            answers.push(answer);
+        } else {
+            answers_dropped += 1;
+        }
         at = start + rdlen;
     }
     Some(Message {
@@ -336,6 +619,7 @@ fn parse_message(m: &[u8]) -> Option<Message> {
         name,
         qtype,
         answers,
+        answers_dropped,
     })
 }
 
@@ -763,5 +1047,293 @@ mod tests {
                 .unwrap()
                 .ends_with("evil.test")
         );
+    }
+
+    /// The head capture keeps a lookup the flooded ring lost: fed only up
+    /// to the ring's oldest packet, it adds the lookup without counting
+    /// the overlap twice.
+    #[test]
+    fn head_packets_before_the_ring_are_fed_once() {
+        let early = udp_dns(GUEST, RESOLVER, 40000, 53, &dns_query(7, "c2.example"));
+        let syn = tcp_syn(GUEST, [1, 2, 3, 4], 40001, 443);
+        let head = pcap(&[(0.0, early), (5.0, syn.clone())]);
+        let ring = pcap(&[(5.0, syn.clone()), (6.0, syn)]);
+        let (first, last, n) = packet_span(&ring).unwrap();
+        assert_eq!((last - first, n), (1_000_000, 2));
+        assert_eq!(packet_span(&pcap(&[])), None);
+
+        let mut p = PcapParser::new("172.16.33.2");
+        p.feed_before(&head, Some(first));
+        p.feed(&ring);
+        let s = p.finish();
+        assert_eq!(s.queries.len(), 1);
+        assert_eq!(s.queries[0].name, "c2.example");
+        let c = s.connections.iter().find(|c| c.port == 443).unwrap();
+        assert_eq!(c.packets, 2, "the SYN at 5.0 is read once");
+    }
+
+    #[test]
+    fn json_says_whether_every_packet_was_read() {
+        let mut s = parse_pcap(&example_file(), "172.16.33.2");
+        let v: serde_json::Value = serde_json::from_str(&dns_json(&s)).unwrap();
+        assert_eq!(v["complete"], true);
+        assert!(v.get("lost").is_none());
+        s.lost = Some("the capture ring wrapped".to_string());
+        for body in [dns_json(&s), connections_json(&s)] {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["complete"], false);
+            assert_eq!(v["lost"], "the capture ring wrapped");
+        }
+    }
+
+    /// A guest that sends from an address that is not its own (raw socket
+    /// or alias) still shows up as outbound, with the made-up source
+    /// recorded. The host's own end of the subnet is not counted.
+    #[test]
+    fn spoofed_sources_count_as_outbound() {
+        let spoofed = [203, 0, 113, 7];
+        let host_end = [172, 16, 33, 1];
+        let file = pcap(&[
+            (0.0, tcp_syn(spoofed, [1, 2, 3, 4], 40000, 443)),
+            (0.1, tcp_syn(spoofed, [1, 2, 3, 4], 40001, 443)),
+            (
+                0.2,
+                udp_dns(host_end, [224, 0, 0, 251], 5353, 5353, &[0; 12]),
+            ),
+            (0.3, tcp_syn(GUEST, [1, 2, 3, 4], 40002, 443)),
+            (0.4, tcp_syn([1, 2, 3, 4], GUEST, 443, 40002)),
+            (
+                0.5,
+                udp_dns([0, 0, 0, 0], [255, 255, 255, 255], 68, 67, &[]),
+            ),
+        ]);
+        let s = parse_pcap(&file, "172.16.33.2/30");
+        assert_eq!(s.connections.len(), 2, "{:?}", s.connections);
+        let spoof = &s.connections[0];
+        assert_eq!(
+            (spoof.dst.as_str(), spoof.port, spoof.packets),
+            ("1.2.3.4", 443, 2)
+        );
+        assert_eq!(spoof.spoofed_src.as_deref(), Some("203.0.113.7"));
+        assert!(
+            !spoof.replied,
+            "a reply to the guest is not one to the spoof"
+        );
+        let own = &s.connections[1];
+        assert_eq!(own.spoofed_src, None);
+        assert!(own.replied);
+        let v: serde_json::Value = serde_json::from_str(&connections_json(&s)).unwrap();
+        assert_eq!(v["connections"][0]["spoofed_src"], "203.0.113.7");
+        assert_eq!(v["connections"][0]["dst"], "1.2.3.4");
+        assert!(v["connections"][1].get("spoofed_src").is_none());
+        assert_eq!(v["complete"], true);
+
+        // Without a prefix only the guest's own address is its subnet.
+        let p = PcapParser::new("172.16.33.2");
+        assert!(p.spoofable(Ipv4Addr::from(host_end)));
+        let p = PcapParser::new("172.16.33.2/30");
+        assert!(!p.spoofable(Ipv4Addr::from(host_end)));
+        assert!(!p.spoofable(Ipv4Addr::new(172, 16, 33, 3)));
+        assert!(!p.spoofable(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(p.spoofable(Ipv4Addr::new(172, 16, 33, 6)));
+    }
+
+    /// Puts a VLAN tag with ethertype `tpid` and VLAN id `vid` after the MAC
+    /// addresses of `frame`.
+    fn tagged(tpid: u16, vid: u16, frame: Vec<u8>) -> Vec<u8> {
+        let mut f = frame[..12].to_vec();
+        f.extend_from_slice(&tpid.to_be_bytes());
+        f.extend_from_slice(&vid.to_be_bytes());
+        f.extend_from_slice(&frame[12..]);
+        f
+    }
+
+    /// Priority tagged (VID 0) frames are routed by the host as plain IPv4,
+    /// so their flows and DNS queries must not disappear from the evidence.
+    #[test]
+    fn vlan_tagged_frames_are_read() {
+        let c2 = [198, 51, 100, 9];
+        let stacked = tagged(
+            0x88a8,
+            0,
+            tagged(0x8100, 0, tcp_syn(GUEST, [1, 2, 3, 4], 40001, 443)),
+        );
+        let deep = (0..5).fold(tcp_syn(GUEST, [5, 6, 7, 8], 40002, 80), |f, _| {
+            tagged(0x8100, 0, f)
+        });
+        let file = pcap(&[
+            (0.0, tagged(0x8100, 0, tcp_syn(GUEST, c2, 40000, 443))),
+            (0.1, tcp_syn(c2, GUEST, 443, 40000)),
+            (
+                0.2,
+                tagged(
+                    0x8100,
+                    0,
+                    udp_dns(GUEST, RESOLVER, 5555, 53, &dns_query(7, "evil.example")),
+                ),
+            ),
+            (0.3, stacked),
+            (0.4, deep),
+            // A tag with nothing after it is skipped, not a panic.
+            (
+                0.5,
+                vec![0; 12].into_iter().chain([0x81, 0x00, 0]).collect(),
+            ),
+        ]);
+        let s = parse_pcap(&file, "172.16.33.2/30");
+        let dsts: Vec<_> = s
+            .connections
+            .iter()
+            .map(|c| (c.dst.as_str(), c.port))
+            .collect();
+        assert!(dsts.contains(&("198.51.100.9", 443)), "{dsts:?}");
+        assert!(dsts.contains(&("8.8.8.8", 53)), "{dsts:?}");
+        assert!(dsts.contains(&("1.2.3.4", 443)), "{dsts:?}");
+        assert!(dsts.contains(&("5.6.7.8", 80)), "{dsts:?}");
+        let c = s
+            .connections
+            .iter()
+            .find(|c| c.dst == "198.51.100.9")
+            .unwrap();
+        assert!(c.replied, "the untagged reply matches the tagged SYN");
+        assert_eq!(s.queries.len(), 1, "{:?}", s.queries);
+        assert_eq!(s.queries[0].name, "evil.example");
+    }
+
+    /// A flood of distinct queries keeps at most MAX_QUERIES records,
+    /// counts the rest, and marks the evidence incomplete.
+    #[test]
+    fn query_flood_is_capped_and_counted() {
+        let extra = 7u64;
+        let mut p = PcapParser::new("172.16.33.2/30");
+        let frames: Vec<(f64, Vec<u8>)> = (0..MAX_QUERIES as u64 + extra)
+            .map(|i| {
+                let name = format!("q{i}.test");
+                let q = dns_query((i % 65536) as u16, &name);
+                (0.0, udp_dns(GUEST, RESOLVER, 40000, 53, &q))
+            })
+            .collect();
+        p.feed(&pcap(&frames));
+        // A repeat of an already recorded query is not a drop.
+        p.feed(&pcap(&frames[..1]));
+        assert!(p.pending.len() <= MAX_QUERIES);
+        let s = p.finish();
+        assert_eq!(s.queries.len(), MAX_QUERIES);
+        assert_eq!(s.queries_dropped, extra);
+        let why = s.lost.clone().unwrap();
+        assert!(why.contains("7 DNS queries"), "{why}");
+        let v: serde_json::Value = serde_json::from_str(&dns_json(&s)).unwrap();
+        assert_eq!(v["complete"], false);
+        assert_eq!(v["queries_dropped"], extra);
+        assert_eq!(v["queries"].as_array().unwrap().len(), MAX_QUERIES);
+    }
+
+    /// A flood of distinct destinations keeps at most MAX_CONNECTIONS
+    /// flows; packets of new flows past it are counted, and flows already
+    /// recorded still count their packets.
+    #[test]
+    fn flow_flood_is_capped_and_counted() {
+        let extra = 5u64;
+        let frames: Vec<(f64, Vec<u8>)> = (0..MAX_CONNECTIONS as u64 + extra)
+            .map(|i| {
+                let dst = [10, (i >> 16) as u8, (i >> 8) as u8, i as u8];
+                (0.0, tcp_syn(GUEST, dst, 40000, 443))
+            })
+            .collect();
+        let mut p = PcapParser::new("172.16.33.2/30");
+        p.feed(&pcap(&frames));
+        p.feed(&pcap(&frames[..1]));
+        assert!(p.flows.len() <= MAX_CONNECTIONS);
+        let s = p.finish();
+        assert_eq!(s.connections.len(), MAX_CONNECTIONS);
+        assert_eq!(s.packets_dropped, extra);
+        assert_eq!(s.connections[0].packets, 2);
+        let v: serde_json::Value = serde_json::from_str(&connections_json(&s)).unwrap();
+        assert_eq!(v["complete"], false);
+        assert_eq!(v["packets_dropped"], extra);
+        assert!(v["lost"].as_str().unwrap().contains("5 packets"));
+    }
+
+    /// A response with more answers than are kept: the first are kept,
+    /// the rest counted, and the record stays answered.
+    #[test]
+    fn answers_per_query_are_capped() {
+        let many: Vec<[u8; 4]> = (0..MAX_ANSWERS as u8 + 4).map(|i| [10, 0, 0, i]).collect();
+        let file = pcap(&[
+            (
+                0.0,
+                udp_dns(GUEST, RESOLVER, 40000, 53, &dns_query(1, "many.test")),
+            ),
+            (
+                0.1,
+                udp_dns(
+                    RESOLVER,
+                    GUEST,
+                    53,
+                    40000,
+                    &dns_response(1, "many.test", 0, &many),
+                ),
+            ),
+        ]);
+        let s = parse_pcap(&file, "172.16.33.2/30");
+        assert_eq!(s.queries[0].status, DnsStatus::Answered);
+        assert_eq!(s.queries[0].answers.len(), MAX_ANSWERS);
+        assert_eq!(s.queries[0].answers[0], "10.0.0.0");
+        assert_eq!(s.answers_dropped, 4);
+        // Trimmed answers do not make the capture incomplete.
+        assert_eq!(s.lost, None);
+        let v: serde_json::Value = serde_json::from_str(&dns_json(&s)).unwrap();
+        assert_eq!(v["answers_dropped"], 4);
+        assert_eq!(v["queries_dropped"], 0);
+        assert_eq!(v["complete"], true);
+    }
+
+    /// Reading from a stream gives what reading the bytes does, a read
+    /// error is returned with what came before it kept, and a record
+    /// longer than any tcpdump writes ends the file without allocating it.
+    #[test]
+    fn streamed_reads_match_and_report_errors() {
+        let file = example_file();
+        let mut p = PcapParser::new("172.16.33.2/30");
+        p.feed_from(io::Cursor::new(&file), None).unwrap();
+        assert_eq!(p.finish(), parse_pcap(&file, "172.16.33.2/30"));
+        assert_eq!(
+            packet_span_from(io::Cursor::new(&file)).unwrap(),
+            packet_span(&file)
+        );
+        assert_eq!(
+            first_packet_from(io::Cursor::new(&file)).unwrap(),
+            packet_span(&file).map(|(first, _, _)| first)
+        );
+        assert_eq!(first_packet_from(io::empty()).unwrap(), None);
+
+        /// The file, then an I/O error instead of the end.
+        struct Failing<'a>(&'a [u8]);
+        impl Read for Failing<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(io::Error::other("disk gone"));
+                }
+                let n = buf.len().min(self.0.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        // The first record whole, then a failure inside the second.
+        let first_end = 24 + 16 + u32::from_le_bytes(file[32..36].try_into().unwrap()) as usize;
+        let mut p = PcapParser::new("172.16.33.2/30");
+        let e = p
+            .feed_from(Failing(&file[..first_end + 4]), None)
+            .unwrap_err();
+        assert_eq!(e.to_string(), "disk gone");
+        assert_eq!(p.finish().queries.len(), 1);
+
+        let mut huge = pcap(&[]);
+        huge.extend_from_slice(&[0; 8]);
+        huge.extend_from_slice(&(MAX_RECORD as u32 + 1).to_le_bytes());
+        huge.extend_from_slice(&(MAX_RECORD as u32 + 1).to_le_bytes());
+        huge.extend(std::iter::repeat_n(0u8, MAX_RECORD + 1));
+        assert_eq!(packet_span(&huge), None);
     }
 }

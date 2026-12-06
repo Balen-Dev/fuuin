@@ -127,13 +127,18 @@ impl Evidence {
         f.set_permissions(fs::Permissions::from_mode(0o600))
     }
 
+    /// Opens a regular file in the folder for reading, as the owner, never
+    /// through a symlink. For files too large to hold in memory at once
+    /// (the packet capture rotations), read the handle in pieces.
+    pub fn open(&self, path: &Path) -> io::Result<File> {
+        let _as = AsOwner::enter(self.owner)?;
+        open_regular(path)
+    }
+
     /// Reads a regular file in the folder, as the owner, never through a
     /// symlink.
     pub fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        let mut f = {
-            let _as = AsOwner::enter(self.owner)?;
-            open_regular(path)?
-        };
+        let mut f = self.open(path)?;
         let mut out = Vec::new();
         f.read_to_end(&mut out)?;
         Ok(out)
@@ -290,6 +295,7 @@ mod tests {
 
         assert!(ev.adopt(&link).is_err());
         assert!(ev.read(&link).is_err());
+        assert!(ev.open(&link).is_err());
         assert_eq!(mode(&target), 0o644);
         let listed = pcap::rotated_files(ev.dir());
         assert_eq!(listed, vec![ev.dir().join("capture.pcap0")]);

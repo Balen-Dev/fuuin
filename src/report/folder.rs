@@ -341,6 +341,13 @@ pub fn kallsyms_check(text: &str, embedded: &KernelMap, guest: Option<&Value>) -
     }
 }
 
+/// Lines of a capped `stream` that `guest.json` says were dropped for
+/// good: 0 when every line past the head fit in the tail. `None` for a
+/// folder written before the count was kept, which may have lost some.
+pub(crate) fn capped_dropped(g: &Value, stream: &str) -> Option<u64> {
+    g["capped_dropped"][stream].as_u64()
+}
+
 /// "1 truncated line", "2 truncated lines".
 fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -445,9 +452,27 @@ impl GuestFile {
                 parts.push(if self.stream == "ksym" {
                     "capped; later text was dropped".to_string()
                 } else {
-                    match self.sent(g).as_u64() {
-                        Some(n) => format!("capped at {n} lines; later lines were dropped"),
-                        None => "capped; later lines were dropped".to_string(),
+                    // The runner keeps the first lines and the newest ones
+                    // past the cap; what came between, if anything, is gone.
+                    let kept = self.sent(g).as_u64();
+                    match (capped_dropped(g, self.stream), kept) {
+                        (Some(0), _) => {
+                            "head full; every later line fit in the tail, none dropped".to_string()
+                        }
+                        (Some(d), Some(n)) => format!(
+                            "capped: {n} lines kept from the start and the end, {} between were dropped",
+                            plural(d, "line", "lines")
+                        ),
+                        (Some(d), None) => format!(
+                            "capped: {} between the start and the end were dropped",
+                            plural(d, "line", "lines")
+                        ),
+                        (None, Some(n)) => format!(
+                            "capped: {n} lines kept from the start and the end, lines between were dropped"
+                        ),
+                        (None, None) => {
+                            "capped: lines between the start and the end were dropped".to_string()
+                        }
                     }
                 });
             }
@@ -1099,7 +1124,7 @@ mod tests {
         assert_eq!(
             status(&f, PROCESSES_FILE).note,
             Some(format!(
-                "1 unreadable line; 1 truncated line; capped at 15 lines; later lines were dropped; 2 lines dropped in the guest; the helper died at {at}"
+                "1 unreadable line; 1 truncated line; capped: 15 lines kept from the start and the end, 12 lines between were dropped; 2 lines dropped in the guest; the helper died at {at}"
             ))
         );
         assert_eq!(
@@ -1291,6 +1316,7 @@ mod tests {
         let dir = fixture("guest");
         let mut g = guest_json(&dir);
         g["capped"] = serde_json::json!(["sys", "ksym"]);
+        g["capped_dropped"] = serde_json::json!({"sys": 5, "ksym": 1});
         g["dropped"]["ksym"] = 1.into();
         g["dropped"]["syscalls"] = 1.into();
         g["syscall_loss"] = serde_json::json!({"ring": 1, "incomplete": 0, "audit_lost": 0});
@@ -1306,7 +1332,7 @@ mod tests {
         assert_eq!(
             status(&f, SYSCALLS_FILE).note,
             Some(format!(
-                "1 truncated line; capped at 12 lines; later lines were dropped; 1 syscall event lost in the guest (ring 1, incomplete 0, audit backlog 0); 1 line never arrived; the helper went silent at {at}"
+                "1 truncated line; capped: 12 lines kept from the start and the end, 5 lines between were dropped; 1 syscall event lost in the guest (ring 1, incomplete 0, audit backlog 0); 1 line never arrived; the helper went silent at {at}"
             ))
         );
         assert_eq!(
@@ -1315,6 +1341,34 @@ mod tests {
                 "capped; later text was dropped; 1 line dropped in the guest; 4 lines never arrived; the helper went silent at {at}"
             ))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capped_note_says_dropped_only_when_lines_were_lost() {
+        let dir = fixture("guest");
+        let note = |g: &Value| {
+            write_guest_json(&dir, g);
+            let f = read_folder(&dir).unwrap();
+            status(&f, PROCESSES_FILE).note.unwrap_or_default()
+        };
+        let mut g = guest_json(&dir);
+        g["capped"] = serde_json::json!(["proc"]);
+        // The head filled and the tail kept every later line.
+        g["capped_dropped"] = serde_json::json!({"proc": 0});
+        let n = note(&g);
+        assert!(
+            n.contains("head full; every later line fit in the tail, none dropped"),
+            "{n}"
+        );
+        assert!(!n.contains("were dropped"), "{n}");
+        g["capped_dropped"] = serde_json::json!({"proc": 1});
+        let n = note(&g);
+        assert!(n.contains(", 1 line between were dropped"), "{n}");
+        // A folder written before the count was kept.
+        g.as_object_mut().unwrap().remove("capped_dropped");
+        let n = note(&g);
+        assert!(n.contains(", lines between were dropped"), "{n}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1441,7 +1495,7 @@ mod tests {
         let note = status(&f, PROCESSES_FILE).note.unwrap();
         assert!(
             note.starts_with(
-                "1 unreadable line; 1 truncated line; capped; later lines were dropped; "
+                "1 unreadable line; 1 truncated line; capped: 12 lines between the start and the end were dropped; "
             ),
             "{note}"
         );

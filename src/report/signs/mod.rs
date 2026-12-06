@@ -151,12 +151,17 @@ pub fn sample_ran(f: &Folder) -> bool {
 /// Which evidence showed the sample run: `"transcript"` when a typed
 /// command ran or listed it, `"processes"` when the guest helper saw a
 /// sample-tree process start. Empty when neither did.
+///
+/// A command logged with `"source": "shown"` was read from a row the guest
+/// drew, so it does not count: a guest can draw `/sample` on any edited
+/// line. Older records without `source` still count.
 pub fn sample_ran_by(f: &Folder) -> Vec<&'static str> {
     let name = f.meta.sample.name.as_str();
     let typed = f.commands.iter().flatten().any(|line| {
-        line["cmd"]
-            .as_str()
-            .is_some_and(|cmd| cmd.contains("/sample") || (!name.is_empty() && cmd.contains(name)))
+        line["source"] != "shown"
+            && line["cmd"].as_str().is_some_and(|cmd| {
+                cmd.contains("/sample") || (!name.is_empty() && cmd.contains(name))
+            })
     });
     let seen = f
         .processes
@@ -326,14 +331,73 @@ fn kernel_modified(f: &Folder) -> Sign {
         format!("{count} at {trigger}")
     };
     let gap = f.memory.as_ref().is_some_and(|m| m["tracking_gap"] == true);
+    let skipped_after = skipped_after_compared(f);
+    let uncompared = match (gap, skipped_after) {
+        (true, _) => Some(
+            "an earlier snapshot was lost; pages written before it were not compared".to_string(),
+        ),
+        (false, Some(n)) => Some(format!(
+            "{} after it {} skipped, so changes made later were not compared",
+            plural(n, "checkpoint"),
+            if n == 1 { "was" } else { "were" }
+        )),
+        (false, None) => None,
+    };
+    // A kernel page back to its login bytes was written after login: a
+    // patch undone before a checkpoint compares equal and leaves no
+    // finding, so this is the only trace of it. The kernel's own patching
+    // can also toggle a site and back, hence Noted, not Fired.
+    let put_back = restored_pages(f).map(|(n, at)| {
+        format!(
+            "{} of kernel code or rodata {} written and put back to the login bytes (first seen at {at}); a change made and undone between checkpoints is not compared",
+            plural(n, "page"),
+            if n == 1 { "was" } else { "were" }
+        )
+    });
+    let notes: Vec<String> = [uncompared, put_back].into_iter().flatten().collect();
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
+    // "Unchanged" is only proven when nothing went uncompared.
     let status = if modified {
         Status::Fired
+    } else if note.is_some() {
+        Status::Noted
     } else {
         Status::Clear
     };
-    sign(status).detail(detail).note(gap.then(|| {
-        "an earlier snapshot was lost; pages written before it were not compared".to_string()
-    }))
+    sign(status).detail(detail).note(note)
+}
+
+/// Distinct restored pages over every compared checkpoint (a page put
+/// back at several checkpoints counts once), and the trigger of the first
+/// checkpoint that listed one; `None` when none did.
+fn restored_pages(f: &Folder) -> Option<(usize, String)> {
+    let mem = f.memory.as_ref()?;
+    let mut pages = std::collections::BTreeSet::new();
+    let mut first = None;
+    for c in mem["checkpoints"].as_array()? {
+        let Some(list) = c["restored"].as_array() else {
+            continue;
+        };
+        if list.is_empty() || !c["skipped"].is_null() {
+            continue;
+        }
+        pages.extend(list.iter().map(|a| a.as_str().unwrap_or_default()));
+        first.get_or_insert_with(|| c["trigger"].as_str().unwrap_or("a checkpoint").to_string());
+    }
+    Some((pages.len(), first?))
+}
+
+/// How many checkpoints after the last compared one were skipped, if any.
+fn skipped_after_compared(f: &Folder) -> Option<usize> {
+    let mem = f.memory.as_ref()?;
+    let last = last_checkpoint_index(mem)?;
+    let n = mem["checkpoints"]
+        .as_array()?
+        .iter()
+        .skip(last + 1)
+        .filter(|c| !c["skipped"].is_null())
+        .count();
+    (n > 0).then_some(n)
 }
 
 fn kernel_self_patch(f: &Folder) -> Sign {
@@ -350,8 +414,17 @@ fn kernel_self_patch(f: &Folder) -> Sign {
             .detail("no finding is a self-patch alone");
     }
     let first = &found[0];
+    let verified = f
+        .memory
+        .as_ref()
+        .is_some_and(|m| m["patch_sites"].is_object());
+    let what = if verified {
+        "at the kernel's own jump label or static call sites, in a form the kernel could write there; a guest with kernel write could still have flipped a static key or pointed a static call at another function"
+    } else {
+        "patch-shaped changes; the kernel's patch sites were not available, so these are not verified to be the kernel's own patching"
+    };
     memory_sign(id, title, Status::Noted, &["memory.json"]).detail(format!(
-        "{}, such as {}+0x{:x}: the kernel's own runtime patching",
+        "{}, such as {}+0x{:x}: {what}",
         plural(found.len(), "self-patch"),
         first["symbol"].as_str().unwrap_or("?"),
         first["offset"].as_u64().unwrap_or(0),
@@ -372,7 +445,9 @@ fn final_check_missed(f: &Folder) -> Sign {
     let missed = final_check.filter(|s| s.starts_with("missed"));
     match (missed, &f.meta.end) {
         (Some(why), Some(end)) if end.unexpected => sign(Status::Fired).detail(why),
-        (Some(_), Some(_)) => sign(Status::Clear).detail("missed, but the session ended normally"),
+        // A normal end with the final check missed means it was skipped:
+        // what the guest did since the last compared checkpoint is unknown.
+        (Some(why), Some(_)) => sign(Status::Noted).detail(why),
         (Some(_), None) => {
             sign(Status::Clear).detail("final check missed; the session has no end record")
         }
@@ -464,11 +539,24 @@ fn outbound_attempts(f: &Folder) -> Sign {
             None => unparsed.add(dst),
         }
     }
-    let note = (!unparsed.items.is_empty())
-        .then(|| format!("{} destination(s) not parsed", unparsed.items.len()));
+    let lost = capture_lost(conns);
+    let note = [
+        (!unparsed.items.is_empty())
+            .then(|| format!("{} destination(s) not parsed", unparsed.items.len())),
+        lost.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|a, b| format!("{a}; {b}"));
     if outside.items.is_empty() {
-        return sign(Status::Clear)
-            .detail("no destination outside the sandbox")
+        // Nothing seen is only "nothing" when every packet was read.
+        let status = if lost.is_some() {
+            Status::Noted
+        } else {
+            Status::Clear
+        };
+        return sign(status)
+            .detail("no destination outside the sandbox in the packets read")
             .note(note);
     }
     let net = if f.meta.settings.net == "off" {
@@ -482,6 +570,18 @@ fn outbound_attempts(f: &Folder) -> Sign {
             outside.items.len()
         ))
         .note(note)
+}
+
+/// Why some packets were never read, from `dns.json` or
+/// `connections.json` (`complete: false`). Files without the field predate
+/// it and count as complete.
+fn capture_lost(v: &Value) -> Option<String> {
+    (v["complete"] == false).then(|| {
+        format!(
+            "packets were lost: {}",
+            v["lost"].as_str().unwrap_or("the capture is incomplete")
+        )
+    })
 }
 
 fn dns_queries(f: &Folder) -> Sign {
@@ -505,10 +605,18 @@ fn dns_queries(f: &Folder) -> Sign {
         names.add(q["name"].as_str().unwrap_or("?"));
     }
     let names = names.items;
+    let lost = capture_lost(dns);
     if names.is_empty() {
-        return sign(Status::Clear).detail("no query");
+        let status = if lost.is_some() {
+            Status::Noted
+        } else {
+            Status::Clear
+        };
+        return sign(status)
+            .detail("no query in the packets read")
+            .note(lost);
     }
-    sign(Status::Fired).detail(format!(
+    sign(Status::Fired).note(lost).detail(format!(
         "{}: {}",
         if queries.len() == 1 {
             "1 query".to_string()
@@ -791,9 +899,104 @@ mod tests {
         assert_eq!(by_id(&s, "kernel_self_patch").status, Status::Noted);
         let km = by_id(&s, "kernel_modified");
         assert_eq!((km.status, &km.note), (Status::Clear, &None));
+        assert!(
+            by_id(&s, "kernel_self_patch")
+                .detail
+                .contains("not verified"),
+            "no patch_sites in memory.json"
+        );
+        edit(&dir, "memory.json", |v| {
+            v["patch_sites"] = json!({"jump_labels": 2666, "static_calls": 0});
+        });
+        let s = signs_of(&dir);
+        assert!(by_id(&s, "kernel_self_patch").detail.contains("jump label"));
+        // A later checkpoint that was skipped: "unchanged" is not proven.
+        edit(&dir, "memory.json", |v| {
+            let mut later = v["checkpoints"][1].clone();
+            later["trigger"] = json!("interval");
+            later["skipped"] = json!("not enough session memory (2560 MB)");
+            v["checkpoints"].as_array_mut().unwrap().push(later);
+        });
+        let s = signs_of(&dir);
+        let km = by_id(&s, "kernel_modified");
+        assert_eq!(km.status, Status::Noted);
+        assert!(
+            km.note
+                .as_deref()
+                .unwrap()
+                .contains("1 checkpoint after it was skipped")
+        );
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"].as_array_mut().unwrap().pop();
+            v["tracking_gap"] = json!(true);
+        });
+        assert_eq!(
+            by_id(&signs_of(&dir), "kernel_modified").status,
+            Status::Noted
+        );
+        // A page written and put back: Noted, with the gap's note kept.
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"][1]["restored"] = json!(["0xffffffff81001000"]);
+        });
+        let s = signs_of(&dir);
+        let km = by_id(&s, "kernel_modified");
+        assert_eq!(km.status, Status::Noted);
+        let note = km.note.as_deref().unwrap();
+        assert!(note.starts_with("an earlier snapshot was lost; "), "{note}");
+        assert!(
+            note.contains("1 page of kernel code or rodata was written and put back"),
+            "{note}"
+        );
+        edit(&dir, "memory.json", |v| {
+            v["tracking_gap"] = json!(false);
+            v["checkpoints"][1]["restored"] = json!(["0x1000", "0x2000"]);
+        });
+        let s = signs_of(&dir);
+        let km = by_id(&s, "kernel_modified");
+        assert_eq!(km.status, Status::Noted);
+        assert!(
+            km.note.as_deref().unwrap().starts_with(
+                "2 pages of kernel code or rodata were written and put back to the login bytes (first seen at detach)"
+            ),
+            "{:?}",
+            km.note
+        );
+        // A page put back at two checkpoints is one page, first seen at the
+        // earlier one.
+        edit(&dir, "memory.json", |v| {
+            let mut earlier = v["checkpoints"][1].clone();
+            earlier["trigger"] = json!("interval");
+            earlier["restored"] = json!(["0x1000"]);
+            v["checkpoints"].as_array_mut().unwrap().insert(1, earlier);
+        });
+        let s = signs_of(&dir);
+        assert!(
+            by_id(&s, "kernel_modified").note.as_deref().unwrap().starts_with(
+                "2 pages of kernel code or rodata were written and put back to the login bytes (first seen at interval)"
+            ),
+            "{:?}",
+            by_id(&s, "kernel_modified").note
+        );
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"].as_array_mut().unwrap().remove(1);
+        });
+        // Still Fired when the kernel is modified now.
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"][1]["kernel_modified"] = json!(true);
+        });
+        assert_eq!(
+            by_id(&signs_of(&dir), "kernel_modified").status,
+            Status::Fired
+        );
+        edit(&dir, "memory.json", |v| {
+            v["checkpoints"][1]["kernel_modified"] = json!(false);
+            v["checkpoints"][1]["restored"] = json!([]);
+            v["tracking_gap"] = json!(true);
+        });
         edit(&dir, "meta.json", |v| v["end"]["unexpected"] = json!(false));
         let s = signs_of(&dir);
-        assert_eq!(by_id(&s, "final_check_missed").status, Status::Clear);
+        // Missed although the session ended normally: the check was skipped.
+        assert_eq!(by_id(&s, "final_check_missed").status, Status::Noted);
         assert_eq!(by_id(&s, "unexpected_end").status, Status::Clear);
         edit(&dir, "meta.json", |v| v["end"] = json!(null));
         let s = signs_of(&dir);
@@ -833,6 +1036,32 @@ mod tests {
         }
         assert_eq!(by_id(&s, "final_check_missed").status, Status::Fired);
         assert_eq!(by_id(&s, "unexpected_end").status, Status::Fired);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A capture whose ring wrapped past what the head capture kept: an
+    /// empty list no longer reads as Clear.
+    #[test]
+    fn incomplete_capture_is_not_clear() {
+        let dir = fixture("clean");
+        for name in ["connections.json", "dns.json"] {
+            edit(&dir, name, |v| {
+                v["complete"] = json!(false);
+                v["lost"] = json!("the capture ring wrapped");
+            });
+        }
+        let s = signs_of(&dir);
+        for id in ["outbound_attempts", "dns_queries"] {
+            let sign = by_id(&s, id);
+            assert_eq!(sign.status, Status::Noted, "{id}");
+            assert!(
+                sign.note
+                    .as_deref()
+                    .unwrap()
+                    .contains("the capture ring wrapped"),
+                "{id}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
